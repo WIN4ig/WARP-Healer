@@ -2482,7 +2482,7 @@ EOF
 # endpoint-only comparison: the profile only changes through a verified apply, so a match
 # on the endpoint means there is nothing to put back
 current_state_matches() {
-	local iface="$1" f ep="" jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt="" tool="" cur_ep=""
+	local iface="$1" f ep="" jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt="" tool="" cur_ep="" cur="" applied=""
 	f=$(goodstate_file_for "$iface")
 	[ -f "$f" ] || return 1
 	IFS='|' read -r _ ep _ jc jmin jmax i1 i2 i3 i4 i5 rt < "$f" 2>/dev/null || true
@@ -2491,8 +2491,14 @@ current_state_matches() {
 	[ -n "$tool" ] || return 1
 	cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 	[ "$cur_ep" = "$ep" ] || return 1
-	# a rolled back AWG profile is drift too: compare with what UCI says right now
-	[ "$(read_uci_awg_tuple "$iface" 2>/dev/null || true)" = "$jc|$jmin|$jmax|$i1|$i2|$i3|$i4|$i5|$rt" ]
+	cur=$(read_uci_awg_tuple "$iface" 2>/dev/null || true)
+	[ "$cur" = "$jc|$jmin|$jmax|$i1|$i2|$i3|$i4|$i5|$rt" ] && return 0
+	# A profile the daemon itself wrote and then failed is drift worth undoing. A value the
+	# admin typed in UCI is not ours to revert: adopt it instead (the next healthy pass marks
+	# it as the verified state).
+	applied=$(cat "$(awg_applied_file "$iface")" 2>/dev/null || true)
+	[ -n "$applied" ] && [ "$cur" = "$applied" ] && return 1
+	return 0
 }
 
 # Put the verified state back and prove it. Returns 0 only when the checks pass after it.
