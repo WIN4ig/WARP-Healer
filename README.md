@@ -44,9 +44,9 @@ curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh 
 Вручную то же самое из файлов релиза:
 
 ```sh
-apk add --allow-untrusted ./warp-healer-1.0.1-r1-all.apk \
-                        ./luci-app-warp-healer-1.0.1-r1-all.apk \
-                        ./luci-i18n-warp-healer-ru-1.0.1-r1-all.apk
+apk add --allow-untrusted ./warp-healer-1.0.2-r1-all.apk \
+                        ./luci-app-warp-healer-1.0.2-r1-all.apk \
+                        ./luci-i18n-warp-healer-ru-1.0.2-r1-all.apk
 ```
 
 Удаление: `apk del luci-i18n-warp-healer-ru luci-app-warp-healer warp-healer`.
