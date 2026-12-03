@@ -23,9 +23,9 @@
 Пакеты публикуются в Releases:
 
 ```sh
-apk add --allow-untrusted ./warp-healer-1.0.0-r1.apk \
-                        ./luci-app-warp-healer-1.0.0-r1.apk \
-                        ./luci-i18n-warp-healer-ru-1.0.0-r1.apk
+apk add --allow-untrusted ./warp-healer-1.0.0-r1-all.apk \
+                        ./luci-app-warp-healer-1.0.0-r1-all.apk \
+                        ./luci-i18n-warp-healer-ru-1.0.0-r1-all.apk
 ```
 
 Пакеты `noarch` (архитектура видна в метаданных, а не в имени — так устроен формат `apk`):

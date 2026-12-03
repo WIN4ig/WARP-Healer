@@ -36,7 +36,13 @@ jobs:
           make package/warp-healer/compile V=s -j"$(nproc)"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           find bin/packages -name '*.apk' -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
-          ls -l "$GITHUB_WORKSPACE/dist"
+          # OpenWrt names apk files without the arch (it lives in the metadata as arch:noarch),
+          # so add the arch to the file name explicitly: every package here is -all
+          cd "$GITHUB_WORKSPACE/dist"
+          for f in *.apk; do
+            case "$f" in *-all.apk) ;; *) mv -v "$f" "${f%.apk}-all.apk" ;; esac
+          done
+          ls -l
 
       - name: Inspect packages
         run: |
@@ -48,6 +54,7 @@ jobs:
           # every package must be target independent: a target name in the file name means
           # the build leaked arch-specific content
           for f in ./*.apk; do
+            case "$f" in *-all.apk) ;; *) echo "package without arch suffix: $f"; exit 1;; esac
             case "$f" in *x86_64*|*aarch64*|*arm*|*mips*|*i386*) echo "arch-specific package: $f"; exit 1;; esac
           done
 
