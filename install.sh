@@ -35,10 +35,13 @@ assets=$(printf '%s' "$json" | grep -o 'https://[^"]*\.apk' | sort -u)
 	exit 1
 }
 n=$(printf '%s\n' "$assets" | wc -l)
-[ "$n" -eq 3 ] || {
-	echo "warp-healer: expected 3 packages, found $n" >&2
+[ "$n" -ge 3 ] || {
+	echo "warp-healer: expected at least 3 packages, found $n" >&2
 	exit 1
 }
+# checksums are published next to the packages; verify them when the release has them
+sums_url="$(printf '%s\n' "$assets" | head -n 1 | sed 's#/[^/]*$#/SHA256SUMS#')"
+sums=$(curl -fsSL "$sums_url" 2>/dev/null || true)
 
 trap 'rm -rf "$TMP"' EXIT INT TERM
 mkdir -p "$TMP"
@@ -46,6 +49,15 @@ for a in $assets; do
 	echo "downloading ${a##*/}"
 	curl -fsSL -o "$TMP/${a##*/}" "$a"
 done
+
+if [ -n "$sums" ]; then
+	( cd "$TMP" && printf '%s\n' "$sums" | sha256sum -c --ignore-missing - ) || {
+		echo "warp-healer: checksum mismatch, refusing to install" >&2
+		exit 1
+	}
+else
+	echo "warp-healer: this release publishes no SHA256SUMS, installing without verification" >&2
+fi
 
 apk add --allow-untrusted "$TMP"/*.apk
 

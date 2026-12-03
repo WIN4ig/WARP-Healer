@@ -3,6 +3,7 @@
 # Runs on the router too: sh tools/test_functions.sh
 set -e
 
+_NO_UCI_COMMIT=0
 SRC="$(dirname "$0")/../rootfs/usr/bin/warp-healer"
 [ -f "$SRC" ] || { echo "FAIL: $SRC not found" >&2; exit 1; }
 
@@ -200,6 +201,7 @@ node_status HEL disabled "" || fail "disabled filter must allow anything"
 # --- the probe is judged by reachability only; the user's checks belong to the live iface ---
 PROBE_IFACE=awg_probe
 PROBE_NEUTRAL_CHECKS="1.1.1.1 | https://1.1.1.1"
+_PROBE_USE_CHECKS=0
 load check_iface_strict
 resolve_dev() { printf "%s" "$1"; }
 log_warp_healer() { :; }
@@ -217,6 +219,12 @@ _eval_check_item() {
 check_iface_strict "$PROBE_IFACE" sec all 1 0 || fail "check_iface_strict failed on the probe"
 [ "$_CHK_LAST_OK" = "$PROBE_NEUTRAL_CHECKS" ] || fail "probe must use the neutral check, got '$_CHK_LAST_OK'"
 [ "$PROBE_CFG_READ" -eq 0 ] || fail "probe must not read probe_checks/checks from the config"
+# target recovery asks the probe to judge by the user's own checks instead
+_PROBE_USE_CHECKS=1
+PROBE_CFG_READ=0
+check_iface_strict "$PROBE_IFACE" sec all 1 0 || fail "probe check in target mode failed"
+[ "$_CHK_LAST_OK" = "cfg-only.example" ] || fail "probe must use the user's checks in target mode, got '$_CHK_LAST_OK'"
+_PROBE_USE_CHECKS=0
 check_iface_strict wan6 sec all 1 0 || fail "check_iface_strict failed on the live iface"
 [ "$_CHK_LAST_OK" = "cfg-only.example" ] || fail "live iface must use checks, got '$_CHK_LAST_OK'"
 
@@ -249,6 +257,7 @@ dns_reset_dev() { :; }
 resolve_dev() { printf "%s" "$1"; }
 sleep_interruptible() { return 0; }
 network_has_pending_changes() { [ "$PENDING" -eq 1 ]; }
+record_switch() { :; }
 awg() { return 1; }
 uci() {
 	case "$*" in

@@ -56,6 +56,9 @@ return view.extend({
 			'Initial AWG restored': _('Initial AWG restored'),
 			'Initial AWG restored, checks failed': _('Initial AWG restored, checks failed'),
 			'Last verified state restored': _('Last verified state restored'),
+			'Checks recovered on retry': _('Checks recovered on retry'),
+			'Checks fail on this path; tunnel kept': _('Checks fail on this path; tunnel kept'),
+			'Checks failed, re-checking before acting': _('Checks failed, re-checking before acting'),
 			'Checks failed, re-checking before acting': _('Checks failed, re-checking before acting'),
 			'Initial AWG restored, checks failed': _('Initial AWG restored, checks failed'),
 			'AWG autotune failed': _('AWG autotune failed'),
@@ -346,6 +349,11 @@ return view.extend({
 					E('div', { 'title': _('Average ping RTT, packet loss % and throughput') }, [
 						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('RTT / Loss / Speed')),
 						E('strong', {}, rttLoss + ' / ' + spd)
+					]),
+					E('div', { 'title': _('Endpoint switches in the last 24 hours and when the last one happened') }, [
+						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Switches (24 h)')),
+						E('strong', {}, String(s.switches_24h || 0) +
+							(s.last_switch_ts ? ' · ' + _('%ss ago').format(Math.max(0, Math.round(Date.now() / 1000 - s.last_switch_ts))) : ''))
 					]),
 					E('div', { 'title': _('Time since last WireGuard/AmneziaWG handshake') }, [
 						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Handshake')),

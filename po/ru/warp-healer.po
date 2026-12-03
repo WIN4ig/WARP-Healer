@@ -39,6 +39,18 @@ msgstr "Исходный профиль AWG восстановлен"
 msgid "Last verified state restored"
 msgstr "Возвращено последнее проверенное состояние"
 
+msgid "Checks recovered on retry"
+msgstr "Проверки прошли при повторной попытке"
+
+msgid "Checks fail on this path; tunnel kept"
+msgstr "Проверки не проходят на этом пути; туннель сохранён"
+
+msgid "Switches (24 h)"
+msgstr "Переключений за 24 ч"
+
+msgid "Endpoint switches in the last 24 hours and when the last one happened"
+msgstr "Переключения endpoint за последние 24 часа и время последнего"
+
 msgid "Checks failed, re-checking before acting"
 msgstr "Проверки не проходят, перед действиями — повторная проверка"
 

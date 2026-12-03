@@ -23,7 +23,9 @@ define Package/warp-healer
   URL:=https://github.com/WIN4ig/warp-healer
   # awg/wg tools themselves come from the AmneziaWG / WireGuard feeds;
   # ip-full is required because the probe interface needs `ip rule ... oif`.
-  DEPENDS:=+curl +jsonfilter +ip-full +openssl-util
+  DEPENDS:=+curl +jsonfilter +ip-full
+  # openssl-util is optional (only the QUIC I1 mask generator needs it)
+  CONFLICTS:=wdoc-warp luci-app-wdoc-warp
   PKGARCH:=all
 endef
 
