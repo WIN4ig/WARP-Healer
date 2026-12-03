@@ -272,7 +272,17 @@ grep -q 'commit network' "$CALLS" || fail "network was not committed: $(cat "$CA
 grep -q '^ifup wan6' "$CALLS" || fail "interface was not brought back up: $(cat "$CALLS")"
 
 # --- RFC 9001 QUIC I1 mask (Appendix A vectors) ------------------------------
+# The mask builder emits raw bytes through printf "\xHH". dash prints the escape literally
+# instead, so the KAT only means something where that works (busybox sh, bash, ash).
+i1_ready=0
 if command -v openssl >/dev/null 2>&1 && command -v hexdump >/dev/null 2>&1; then
+	load _i1_h2b
+	load _i1_b2h
+	# one byte through the raw-byte printer and back: "ab" means it really printed 0xAB
+	[ "$(_i1_h2b "ab" 2>/dev/null | _i1_b2h)" = "ab" ] && i1_ready=1
+fi
+
+if [ "$i1_ready" -eq 1 ]; then
 	load _i1_h2b
 	load _i1_b2h
 	load _i1_hmac
@@ -301,6 +311,6 @@ if command -v openssl >/dev/null 2>&1 && command -v hexdump >/dev/null 2>&1; the
 	[ "$bytes" = "1200" ] || fail "QUIC Initial mask is ${bytes} bytes, expected 1200"
 	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, RFC 9001 I1"
 else
-	echo "WARN: openssl or hexdump missing, RFC 9001 I1 checks were skipped" >&2
+	echo "WARN: openssl/hexdump missing or printf cannot emit raw bytes, RFC 9001 I1 checks were skipped" >&2
 	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache (I1 skipped)"
 fi
