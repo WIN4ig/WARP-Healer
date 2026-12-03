@@ -6,9 +6,6 @@ msgstr ""
 msgid "Used only to verify if Internet access is available (simple ping)"
 msgstr "Используется только для проверки наличия доступа в Интернет (простой ping-тест)"
 
-msgid "No working WARP yet (round %s)"
-msgstr "Рабочий WARP пока не найден (раунд %s)"
-
 msgid "All checks OK"
 msgstr "Все проверки пройдены"
 
@@ -38,6 +35,9 @@ msgstr "Активен оптимальный профиль AWG"
 
 msgid "Initial AWG restored"
 msgstr "Исходный профиль AWG восстановлен"
+
+msgid "Initial AWG restored, checks failed"
+msgstr "Исходный профиль AWG восстановлен, проверки не проходят"
 
 msgid "AWG autotune failed"
 msgstr "Автоподбор AWG не удался"
@@ -201,8 +201,8 @@ msgstr "Профиль AWG"
 msgid "Updated"
 msgstr "Обновлено"
 
-msgid "Waiting for first service run..."
-msgstr "Ожидание первого запуска сервиса..."
+msgid "No WARP interfaces configured yet"
+msgstr "Интерфейсы WARP ещё не настроены"
 
 msgid "WARP check started."
 msgstr "Запущена проверка WARP."
@@ -225,8 +225,8 @@ msgstr "Журнал пока пуст."
 msgid "Current WARP Status"
 msgstr "Текущее состояние WARP"
 
-msgid "WARP-Healer WARP"
-msgstr "WARP-Healer WARP"
+msgid "WARP-Healer"
+msgstr "WARP-Healer"
 
 msgid "Monitors WARP availability via WireGuard/AmneziaWG and automatically changes the endpoint and port if connection issues are detected."
 msgstr "Отслеживает доступность WARP через WireGuard/AmneziaWG и автоматически меняет endpoint и порт при проблемах с подключением."

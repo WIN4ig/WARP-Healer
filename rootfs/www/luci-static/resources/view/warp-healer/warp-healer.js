@@ -42,42 +42,38 @@ return view.extend({
 			msg = msg.slice(0, -15);
 		}
 
-		var res;
-		var m = msg.match(/^No working WARP yet \(round (\d+)\)$/);
-		if (m) {
-			res = _('No working WARP yet (round %s)').format(m[1]);
-		} else {
-			var map = {
-				'All checks OK': _('All checks OK'),
-				'Switched & verified OK': _('Switched & verified OK'),
-				'Searching working endpoint': _('Searching working endpoint'),
-				'Stage 1: searching working AWG profile': _('Stage 1: searching working AWG profile'),
-				'Stage 2: optimizing AWG profile': _('Stage 2: optimizing AWG profile'),
-				'AWG profile active': _('AWG profile active'),
-				'AWG profile active (rollback)': _('AWG profile active (rollback)'),
-				'AWG profile active (polish reverted)': _('AWG profile active (polish reverted)'),
-				'Ideal AWG active': _('Ideal AWG active'),
-				'Initial AWG restored': _('Initial AWG restored'),
-				'AWG autotune failed': _('AWG autotune failed'),
-				'Autotune failed; previous AWG restored': _('Autotune failed; previous AWG restored'),
-				'Autotune failed; reserve WARP active': _('Autotune failed; reserve WARP active'),
-				'Cannot initialize probe interface': _('Cannot initialize probe interface'),
-				'Cannot register WARP probe account': _('Cannot register WARP probe account'),
-				'No checks configured': _('No checks configured'),
-				'Not a WireGuard/AmneziaWG interface': _('Not a WireGuard/AmneziaWG interface'),
-				'Kept basic working tunnel (no strict match)': _('Kept basic working tunnel (no strict match)'),
-				'Fallback tunnel active (seeking strict match)': _('Fallback tunnel active (seeking strict match)'),
-				'No working WARP endpoint found': _('No working WARP endpoint found'),
-				'No other node found; kept current': _('No other node found; kept current'),
-				'Cannot determine current node; kept current': _('Cannot determine current node; kept current'),
-				'Cannot determine current node': _('Cannot determine current node'),
-				'Manual endpoint switch failed; kept current': _('Manual endpoint switch failed; kept current'),
-				'Manual endpoint switch failed': _('Manual endpoint switch failed'),
-				'Base Internet unavailable': _('Base Internet unavailable'),
-				'Base Internet check failed': _('Base Internet check failed')
-			};
-			res = map[msg] || msg;
-		}
+		var map = {
+			'All checks OK': _('All checks OK'),
+			'Switched & verified OK': _('Switched & verified OK'),
+			'Searching working endpoint': _('Searching working endpoint'),
+			'Stage 1: searching working AWG profile': _('Stage 1: searching working AWG profile'),
+			'Stage 2: optimizing AWG profile': _('Stage 2: optimizing AWG profile'),
+			'Stage 2: confirming the tuned profile': _('Stage 2: confirming the tuned profile'),
+			'AWG profile active': _('AWG profile active'),
+			'AWG profile active (rollback)': _('AWG profile active (rollback)'),
+			'AWG profile active (polish reverted)': _('AWG profile active (polish reverted)'),
+			'Ideal AWG active': _('Ideal AWG active'),
+			'Initial AWG restored': _('Initial AWG restored'),
+			'Initial AWG restored, checks failed': _('Initial AWG restored, checks failed'),
+			'AWG autotune failed': _('AWG autotune failed'),
+			'Autotune failed; previous AWG restored': _('Autotune failed; previous AWG restored'),
+			'Autotune failed; reserve WARP active': _('Autotune failed; reserve WARP active'),
+			'Cannot initialize probe interface': _('Cannot initialize probe interface'),
+			'Cannot register WARP probe account': _('Cannot register WARP probe account'),
+			'No checks configured': _('No checks configured'),
+			'Not a WireGuard/AmneziaWG interface': _('Not a WireGuard/AmneziaWG interface'),
+			'Kept basic working tunnel (no strict match)': _('Kept basic working tunnel (no strict match)'),
+			'Fallback tunnel active (seeking strict match)': _('Fallback tunnel active (seeking strict match)'),
+			'No working WARP endpoint found': _('No working WARP endpoint found'),
+			'No other node found; kept current': _('No other node found; kept current'),
+			'Cannot determine current node; kept current': _('Cannot determine current node; kept current'),
+			'Cannot determine current node': _('Cannot determine current node'),
+			'Manual endpoint switch failed; kept current': _('Manual endpoint switch failed; kept current'),
+			'Manual endpoint switch failed': _('Manual endpoint switch failed'),
+			'Base Internet unavailable': _('Base Internet unavailable'),
+			'Base Internet check failed': _('Base Internet check failed')
+		};
+		var res = map[msg] || msg;
 
 		if (chkFail)
 			res = _('%s (failed check: %s)').format(res, chkFail);
@@ -455,7 +451,7 @@ return view.extend({
 			return E('div', { 'style': 'margin-bottom:12px;padding:12px;background:var(--background-color-low,#f8f9fa);border:1px solid var(--border-color-medium,#ddd);border-radius:6px;' }, cardNodes);
 		}) : [
 			E('div', { 'style': 'margin-bottom:12px;padding:10px;border:1px solid var(--border-color-medium,#ddd);border-radius:6px;' }, [
-				E('span', {}, data.message ? (data.updated + ': ' + self.translateStatusMsg(data.message)) : _('Waiting for first service run...')),
+				E('span', {}, _('No WARP interfaces configured yet')),
 				E('button', {
 					'class': 'cbi-button cbi-button-action',
 					'style': 'margin-left:10px;',
@@ -493,7 +489,7 @@ return view.extend({
 		var m, s, o;
 		var self = this;
 
-		m = new form.Map(conf, _('WARP-Healer WARP'),
+		m = new form.Map(conf, _('WARP-Healer'),
 			_('Monitors WARP availability via WireGuard/AmneziaWG and automatically changes the endpoint and port if connection issues are detected.'));
 
 		s = m.section(form.TypedSection, 'warp-healer', _('General Settings'));
@@ -546,7 +542,6 @@ return view.extend({
 		o.default = '150';
 		o.placeholder = '150';
 		o.rmempty = true;
-		o.editable = true;
 		o.depends('check_delay', '1');
 
 		o = s.option(form.Value, 'max_http_ms', _('Max HTTPS time (ms)'),
@@ -555,7 +550,6 @@ return view.extend({
 		o.default = '3000';
 		o.placeholder = '3000';
 		o.rmempty = true;
-		o.editable = true;
 		o.depends('check_delay', '1');
 
 		o = s.option(form.Value, 'min_speed_kbps', _('Min speed (kbps)'),
@@ -564,7 +558,6 @@ return view.extend({
 		o.default = '500';
 		o.placeholder = '500';
 		o.rmempty = true;
-		o.editable = true;
 		o.depends('check_delay', '1');
 
 		var listTextValue = function (section_id) {
@@ -587,14 +580,15 @@ return view.extend({
 		o = s.option(widgets.NetworkSelect, 'iface', _('Interface'));
 		o.nocreate = true;
 		o.optional = false;
-		o.multiple = false;
 		o.validate = function (section_id, value) {
 			if (!value)
 				return _('Interface must be selected.');
 			var proto = uci.get('network', value, 'proto');
 			if (proto !== 'amneziawg' && proto !== 'wireguard')
 				return _('Selected interface must use AmneziaWG or WireGuard protocol.');
-			var sids = this.section ? this.section.cfgsections() : [];
+			// the modal's NamedSection knows only its own row, so read the rows from the shared data
+			var sids = (this.map.data.sections(this.map.config, 'interface') || [])
+				.map(function (s) { return s['.name']; });
 			for (var i = 0; i < sids.length; i++) {
 				if (sids[i] === section_id)
 					continue;
