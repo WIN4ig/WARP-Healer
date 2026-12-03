@@ -36,6 +36,18 @@ msgstr "Активен оптимальный профиль AWG"
 msgid "Initial AWG restored"
 msgstr "Исходный профиль AWG восстановлен"
 
+msgid "Last verified state restored"
+msgstr "Возвращено последнее проверенное состояние"
+
+msgid "Checks failed, re-checking before acting"
+msgstr "Проверки не проходят, перед действиями — повторная проверка"
+
+msgid "Degraded"
+msgstr "Ухудшено"
+
+msgid "Autotune failed; only basic traffic works"
+msgstr "Автоподбор не удался; идёт только базовый трафик"
+
 msgid "Initial AWG restored, checks failed"
 msgstr "Исходный профиль AWG восстановлен, проверки не проходят"
 
