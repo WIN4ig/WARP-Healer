@@ -9,6 +9,8 @@
 - вся оперативная динамика в RAM (`/tmp`), на flash — только конфиг и бэкап AWG-профиля;
 - один писатель состояния под общим lock, CLI-действия только кладут флаг в `/tmp`.
 
+Репозиторий: https://github.com/WIN4ig/warp-healer.
+
 ## Требования
 
 - OpenWrt 25.12 или новее (пакеты `apk`; для 24.10 и старее нужен `.ipk`-вариант);
@@ -18,9 +20,25 @@
 - hexdump из busybox (`CONFIG_BUSYBOX_CONFIG_HEXDUMP`) — для генерации масок; без него скрипт
   работает с упрощёнными масками.
 
-## Установка
+## Установка и обновление
 
-Пакеты публикуются в Releases:
+Одна команда — и установка, и обновление до последнего релиза (OpenWrt 25.12+, `apk`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh
+```
+
+Закрепить версию:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh -s v1.0.0
+```
+
+Скрипт [`install.sh`](install.sh) скачивает три пакета релиза из GitHub, ставит их через
+`apk add --allow-untrusted`, включает и перезапускает сервис, обновляет ACL LuCI. Конфиг
+`/etc/config/warp-healer` при установке и обновлении не перезаписывается.
+
+Вручную то же самое из файлов релиза:
 
 ```sh
 apk add --allow-untrusted ./warp-healer-1.0.0-r1-all.apk \
@@ -38,6 +56,7 @@ apk list -I | grep warp
 ```
 
 После установки в LuCI появляется **Службы → WARP-Healer**, сервис включён и запущен.
+Удаление: `apk del luci-i18n-warp-healer-ru luci-app-warp-healer warp-healer`.
 
 ## Быстрый старт
 
