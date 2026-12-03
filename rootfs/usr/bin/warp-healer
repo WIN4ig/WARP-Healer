@@ -3186,6 +3186,7 @@ process_section() {
 	local f_tr_iface f_tr_all f_sw_iface f_sw_all f_swn_iface f_swn_all f_at_iface f_at_all f_rst_iface
 	local f_use_iface="" f_drop_iface="" use_ep="" use_h="" use_p="" drop_ep="" dry_res="" dry_colo="" dry_rtt=""
 	local is_manual_trigger=0 is_manual_action=0 switch_node_only=0 excluded_colo=""
+	local fb_basic=0 fb_switched=0 fb_rt_msg=""
 
 	_RUNTIME_ONLY=0
 	_MANUAL_REPAIR=0
@@ -3488,7 +3489,8 @@ process_section() {
 		# two attempts: a single failed trace right after a rekey must not look like a dead tunnel
 		if get_trace_colo "$dev" 2 >/dev/null 2>&1; then
 			live_basic_ok=1
-			rm -f "$fail_file" "$cd_file"
+			# keep fail_count/cd_file: they count failed passes, and basic traffic working
+			# must not hide that the checks keep failing (that is what arms the profile tune)
 		fi
 
 		# Hysteresis first: one failed check on a live tunnel gets a second look, not surgery.
@@ -3763,70 +3765,28 @@ process_section() {
 		fi
 
 		if [ "$live_basic_ok" -eq 1 ] && get_trace_colo "$dev" 1 >/dev/null 2>&1; then
-			rm -f "$fail_file" "$cd_file" "$bo_file"
-			log_warp_healer "$iface: no strict match in round $round, keeping existing working WARP tunnel; will retry next cycle"
+			# The tunnel still carries basic traffic, so keep it, but the ladder is not done:
+			# a different AWG profile may be what makes the checks pass again.
+			fb_basic=1
+			rm -f "$bo_file"
+			log_warp_healer "$iface: no strict match in round $round, keeping the basic tunnel; checking the AWG profile next"
 			cleanup_probe_iface
-			local fb_pm="" fb_rtt="" fb_loss="0" fb_spd=""
-			fb_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
-			fb_rtt=${fb_pm%%|*}; fb_loss=${fb_pm##*|}
-			[ -z "$fb_pm" ] && { fb_rtt=""; fb_loss="0"; }
-			fb_spd=$(speed_kbps_dev "$dev" || true)
-			cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
-			cur_colo=$(get_trace_colo "$dev" 1 || true)
-			write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$fb_rtt" "$fb_spd" "Kept basic working tunnel (no strict match)${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$fb_loss"
-			return 0
 		fi
 
 		# fb_node_ok: a filtered-out colo must never be adopted, even as a reserve tunnel
-		if [ "$fb_node_ok" -eq 1 ] && [ -n "$fb_ep" ] && split_endpoint "$fb_ep"; then
-			rm -f "$fail_file" "$cd_file" "$bo_file"
-			local fb_host="$_EP_HOST" fb_port="$_EP_PORT" fb_pm="" fb_rtt="" fb_loss="0" fb_spd="" rt_msg=""
+		if [ "$fb_basic" -eq 0 ] && [ "$fb_node_ok" -eq 1 ] && [ -n "$fb_ep" ] && split_endpoint "$fb_ep"; then
+			local fb_host="$_EP_HOST" fb_port="$_EP_PORT" rt_msg=""
 			log_warp_healer "$iface: restoring basic working WARP fallback ${fb_ep} (colo=${fb_colo:-?}); will keep seeking strict match on next cycle"
 			cleanup_probe_iface
 			if apply_endpoint_runtime "$iface" "$wg_sec" "$fb_host" "$fb_port"; then
 				commit_endpoint_uci "$iface" "$wg_sec" "$fb_host" "$fb_port"
 				[ "$_RUNTIME_ONLY" -eq 1 ] && rt_msg=" (runtime only)"
-				fb_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
-				fb_rtt=${fb_pm%%|*}; fb_loss=${fb_pm##*|}
-				[ -z "$fb_pm" ] && { fb_rtt=""; fb_loss="0"; }
-				fb_spd=$(speed_kbps_dev "$dev" || true)
-				write_status "$iface" "fallback" "$fb_ep" "$fb_colo" "$fb_rtt" "$fb_spd" "Fallback tunnel active (seeking strict match)${rt_msg}" "$fb_loss"
-				return 0
+				fb_basic=1
+				fb_switched=1
+				fb_rt_msg="$rt_msg"
 			fi
 		fi
 
-		fail_count=$((fail_count + 1))
-		echo "$fail_count" > "$fail_file"
-
-		if [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -ge "$awg_autotune" ]; then
-			now=$(date +%s)
-			cd_until=0; cd_fails=0
-			if [ -f "$cd_file" ]; then
-				IFS='|' read -r cd_until cd_fails < "$cd_file" 2>/dev/null || true
-				case "$cd_until" in ''|*[!0-9]*) cd_until=0 ;; esac
-				case "$cd_fails" in ''|*[!0-9]*) cd_fails=0 ;; esac
-			fi
-
-			if [ "$now" -ge "$cd_until" ]; then
-				if check_internet; then
-					if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 0 "$cur_ep"; then
-						rm -f "$fail_file" "$cd_file" "$bo_file"
-						return 0
-					fi
-					cd_fails=$((cd_fails + 1))
-					if [ "$cd_fails" -eq 1 ]; then
-						cd_until=$((now + 900))
-						log_warp_healer "$iface: AWG autotune failed, entering 15m cooldown before next AWG sweep"
-					else
-						cd_until=$((now + 1800))
-						log_warp_healer "$iface: AWG autotune failed (#$cd_fails), entering 30m cooldown"
-					fi
-					printf "%s|%s\n" "$cd_until" "$cd_fails" > "$cd_file"
-				fi
-			else
-				log_warp_healer "$iface: AWG autotune in cooldown ($((cd_until - now))s remaining)"
-			fi
-		fi
 	done
 
 	if [ "$_ROUND_ANY_HS" -eq 0 ] && [ -f "$pre_round_file" ]; then
@@ -3865,6 +3825,61 @@ process_section() {
 			write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "No other node found; kept current" "$cur_loss"
 			return 0
 		fi
+	fi
+
+	fail_count=$((fail_count + 1))
+	echo "$fail_count" > "$fail_file"
+
+	# Authoritative check at the end of the pass: is anything still working?
+	if [ "$fb_basic" -eq 0 ] && get_trace_colo "$dev" 2 >/dev/null 2>&1; then
+		fb_basic=1
+	fi
+
+	if [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -ge "$awg_autotune" ]; then
+	now=$(date +%s)
+	cd_until=0; cd_fails=0
+	if [ -f "$cd_file" ]; then
+		IFS='|' read -r cd_until cd_fails < "$cd_file" 2>/dev/null || true
+		case "$cd_until" in ''|*[!0-9]*) cd_until=0 ;; esac
+		case "$cd_fails" in ''|*[!0-9]*) cd_fails=0 ;; esac
+	fi
+
+		if [ "$now" -ge "$cd_until" ]; then
+			if check_internet; then
+				if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 0 "$cur_ep"; then
+					rm -f "$fail_file" "$cd_file" "$bo_file"
+					return 0
+				fi
+				cd_fails=$((cd_fails + 1))
+				if [ "$cd_fails" -eq 1 ]; then
+					cd_until=$((now + 900))
+					log_warp_healer "$iface: AWG autotune failed, entering 15m cooldown before next AWG sweep"
+				else
+					cd_until=$((now + 1800))
+					log_warp_healer "$iface: AWG autotune failed (#$cd_fails), entering 30m cooldown"
+				fi
+				printf "%s|%s\n" "$cd_until" "$cd_fails" > "$cd_file"
+			fi
+		else
+			log_warp_healer "$iface: AWG autotune in cooldown ($((cd_until - now))s remaining)"
+		fi
+	fi
+	if [ "$fb_basic" -eq 1 ]; then
+		# Ladder exhausted for this pass: something works (basic traffic), the rest does not.
+		local fb_pm="" fb_rtt="" fb_loss="0" fb_spd="" fb_msg=""
+		cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
+		cur_colo=$(get_trace_colo "$dev" 1 || true)
+		fb_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
+		fb_rtt=${fb_pm%%|*}; fb_loss=${fb_pm##*|}
+		[ -z "$fb_pm" ] && { fb_rtt=""; fb_loss="0"; }
+		fb_spd=$(speed_kbps_dev "$dev" || true)
+		if [ "$fb_switched" -eq 1 ]; then
+			fb_msg="Fallback tunnel active (seeking strict match)$fb_rt_msg"
+		else
+			fb_msg="Kept basic working tunnel (no strict match)"
+		fi
+		write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$fb_rtt" "$fb_spd" "${fb_msg}${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$fb_loss"
+		return 0
 	fi
 
 	if [ "$attempts" -gt 0 ]; then
