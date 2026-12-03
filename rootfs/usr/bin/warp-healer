@@ -4,7 +4,6 @@ set -f
 umask 077
 . /lib/functions.sh
 
-LOCK_FILE="/tmp/lock/warp-healer.lock"
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
 STATUS_FILE="/tmp/warp-healer-status.json"
@@ -12,7 +11,12 @@ LOG_FILE="/tmp/warp-healer-log.txt"
 SUBNETS_FILE="/etc/warp-healer.subnets"
 PROBE_IFACE="awg_probe"
 PROBE_TABLE=555
+# 555 is reserved for the probe: cleanup_probe_iface flushes the whole table on every exit,
+# so a policy-routing rule of your own must not live there.
 PROBE_ACCT="/tmp/warp-healer-probe.acct"
+# The probe interface is judged by reachability only: its WARP account has a different egress
+# than the live tunnel, so the user's own checks are applied on the live interface instead.
+PROBE_NEUTRAL_CHECKS="1.1.1.1 | https://1.1.1.1"
 LEGACY_PROBE_ACCT="/etc/wdoc-warp-probe.acct"
 OLD_PROBE_ACCT="/tmp/wdoc-warp-probe-acct"
 PROBE_KEY_FILE="/tmp/warp-healer-probe.key"
@@ -216,23 +220,12 @@ acquire_lock() {
 	if [ "$DRY_RUN" -eq 1 ]; then
 		return 0
 	fi
-	if command -v lock >/dev/null 2>&1; then
-		if lock -n "$LOCK_FILE" 2>/dev/null; then
-			LOCK_MODE="bin"
-			return 0
-		fi
-		# Check if lock-file cannot even be opened/created vs genuinely busy
-		if [ ! -e "$LOCK_FILE" ] && ! (: > "$LOCK_FILE") 2>/dev/null; then
-			logger -p daemon.err -t warp_healer "lock failed on $LOCK_FILE (not writable)"
-		fi
-		return 1
-	fi
 	if mkdir "$LOCK_DIR" 2>/dev/null; then
 		LOCK_MODE="dir"
 		echo "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
 		return 0
 	fi
-	# Stale PID recovery for mkdir fallback lock
+	# Stale PID recovery
 	if [ -d "$LOCK_DIR" ]; then
 		local old_pid="" stale=0
 		old_pid=$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)
@@ -256,12 +249,9 @@ acquire_lock() {
 
 release_lock() {
 	[ "$DRY_RUN" -eq 1 ] && return 0
-	if [ "$LOCK_MODE" = "bin" ]; then
-		lock -u "$LOCK_FILE" 2>/dev/null || true
-	elif [ "$LOCK_MODE" = "dir" ]; then
-		rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
-		rmdir "$LOCK_DIR" 2>/dev/null || true
-	fi
+	[ "$LOCK_MODE" = "dir" ] || return 0
+	rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
+	rmdir "$LOCK_DIR" 2>/dev/null || true
 	LOCK_MODE=""
 }
 
@@ -1480,7 +1470,9 @@ check_iface_strict() {
 	_SPEED_FAILED=0
 
 	if [ "$iface" = "$PROBE_IFACE" ]; then
-		config_list_foreach "$section" probe_checks _eval_check_item
+		# always reachability only: the probe account has its own egress, so the user's
+		# checks are applied on the live interface instead of here
+		_eval_check_item "$PROBE_NEUTRAL_CHECKS"
 	fi
 	[ "$_CHK_COUNT" -eq 0 ] && config_list_foreach "$section" checks _eval_check_item
 
@@ -2099,10 +2091,20 @@ setup_probe_iface() {
 		return 1
 	fi
 
-	ip -4 route replace default dev "$PROBE_IFACE" table "$PROBE_TABLE"
-	ip -6 route replace default dev "$PROBE_IFACE" table "$PROBE_TABLE"
-	ip -4 rule add oif "$PROBE_IFACE" lookup "$PROBE_TABLE" pref 50
-	ip -6 rule add oif "$PROBE_IFACE" lookup "$PROBE_TABLE" pref 50
+	# Without the rule the probe traffic leaves through the WAN, where WARP endpoints answer
+	# normally, so every candidate would look healthy. Refuse to probe instead.
+	ip -4 route replace default dev "$PROBE_IFACE" table "$PROBE_TABLE" 2>/dev/null || {
+		log_warp_healer "$src_iface: probe route in table $PROBE_TABLE failed"
+		cleanup_probe_iface
+		return 1
+	}
+	ip -6 route replace default dev "$PROBE_IFACE" table "$PROBE_TABLE" 2>/dev/null || true
+	if ! ip -4 rule add oif "$PROBE_IFACE" lookup "$PROBE_TABLE" pref 50 2>/dev/null; then
+		log_warp_healer "$src_iface: probe ip rule add failed (ip-full installed?)"
+		cleanup_probe_iface
+		return 1
+	fi
+	ip -6 rule add oif "$PROBE_IFACE" lookup "$PROBE_TABLE" pref 50 2>/dev/null || true
 	return 0
 }
 
@@ -2402,11 +2404,9 @@ rollback_live_awg_and_ep() {
 	local h="" p=""
 	[ -n "$ep" ] && split_endpoint "$ep" && { h="$_EP_HOST"; p="$_EP_PORT"; }
 	log_warp_healer "$iface: rolling back AWG and endpoint to pre-autotune state"
-	if [ -n "$jc" ] && [ -n "$jmin" ] && [ -n "$jmax" ]; then
-		apply_awg_params "$iface" "$wg_sec" "$h" "$p" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt"
-	elif [ -n "$ep" ]; then
-		rollback_live_endpoint "$iface" "$wg_sec" "$ep"
-	fi
+	# empty arguments mean "delete the key", so this also restores a profile that had no
+	# explicit Jc/Jmin/Jmax in UCI at all
+	apply_awg_params "$iface" "$wg_sec" "$h" "$p" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt"
 }
 
 eval_awg_profile() {
@@ -2534,7 +2534,7 @@ is_polish_acceptable() {
 }
 
 run_awg_autotune() {
-	local iface="$1" section="$2" check_logic="$3" port_mode="$4" node_mode="$5" nodes="$6" wg_sec="$7" manual_mode="${8:-0}" cur_ep="${9:-}" polish_obf="${10:-0}"
+	local iface="$1" section="$2" check_logic="$3" port_mode="$4" node_mode="$5" nodes="$6" wg_sec="$7" manual_mode="${8:-0}" cur_ep="${9:-}"
 	local ep_pool ep ep_host ep_port tool="awg" hfile deadline
 	local draft_found=0 draft_ep=""
 	local draft_jc="" draft_jmin="" draft_jmax="" draft_i1="" draft_i2="" draft_i3="" draft_i4="" draft_i5="" draft_rt=""
@@ -2543,7 +2543,7 @@ run_awg_autotune() {
 	local rand_jc rand_jmin rand_jmax rand_i1 rand_rt
 	local best_jc best_jmin best_jmax best_i1 best_i2 best_i3 best_i4 best_i5 best_rt base_rtt base_spd live_rtt live_spd
 	local try_jc try_win try_jmin try_jmax try_i1 improved=0 final_colo="" live_dev nrc rt_suffix=""
-	local keep_cur_ep=0
+	local keep_cur_ep=0 ep_note=""
 
 	deadline=$(( $(date +%s) + 240 ))
 	backup_initial_awg_once "$iface"
@@ -2615,11 +2615,14 @@ EOF
 	# passes the strict checks, tune on its own endpoint: rekeying onto a random one can land
 	# on a Cloudflare egress that cannot reach the checked hosts (ntc.party and friends).
 	keep_cur_ep=0
+	ep_note=""
 	if [ "$manual_mode" -eq 1 ] && [ -n "$cur_ep" ] && check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
 		log_warp_healer "$iface: live tunnel passes all checks, tuning AWG on the current endpoint $cur_ep only"
 		ep_pool="$cur_ep"
 		keep_cur_ep=1
+		ep_note=" on the current endpoint"
 	else
+		[ "$manual_mode" -eq 1 ] && log_warp_healer "$iface: current endpoint does not pass the checks, tuning on the test pool (the endpoint may change)"
 		ep_pool=$(pick_test_endpoints "$iface" "$port_mode" "$node_mode" "$nodes" "$cur_ep")
 	fi
 	p_idx=0
@@ -2637,10 +2640,14 @@ EOF
 		[ -z "$_OVR_JC" ] && continue
 		p_idx=$((p_idx + 1))
 
-		setup_probe_iface "$iface" "override" || continue
+		if ! setup_probe_iface "$iface" "override"; then
+			[ "$_PROBE_ERR" = "register" ] && return 1
+			continue
+		fi
 
 		for ep in $ep_pool; do
 			[ "$STOP_REQ" -eq 1 ] && break
+			[ "$(date +%s)" -ge "$deadline" ] && break
 			split_endpoint "$ep" || continue
 			ep_host="$_EP_HOST"
 			ep_port="$_EP_PORT"
@@ -2669,6 +2676,7 @@ EOF
 			local ex ex_h ex_p ex_colo
 			for ex in 1 2 3 4; do
 				[ "$STOP_REQ" -eq 1 ] && break
+				[ "$(date +%s)" -ge "$deadline" ] && break
 				ex_h=$(random_warp_ip)
 				_RAND_SEQ=$((_RAND_SEQ + 1))
 				if [ "$port_mode" = "all" ] && [ "$ex" -eq 4 ]; then
@@ -2698,7 +2706,7 @@ EOF
 	rm -f "$cand_file"
 
 	if [ "$draft_found" -ne 1 ]; then
-		log_warp_healer "$iface: Stage 1 AWG search found no strictly working profile after $p_idx/$p_total preset(s) (240s deadline)${keep_cur_ep:+ on the current endpoint}; keeping current configuration"
+		log_warp_healer "$iface: Stage 1 AWG search found no strictly working profile after $p_idx/$p_total preset(s) (240s deadline)${ep_note}; keeping current configuration"
 		cleanup_probe_iface
 		return 1
 	fi
@@ -2723,7 +2731,7 @@ EOF
 	[ "$_RUNTIME_ONLY" -eq 1 ] && rt_suffix=" (runtime only)"
 	write_status "$iface" "autotune" "$draft_ep" "" "" "" "Stage 2: optimizing AWG profile"
 
-	log_warp_healer "$iface: starting Stage 2 (optimizing AWG parameters on $PROBE_IFACE, polish_obf=$polish_obf)"
+	log_warp_healer "$iface: starting Stage 2 (optimizing AWG parameters on $PROBE_IFACE)"
 	best_jc="$draft_jc"; best_jmin="$draft_jmin"; best_jmax="$draft_jmax"
 	best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"
 
@@ -2732,7 +2740,7 @@ EOF
 
 	live_dev=$(resolve_dev "$iface")
 	if ! eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2; then
-		log_warp_healer "$iface: AWG baseline failed repeatability check on probe, verifying live interface"
+		log_warp_healer "$iface: AWG baseline failed repeatability check on probe${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}, verifying live interface"
 		cleanup_probe_iface
 		if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
 			save_awg_history "$iface" "${best_jc}|${best_jmin}|${best_jmax}|${best_i1}|${best_i2}|${best_i3}|${best_i4}|${best_i5}|${best_rt}"
@@ -2751,8 +2759,7 @@ EOF
 	fi
 	base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"
 
-	if [ "$polish_obf" = "1" ]; then
-		if [ "$best_rt" = "1" ] && [ "$(date +%s)" -lt "$deadline" ]; then
+	if [ "$best_rt" = "1" ] && [ "$(date +%s)" -lt "$deadline" ]; then
 			_OVR_RT="0"
 			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
 			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
@@ -2790,7 +2797,6 @@ EOF
 			done
 			_OVR_I1="$best_i1"
 		fi
-	fi
 
 	if setup_probe_iface "$iface" "override" >/dev/null 2>&1; then
 		if [ "$best_jc" -gt 2 ] 2>/dev/null && [ "$(date +%s)" -lt "$deadline" ]; then
@@ -2829,7 +2835,7 @@ EOF
 
 	if [ "$improved" -eq 1 ]; then
 		log_warp_healer "$iface: Stage 2 ideal AWG ready ($(format_awg_desc "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_rt" "$best_i3" "$best_i4" "$best_i5"), RTT=${base_rtt}ms, ${base_spd}kbps), applying to $iface"
-		apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" || true
+		apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" || improved=0
 		[ "$_RUNTIME_ONLY" -eq 1 ] && rt_suffix=" (runtime only)"
 	else
 		log_warp_healer "$iface: Stage 2 confirmed AWG profile is already minimal/optimal (RTT=${base_rtt}ms, ${base_spd}kbps)"
@@ -2856,6 +2862,13 @@ EOF
 				apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" || true
 				if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
 					save_awg_history "$iface" "${draft_jc}|${draft_jmin}|${draft_jmax}|${draft_i1}|${draft_i2}|${draft_i3}|${draft_i4}|${draft_i5}|${draft_rt}"
+					# the numbers above were measured on the profile that just failed the soak
+					final_colo=$(get_trace_colo "$live_dev" 1 || true)
+					local rv_pm="" rv_loss="0"
+					rv_pm=$(ping_metrics_dev "$live_dev" "1.1.1.1" || true)
+					live_rtt=${rv_pm%%|*}; live_loss=${rv_pm##*|}
+					[ -z "$rv_pm" ] && { live_rtt=""; live_loss="0"; }
+					live_spd=$(speed_kbps_dev "$live_dev" || true)
 					write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active (polish reverted)${rt_suffix}" "$live_loss"
 					return 0
 				fi
@@ -3018,7 +3031,7 @@ cleanup_stale_iface_status() {
 
 process_section() {
 	local section="$1"
-	local iface check_logic attempts port_mode node_mode nodes awg_autotune polish_obf
+	local iface check_logic attempts port_mode node_mode nodes awg_autotune
 	local wg_sec tool proto dev cur_colo="" cur_ep="" prev_ep="" cur_rtt="" cur_spd="" live_basic_ok=0 need_search=0
 	local round_max attempt ep_host ep_port ep_fmt probe_colo nrc consec_no_hs=0
 	local fb_ep="" fb_colo="" fb_node_ok=0 round=0 max_rounds=1
@@ -3048,7 +3061,6 @@ process_section() {
 	config_get port_mode "$section" port_mode primary
 	config_get node_mode "$section" node_mode disabled
 	config_get awg_autotune "$section" awg_autotune 2
-	config_get polish_obf "$section" awg_polish_obfuscation 0
 
 	case "$check_logic" in
 		all|any) ;;
@@ -3065,10 +3077,6 @@ process_section() {
 	case "$awg_autotune" in
 		0|1|2) ;;
 		*) [ "${_PASS_NUM:-1}" -eq 1 ] && log_warp_healer "$iface: invalid awg_autotune '$awg_autotune', fallback to 2"; awg_autotune="2" ;;
-	esac
-	case "$polish_obf" in
-		0|1) ;;
-		*) [ "${_PASS_NUM:-1}" -eq 1 ] && log_warp_healer "$iface: invalid awg_polish_obfuscation '$polish_obf', fallback to 0"; polish_obf="0" ;;
 	esac
 	_NODES_ACC=""
 	config_list_foreach "$section" nodes _collect_node
@@ -3136,24 +3144,35 @@ process_section() {
 	if [ -f "$f_rst_iface" ]; then
 		rm -f "$f_rst_iface" "$fail_file" "$cd_file" "$bo_file"
 		if [ "$proto" = "amneziawg" ] && restore_initial_awg "$iface" "$wg_sec"; then
+			local rst_msg="Initial AWG restored" rst_pm="" rst_loss="0"
 			cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 			cur_colo=$(get_trace_colo "$dev" 2 || true)
-			cur_rtt=$(ping_avg_ms_dev "$dev" "1.1.1.1" || true)
+			rst_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
+			cur_rtt=${rst_pm%%|*}; rst_loss=${rst_pm##*|}
+			[ -z "$rst_pm" ] && { cur_rtt=""; rst_loss="0"; }
 			cur_spd=$(speed_kbps_dev "$dev" || true)
-			if [ "$_RUNTIME_ONLY" -eq 1 ]; then
-				write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Initial AWG restored (runtime only)"
-			else
-				write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Initial AWG restored"
+			[ "$_RUNTIME_ONLY" -eq 1 ] && rst_msg="$rst_msg (runtime only)"
+			# a restored profile is not "ok" until it actually passes the checks
+			if check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
+				write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "$rst_msg" "$rst_loss"
+				return 0
 			fi
-			return 0
+			log_warp_healer "$iface: restored AWG profile does not pass the checks${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}"
+			if [ -n "$cur_colo" ]; then
+				write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Initial AWG restored, checks failed" "$rst_loss"
+				return 0
+			fi
+			write_status "$iface" "error" "$cur_ep" "" "" "" "Initial AWG restored, checks failed"
+			return 1
 		fi
+		log_warp_healer "$iface: cannot restore the initial AWG profile (no backup, or not AmneziaWG)"
 	fi
 
 	if [ -f "$f_at_iface" ] || [ -f "$f_at_all" ]; then
 		rm -f "$f_at_iface" "$bo_file"
 		if [ "$proto" = "amneziawg" ]; then
 			log_warp_healer "$iface: manual AWG autotune triggered"
-			if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 1 "$cur_ep" "$polish_obf"; then
+			if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 1 "$cur_ep"; then
 				rm -f "$fail_file" "$cd_file" "$bo_file"
 				return 0
 			fi
@@ -3187,6 +3206,8 @@ process_section() {
 			fi
 			write_status "$iface" "error" "$cur_ep" "" "" "" "AWG autotune failed"
 			return 1
+		else
+			log_warp_healer "$iface: AWG tuning is only available for AmneziaWG"
 		fi
 	fi
 
@@ -3494,6 +3515,7 @@ process_section() {
 				if [ -n "$probe_colo" ]; then
 					fb_ep="$ep_fmt"
 					fb_colo="$probe_colo"
+					fb_node_ok=1
 				fi
 			fi
 
@@ -3558,6 +3580,7 @@ process_section() {
 				return 0
 			fi
 			record_probe_result "$iface" "$best_cand_ep" "$best_cand_colo" "ecmp_fail" "$best_cand_rtt"
+			[ "$switch_node_only" -eq 0 ] && record_cached_failure "$iface" "$best_cand_ep"
 			log_warp_healer "$iface: ${best_cand_ep} failed on live interface (ECMP mismatch), rolling back before continuing"
 			rollback_live_endpoint "$iface" "$wg_sec" "$prev_ep" || true
 			live_basic_ok=0
@@ -3586,7 +3609,8 @@ process_section() {
 			return 0
 		fi
 
-		if [ -n "$fb_ep" ] && split_endpoint "$fb_ep"; then
+		# fb_node_ok: a filtered-out colo must never be adopted, even as a reserve tunnel
+		if [ "$fb_node_ok" -eq 1 ] && [ -n "$fb_ep" ] && split_endpoint "$fb_ep"; then
 			rm -f "$fail_file" "$cd_file" "$bo_file"
 			local fb_host="$_EP_HOST" fb_port="$_EP_PORT" fb_pm="" fb_rtt="" fb_loss="0" fb_spd="" rt_msg=""
 			log_warp_healer "$iface: restoring basic working WARP fallback ${fb_ep} (colo=${fb_colo:-?}); will keep seeking strict match on next cycle"
@@ -3617,7 +3641,7 @@ process_section() {
 
 			if [ "$now" -ge "$cd_until" ]; then
 				if check_internet; then
-					if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 0 "$cur_ep" "$polish_obf"; then
+					if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 0 "$cur_ep"; then
 						rm -f "$fail_file" "$cd_file" "$bo_file"
 						return 0
 					fi
