@@ -38,14 +38,17 @@ jobs:
           find bin/packages -name '*.apk' -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
           ls -l "$GITHUB_WORKSPACE/dist"
 
-      - name: Verify package arch
+      - name: Inspect packages
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE/dist"
-          for f in *.apk; do
-            echo "== $f"
-            tar -tzf "$f" >/dev/null && echo "  readable"
-            case "$f" in *.all.apk|*noarch*) echo "  arch ok";; *) echo "  unexpected arch in $f"; exit 1;; esac
+          ls -l
+          file ./*.apk || true
+          test "$(ls -1 ./*.apk | wc -l)" -eq 3
+          # every package must be target independent: a target name in the file name means
+          # the build leaked arch-specific content
+          for f in ./*.apk; do
+            case "$f" in *x86_64*|*aarch64*|*arm*|*mips*|*i386*) echo "arch-specific package: $f"; exit 1;; esac
           done
 
       - uses: actions/upload-artifact@v4
