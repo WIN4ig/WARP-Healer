@@ -1,0 +1,43 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+USE_PROCD=1
+
+_find_main_sec() {
+	[ -z "$_MAIN_SEC" ] && _MAIN_SEC="$1"
+}
+
+start_service() {
+	local sec="" enabled timeout
+
+	config_load warp-healer
+	if uci -q get warp-healer.main >/dev/null 2>&1; then
+		sec="main"
+	else
+		_MAIN_SEC=""
+		config_foreach _find_main_sec warp-healer
+		sec="$_MAIN_SEC"
+	fi
+	[ -z "$sec" ] && sec="main"
+
+	config_get enabled "$sec" enabled 1
+	[ "$enabled" -ne 1 ] 2>/dev/null && return 0
+
+	config_get timeout "$sec" timeout 120
+	case "$timeout" in ''|*[!0-9]*) timeout=120 ;; esac
+	[ "$timeout" -lt 10 ] && timeout=120
+
+	procd_open_instance
+	procd_set_param command /usr/bin/warp-healer
+	procd_set_param respawn 10 "$timeout" 0
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "warp-healer"
+}
+
+reload_service() {
+	stop
+	start
+}

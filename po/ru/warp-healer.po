@@ -1,0 +1,433 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ru\n"
+
+msgid "Used only to verify if Internet access is available (simple ping)"
+msgstr "Используется только для проверки наличия доступа в Интернет (простой ping-тест)"
+
+msgid "No working WARP yet (round %s)"
+msgstr "Рабочий WARP пока не найден (раунд %s)"
+
+msgid "All checks OK"
+msgstr "Все проверки пройдены"
+
+msgid "Switched & verified OK"
+msgstr "Endpoint переключён и проверен"
+
+msgid "Searching working endpoint"
+msgstr "Поиск рабочего endpoint"
+
+msgid "Stage 1: searching working AWG profile"
+msgstr "Стадия 1: поиск рабочего профиля AWG"
+
+msgid "Stage 2: confirming the tuned profile"
+msgstr "Стадия 2: проверка стабильности профиля"
+
+msgid "Stage 2: optimizing AWG profile"
+msgstr "Стадия 2: оптимизация профиля AWG"
+
+msgid "AWG profile active"
+msgstr "Профиль AWG активен"
+
+msgid "AWG profile active (rollback)"
+msgstr "Профиль AWG активен (откат)"
+
+msgid "Ideal AWG active"
+msgstr "Активен оптимальный профиль AWG"
+
+msgid "Initial AWG restored"
+msgstr "Исходный профиль AWG восстановлен"
+
+msgid "AWG autotune failed"
+msgstr "Автоподбор AWG не удался"
+
+msgid "Autotune failed; previous AWG restored"
+msgstr "Автоподбор не удался; возвращён прежний профиль AWG"
+
+msgid "Autotune failed; reserve WARP active"
+msgstr "Автоподбор не удался; активен резервный WARP"
+
+msgid "%s (runtime only)"
+msgstr "%s (только runtime — сохраните или отмените правки сети в LuCI)"
+
+msgid "Cannot initialize probe interface"
+msgstr "Не удалось создать тестовый интерфейс"
+
+msgid "Cannot register WARP probe account"
+msgstr "Не удалось зарегистрировать probe-аккаунт WARP (см. журнал)"
+
+msgid "No checks configured"
+msgstr "Не задано ни одной проверки"
+
+msgid "Not a WireGuard/AmneziaWG interface"
+msgstr "Интерфейс не является WireGuard/AmneziaWG"
+
+msgid "Kept basic working tunnel (no strict match)"
+msgstr "Резервный WARP: базовый туннель работает (строгий подбор продолжается)"
+
+msgid "Fallback tunnel active (seeking strict match)"
+msgstr "Резервный WARP активен (идёт поиск строгого совпадения)"
+
+msgid "No working WARP endpoint found"
+msgstr "Рабочий endpoint WARP не найден"
+
+msgid "AWG profile active (polish reverted)"
+msgstr "Профиль AWG активен (упрощение отменено после проверки)"
+
+msgid "%smin ago"
+msgstr "%s мин назад"
+
+msgid "%sh ago"
+msgstr "%s ч назад"
+
+msgid "No other node found; kept current"
+msgstr "Другая нода не найдена; оставлена текущая"
+
+msgid "Cannot determine current node; kept current"
+msgstr "Не удалось определить текущую ноду; оставлена текущая"
+
+msgid "Cannot determine current node"
+msgstr "Не удалось определить текущую ноду"
+
+msgid "Not saved to UCI"
+msgstr "Не сохранено в UCI"
+
+msgid "Base Internet unavailable"
+msgstr "Базовый Интернет недоступен"
+
+msgid "Base Internet check failed"
+msgstr "Проверка базового Интернета не пройдена"
+
+msgid "Execution error: %s"
+msgstr "Ошибка выполнения: %s"
+
+msgid "Working"
+msgstr "Работает"
+
+msgid "Reserve WARP"
+msgstr "Резервный WARP"
+
+msgid "Searching endpoint..."
+msgstr "Поиск endpoint..."
+
+msgid "Tuning AWG..."
+msgstr "Подбор AWG..."
+
+msgid "No base Internet"
+msgstr "Нет базового Интернета"
+
+msgid "Error / unavailable"
+msgstr "Ошибка / недоступен"
+
+msgid "Waiting..."
+msgstr "Ожидание..."
+
+msgid "Mbps"
+msgstr "Мбит/с"
+
+msgid "ms"
+msgstr "мс"
+
+msgid "%ss ago"
+msgstr "%sс назад"
+
+msgid "Testing..."
+msgstr "Проверка..."
+
+msgid "Test tunnel"
+msgstr "Проверить туннель"
+
+msgid "Run strict tunnel checks, latency/loss/speed test, and switch only on failure"
+msgstr "Запустить строгие проверки туннеля, замер RTT/потерь/скорости и переключение только при сбое"
+
+msgid "Switching..."
+msgstr "Смена endpoint..."
+
+msgid "Switch endpoint"
+msgstr "Сменить endpoint"
+
+msgid "Switching node..."
+msgstr "Смена ноды..."
+
+msgid "Switch node"
+msgstr "Сменить ноду"
+
+msgid "Tuning AWG params..."
+msgstr "Подбор параметров AWG..."
+
+msgid "Tune AWG params"
+msgstr "Подобрать параметры AWG"
+
+msgid "Restoring params..."
+msgstr "Восстановление параметров..."
+
+msgid "Restore AWG params"
+msgstr "Восстановить параметры AWG"
+
+msgid "Check started for %s."
+msgstr "Запущена проверка %s."
+
+msgid "Searching new endpoint for %s."
+msgstr "Запущен подбор нового endpoint для %s."
+
+msgid "Searching another node for %s."
+msgstr "Запущен поиск другой ноды для %s."
+
+msgid "Started 2-stage AWG parameter tuning for %s."
+msgstr "Запущен двухстадийный подбор параметров AWG для %s."
+
+msgid "Restoring initial AWG profile for %s."
+msgstr "Запущено восстановление исходного профиля AWG для %s."
+
+msgid "Interface / Status"
+msgstr "Интерфейс / Статус"
+
+msgid "Endpoint / Node"
+msgstr "Endpoint / Нода"
+
+msgid "Time since last WireGuard/AmneziaWG handshake"
+msgstr "Время с последнего успешного рукопожатия WireGuard/AmneziaWG"
+
+msgid "Handshake"
+msgstr "Рукопожатие"
+
+msgid "Jc: junk packet count, J: junk size min-max, I1: init signature bytes"
+msgstr "Jc: число junk-пакетов, J: размер min-max, I1: байты init-сигнатуры"
+
+msgid "AWG profile"
+msgstr "Профиль AWG"
+
+msgid "Updated"
+msgstr "Обновлено"
+
+msgid "Waiting for first service run..."
+msgstr "Ожидание первого запуска сервиса..."
+
+msgid "WARP check started."
+msgstr "Запущена проверка WARP."
+
+msgid "Recent events (service log)"
+msgstr "Последние события (журнал сервиса)"
+
+msgid "Auto-refresh: every 5s"
+msgstr "Автообновление: каждые 5 с"
+
+msgid "Service log cleared."
+msgstr "Журнал сервиса очищен."
+
+msgid "Clear log"
+msgstr "Очистить журнал"
+
+msgid "Log is empty yet."
+msgstr "Журнал пока пуст."
+
+msgid "Current WARP Status"
+msgstr "Текущее состояние WARP"
+
+msgid "WARP-Healer WARP"
+msgstr "WARP-Healer WARP"
+
+msgid "Monitors WARP availability via WireGuard/AmneziaWG and automatically changes the endpoint and port if connection issues are detected."
+msgstr "Отслеживает доступность WARP через WireGuard/AmneziaWG и автоматически меняет endpoint и порт при проблемах с подключением."
+
+msgid "General Settings"
+msgstr "Общие настройки"
+
+msgid "Service Enabled"
+msgstr "Включить сервис"
+
+msgid "Check launch interval"
+msgstr "Интервал запуска проверки"
+
+msgid "1 minute"
+msgstr "1 минута"
+
+msgid "2 minutes"
+msgstr "2 минуты"
+
+msgid "5 minutes"
+msgstr "5 минут"
+
+msgid "10 minutes"
+msgstr "10 минут"
+
+msgid "15 minutes"
+msgstr "15 минут"
+
+msgid "20 minutes"
+msgstr "20 минут"
+
+msgid "25 minutes"
+msgstr "25 минут"
+
+msgid "30 minutes"
+msgstr "30 минут"
+
+msgid "Logging"
+msgstr "Вести журнал"
+
+msgid "Primary Check IP"
+msgstr "Основной IP для проверки"
+
+msgid "Fallback Check IP"
+msgstr "Резервный IP для проверки"
+
+msgid "Check delay"
+msgstr "Контроль качества (RTT / HTTPS / скорость)"
+
+msgid "Max delay (ms)"
+msgstr "Макс. задержка (мс)"
+
+msgid "Select the max delay value (in milliseconds). If the measured delay exceeds this value, the test will be considered failed. Valid range: 50–1000 ms."
+msgstr "Максимальная задержка ping (мс). Если измеренная задержка превышает это значение, проверка считается неудачной. Допустимый диапазон: 50–1000 мс."
+
+msgid "Max HTTPS time (ms)"
+msgstr "Макс. время HTTPS (мс)"
+
+msgid "If HTTPS check takes longer than specified (0 = disabled, 500–6000 ms), the endpoint check is considered failed."
+msgstr "Если HTTPS-проверка отвечает дольше указанного времени (0 — отключено, 500–6000 мс), проверка считается неудачной."
+
+msgid "Min speed (kbps)"
+msgstr "Мин. скорость (Кбит/с)"
+
+msgid "Minimum download speed of 1 MB via Cloudflare during search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps)."
+msgstr "Минимальная скорость скачивания 1 МБ через Cloudflare при поиске узла, подборе AWG или ручной проверке (0 — не проверять, например 500 Кбит/с)."
+
+msgid "Interfaces"
+msgstr "Интерфейсы"
+
+msgid "Add WARP interfaces (+ / -). Domains are resolved via DoH (1.1.1.1, fallback 1.0.0.1) inside the tunnel; \" | \" = OR."
+msgstr "Добавьте интерфейсы (+ / -). Домены резолвятся через DoH 1.1.1.1 (запасной 1.0.0.1) внутри туннеля; « | » = ИЛИ."
+
+msgid "%s (failed check: %s)"
+msgstr "%s (не пройдена проверка: %s)"
+
+msgid "Interface"
+msgstr "Интерфейс"
+
+msgid "Interface must be selected."
+msgstr "Необходимо выбрать интерфейс."
+
+msgid "Selected interface must use AmneziaWG or WireGuard protocol."
+msgstr "Выбранный интерфейс должен использовать протокол AmneziaWG или WireGuard."
+
+msgid "This interface is already configured in another row."
+msgstr "Этот интерфейс уже настроен в другой строке."
+
+msgid "Checks (domain, IP)"
+msgstr "Проверки (домен, IP)"
+
+msgid "Domain, IP, ping:host"
+msgstr "Домен, IP, ping:хост"
+
+msgid "Node filter"
+msgstr "Фильтр нод"
+
+msgid "By IATA code"
+msgstr "По IATA-коду ЦОД"
+
+msgid "No filtering"
+msgstr "Не фильтровать"
+
+msgid "Include only"
+msgstr "Включать только"
+
+msgid "Exclude"
+msgstr "Исключать"
+
+msgid "Nodes (IATA)"
+msgstr "Ноды (IATA)"
+
+msgid "E.g. HEL, ARN, DME"
+msgstr "Напр.: HEL, ARN, DME"
+
+msgid "AWG autotune"
+msgstr "Автоподбор AWG"
+
+msgid "Tune on fail"
+msgstr "Подбор при сбоях"
+
+msgid "Disabled"
+msgstr "Выключен"
+
+msgid "After 1 failed round"
+msgstr "После 1 пустого раунда"
+
+msgid "After 2 failed rounds (rec.)"
+msgstr "После 2 пустых раундов (реком.)"
+
+msgid "Manual endpoint switch failed; kept current"
+msgstr "Ручное переключение не удалось, оставлен текущий"
+
+msgid "Manual endpoint switch failed"
+msgstr "Ручное переключение endpoint не удалось"
+
+msgid "No handshake"
+msgstr "Нет рукопожатия"
+
+msgid "Node rejected"
+msgstr "Нода отклонена"
+
+msgid "Check failed"
+msgstr "Проверка не пройдена"
+
+msgid "Passed"
+msgstr "Пройден"
+
+msgid "Live verify failed"
+msgstr "Сбой живой проверки"
+
+msgid "Saved pool (RAM)"
+msgstr "Сохранённый пул (RAM)"
+
+msgid "Endpoint"
+msgstr "Endpoint"
+
+msgid "Node"
+msgstr "Нода"
+
+msgid "RTT"
+msgstr "RTT"
+
+msgid "Actions"
+msgstr "Действия"
+
+msgid "active"
+msgstr "активен"
+
+msgid "Switching %s to %s."
+msgstr "Переключение %s на %s."
+
+msgid "Use"
+msgstr "Выбрать"
+
+msgid "Remove from pool"
+msgstr "Удалить из пула"
+
+msgid "Removed %s from pool."
+msgstr "%s удалён из пула."
+
+msgid "Last scan attempts"
+msgstr "Попытки последнего поиска"
+
+msgid "Result"
+msgstr "Результат"
+
+msgid "Loss"
+msgstr "Потери"
+
+msgid "Average ping RTT, packet loss % and throughput"
+msgstr "Средний RTT пинга, % потерь и пропускная способность"
+
+msgid "RTT / Loss / Speed"
+msgstr "RTT / Потери / Скорость"
+
+msgid "Endpoint pool (%d) & last scan (%d)"
+msgstr "Пул endpoint (%d) и последний поиск (%d)"
+
+msgid "Advanced settings"
+msgstr "Расширенные настройки"
+
+msgid "Rarely needed: base Internet check, latency thresholds, logging. Everything else is editable in UCI only."
+msgstr "Нужно редко: проверка базового Интернета, пороги задержки, журнал. Остальное настраивается только через UCI."

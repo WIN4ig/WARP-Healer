@@ -1,0 +1,30 @@
+#!/bin/sh
+
+[ "$ACTION" = "ifup" ] || exit 0
+[ "$INTERFACE" = "loopback" ] && exit 0
+
+if uci -q get warp-healer.main >/dev/null 2>&1; then
+	enabled=$(uci -q get warp-healer.main.enabled)
+else
+	enabled=$(uci -q get 'warp-healer.@warp-healer[0].enabled')
+fi
+[ "${enabled:-1}" = "1" ] || exit 0
+
+# Skip interfaces our own tunnels ride on; a static WAN is a legitimate trigger source
+proto=$(uci -q get "network.$INTERFACE.proto")
+case "$proto" in
+	amneziawg|wireguard|"") exit 0 ;;
+esac
+
+# Trigger WARP check shortly after an external WAN comes up / changes IP (debounced)
+STAMP="/tmp/warp-healer-hotplug.token"
+echo "$$" > "$STAMP"
+(
+	sleep 4
+	cur=$(cat "$STAMP" 2>/dev/null)
+	[ "$cur" = "$$" ] || exit 0
+	rm -f "$STAMP"
+	: > /tmp/warp-healer-recheck
+	/usr/bin/warp-healer >/dev/null 2>&1
+) &
+exit 0

@@ -1,0 +1,270 @@
+#!/bin/sh
+# Assert-based self-check for the pure helpers of rootfs/usr/bin/warp-healer.
+# Runs on the router too: sh tools/test_functions.sh
+set -e
+
+SRC="$(dirname "$0")/../rootfs/usr/bin/warp-healer"
+[ -f "$SRC" ] || { echo "FAIL: $SRC not found" >&2; exit 1; }
+
+extract() {
+	awk -v n="$1" 'index($0, n "() {") == 1 { p = 1 } p { print } p && /^}$/ { exit }' "$SRC"
+}
+
+load() { eval "$(extract "$1")"; }
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+T=/tmp/warp-healer-test.$$
+mkdir -p "$T"
+trap 'rm -rf "$T"' EXIT
+
+# --- endpoint validation / endpoint formatting -------------------------------
+load is_valid_endpoint
+load split_endpoint
+load format_endpoint
+
+ok() { is_valid_endpoint "$1" || fail "expected valid endpoint: $1"; }
+bad() { is_valid_endpoint "$1" && fail "expected invalid endpoint: $1"; return 0; }
+
+ok "8.47.69.40:4500"
+ok "255.255.255.255:65535"
+ok "1.2.3.4:1"
+ok "[2606:4700:4700::1111]:443"
+bad ""
+bad "8.47.69.40"
+bad "999.1.1.1:99999"
+bad "999.1.1.1:443"
+bad "1.2.3.256:443"
+bad "8.47.69.40:0"
+bad "8.47.69.40:65536"
+bad "example.com:443"
+bad "[2606:4700:4700::1111]"
+
+split_endpoint "1.2.3.4:443" || fail "split_endpoint IPv4"
+[ "$_EP_HOST" = "1.2.3.4" ] && [ "$_EP_PORT" = "443" ] || fail "split_endpoint IPv4 values"
+split_endpoint "[2606:4700::1]:51820" || fail "split_endpoint IPv6"
+[ "$_EP_HOST" = "2606:4700::1" ] && [ "$_EP_PORT" = "51820" ] || fail "split_endpoint IPv6 values"
+split_endpoint "no-port" && fail "split_endpoint accepted a bare host"
+[ "$(format_endpoint "2606:4700::1" 51820)" = "[2606:4700::1]:51820" ] || fail "format_endpoint IPv6"
+[ "$(format_endpoint "1.2.3.4" 443)" = "1.2.3.4:443" ] || fail "format_endpoint IPv4"
+
+# --- URL helpers used to pin DNS inside the tunnel ---------------------------
+load url_host_of
+load url_port_of
+
+[ "$(url_host_of "https://ntc.party/path")" = "ntc.party" ] || fail "url_host_of domain"
+[ "$(url_host_of "https://user:pw@example.org:8443/x")" = "example.org" ] || fail "url_host_of userinfo"
+[ "$(url_host_of "https://[2606:4700::1]:8443/x")" = "2606:4700::1" ] || fail "url_host_of IPv6"
+[ "$(url_port_of "https://ntc.party/")" = "443" ] || fail "url_port_of default 443"
+[ "$(url_port_of "http://ntc.party/")" = "80" ] || fail "url_port_of default 80"
+[ "$(url_port_of "https://ntc.party:8443/")" = "8443" ] || fail "url_port_of explicit"
+[ "$(url_port_of "https://[2606:4700::1]/")" = "443" ] || fail "url_port_of bracketed IPv6 default"
+[ "$(url_port_of "https://[2606:4700::1]:8443/x")" = "8443" ] || fail "url_port_of bracketed IPv6 explicit"
+
+# --- tunnel DNS cache (TTL 60 s, prunes expired lines) ------------------------
+# the DNS helpers ask the wg tool for the current endpoint; there are no devices here
+get_wg_tool() { return 1; }
+load dns_path_id
+load dns_cache_get
+load dns_cache_put
+DNS_TTL_S=60
+DC=/tmp/warp-healer-dns.zzdev
+rm -f "$DC"
+dns_cache_put zzdev ntc.party A 1.2.3.4
+[ "$(dns_cache_get zzdev ntc.party A)" = "1.2.3.4" ] || fail "dns cache miss"
+[ -z "$(dns_cache_get zzdev ntc.party AAAA)" ] || fail "dns cache ignores qtype"
+[ -z "$(dns_cache_get zzdev other.party A)" ] || fail "dns cache ignores host"
+printf "ntc.party|A|9.9.9.9|1000000000\n" > "$DC"
+dns_cache_get zzdev ntc.party A && fail "expired dns entry used"
+dns_cache_put zzdev other.party A 5.6.7.8
+grep -q 'ntc.party' "$DC" && fail "expired dns entry not pruned"
+[ "$(dns_cache_get zzdev other.party A)" = "5.6.7.8" ] || fail "dns cache store"
+
+# negative marker: an unresolvable host is not asked again for DNS_NEG_TTL_S
+load resolve_all_in_dev
+load dns_resolver_down
+load dns_mark_resolver_down
+DNS_NEG_TTL_S=10
+DNS_DOWN_TTL_S=15
+printf "dead.example|NEG|-|%s\n" "$(date +%s)" > "$DC"
+out=$(resolve_all_in_dev zzdev dead.example) || true
+[ -z "$out" ] || fail "negative cache ignored for dead.example"
+printf "old.example|NEG|-|1000000000\n" > "$DC"
+dns_cache_get zzdev old.example NEG && fail "stale NEG marker honoured"
+
+# resolver-down marker: no DNS at all for DNS_DOWN_TTL_S after a connection failure
+dns_mark_resolver_down zzdev
+dns_resolver_down zzdev || fail "resolver-down marker not detected"
+printf "%s\n" "$(( $(date +%s) - 60 ))" > /tmp/warp-healer-dns-down.zzdev
+dns_resolver_down zzdev && fail "stale resolver-down marker honoured"
+
+# an endpoint switch must drop the markers of the previous dead path, keeping positive answers
+load dns_reset_dev
+printf "host.a|A|1.2.3.4|%s\nhost.b|NEG|-|%s\n" "$(date +%s)" "$(date +%s)" > "$DC"
+dns_mark_resolver_down zzdev
+dns_reset_dev zzdev
+[ -f /tmp/warp-healer-dns-down.zzdev ] && fail "dns-down marker survived the endpoint switch"
+grep -q 'host.b' "$DC" && fail "NEG row survived the endpoint switch"
+[ "$(dns_cache_get zzdev host.a A)" = "1.2.3.4" ] || fail "positive dns answer lost on reset"
+
+# markers are also bound to the endpoint that produced them, so a forgotten reset cannot block
+printf "pathed.host|NEG|-|%s|8.8.8.8:1\n" "$(date +%s)" > "$DC"
+dns_cache_get zzdev pathed.host NEG && fail "NEG from another path accepted"
+printf "samepath.host|NEG|-|%s|\n" "$(date +%s)" > "$DC"
+dns_cache_get zzdev samepath.host NEG >/dev/null || fail "NEG for the current path rejected"
+printf "%s|9.9.9.9:1\n" "$(date +%s)" > /tmp/warp-healer-dns-down.zzdev
+dns_resolver_down zzdev && fail "dns-down marker from another path accepted"
+printf "%s|\n" "$(date +%s)" > /tmp/warp-healer-dns-down.zzdev
+dns_resolver_down zzdev || fail "dns-down marker for the current path rejected"
+rm -f /tmp/warp-healer-dns-down.zzdev "$DC"
+
+# --- JSON escaping -----------------------------------------------------------
+load json_esc
+
+[ "$(json_esc 'a"b\c')" = 'a\"b\\c' ] || fail "json_esc quote/backslash"
+[ "$(json_esc "$(printf 'a\tb')")" = "a b" ] || fail "json_esc tab"
+
+json_valid() {
+	if command -v jsonfilter >/dev/null 2>&1; then
+		jsonfilter -e '@' >/dev/null 2>&1
+	elif command -v python3 >/dev/null 2>&1; then
+		python3 -c 'import json,sys; json.load(sys.stdin)'
+	else
+		return 0
+	fi
+}
+
+load pipe_file_to_json_array
+printf '%s\n' '1.2.3.4:443|HEL|10|0' '5.6.7.8:500|a"b|20|1' > "$T/pool"
+out=$(pipe_file_to_json_array "$T/pool" pool)
+printf "%s" "$out" | json_valid || fail "pool JSON is not valid: $out"
+printf "%s" "$out" | grep -qF '"ep":"1.2.3.4:443"' || fail "pool JSON endpoint: $out"
+printf "%s" "$out" | grep -qF '"loss_pct":"1"' || fail "pool JSON loss: $out"
+printf "%s" "$out" | grep -qF "\"colo\":\"a\\\"b\"" || fail "pool JSON quote escaping: $out"
+[ "$(pipe_file_to_json_array "$T/missing" pool)" = "[]" ] || fail "missing pool file is not []"
+
+# --- pool sorting ------------------------------------------------------------
+load sort_good_pool_file
+printf '%s\n' '1.1.1.1:443|HEL|30|2|0' '2.2.2.2:443|AMS|10|0|0' '3.3.3.3:443|DME|50|0|0' \
+	'4.4.4.4:443|ARN|abc|0|0' '|empty|1|0|0' > "$T/pool2"
+sort_good_pool_file "$T/pool2" "$T/pool2.sorted" 4 || fail "sort_good_pool_file"
+[ "$(wc -l < "$T/pool2.sorted" | tr -d ' \n')" = "4" ] || fail "junk row was not dropped"
+first=$(sed -n '1s/|.*//p' "$T/pool2.sorted")
+[ "$first" = "2.2.2.2:443" ] || fail "pool sorted by loss then RTT, got first=$first"
+last=$(sed -n '4s/|.*//p' "$T/pool2.sorted")
+[ "$last" = "1.1.1.1:443" ] || fail "lossy endpoint must sort last, got $last"
+sort_good_pool_file "$T/pool2" "$T/pool2.limited" 3 || fail "sort_good_pool_file with limit"
+[ "$(wc -l < "$T/pool2.limited" | tr -d ' \n')" = "3" ] || fail "pool limit not applied"
+
+# --- subnet parsing ----------------------------------------------------------
+DEFAULT_WARP_SUBNETS="8.6.112 8.34.70"
+SUBNETS_FILE="$T/subnets"
+load load_warp_subnets
+rm -f "$SUBNETS_FILE"
+WARP_SUBNETS=""
+load_warp_subnets || true
+[ "$WARP_SUBNETS" = "$DEFAULT_WARP_SUBNETS" ] || fail "fallback pool not used"
+printf '%s\n' '# comment' '8.1.2' '8.1.2' '10.0.0.0/22' 'bad line' '256.1.1' > "$SUBNETS_FILE"
+load_warp_subnets || true
+case " $WARP_SUBNETS " in *" 8.1.2 "*) ;; *) fail "subnet 8.1.2 missing: $WARP_SUBNETS" ;; esac
+[ "$(printf "%s\n" $WARP_SUBNETS | grep -c '^8.1.2$')" = "1" ] || fail "duplicate subnet kept"
+for s in 10.0.0 10.0.1 10.0.2 10.0.3; do
+	case " $WARP_SUBNETS " in *" $s "*) ;; *) fail "/22 not expanded to $s" ;; esac
+done
+case "$_SUBNETS_MSG" in *"ignored"*) ;; *) fail "invalid entries not reported: $_SUBNETS_MSG" ;; esac
+
+# --- AWG profile tuples ------------------------------------------------------
+load parse_awg_tuple
+load normalize_awg_tuple
+
+parse_awg_tuple "4|40|70|<b 0x0011><r 8>||on" || fail "legacy 6-field tuple rejected"
+[ "$_T_JC" = "4" ] && [ "$_T_RT" = "1" ] && [ -z "$_T_I3" ] || fail "legacy tuple parsed wrong"
+parse_awg_tuple "5|60|220|i1|i2|i3|i4|i5|0" || fail "9-field tuple rejected"
+[ "$_T_I5" = "i5" ] && [ "$_T_RT" = "0" ] || fail "9-field tuple parsed wrong"
+parse_awg_tuple "a|b" && fail "garbage tuple accepted"
+[ "$(normalize_awg_tuple "4|40|70|i1||on")" = "4|40|70|i1|||||1" ] || fail "6->9 normalization"
+
+# --- IATA node filter --------------------------------------------------------
+load node_status
+load normalize_nodes
+
+node_status HEL include "HEL ARN" || fail "include: HEL must be allowed"
+node_status DME include "HEL ARN" && fail "include: DME must be rejected"
+node_status DME exclude "DME" && fail "exclude: DME must be rejected"
+node_status HEL exclude "DME" || fail "exclude: HEL must be allowed"
+nrc=0; node_status "?" exclude "DME" || nrc=$?
+[ "$nrc" -eq 2 ] || fail "unknown colo must return 2"
+node_status HEL disabled "" || fail "disabled filter must allow anything"
+[ "$(normalize_nodes 'hel, arn')" = "HEL ARN " ] || fail "normalize_nodes"
+
+# --- probe_checks: the probe interface prefers its own lighter list -------------
+PROBE_IFACE=awg_probe
+load check_iface_strict
+resolve_dev() { printf "%s" "$1"; }
+log_warp_healer() { :; }
+config_list_foreach() {
+	case "$2" in
+		probe_checks) "$3" "probe-only.example" ;;
+		checks) "$3" "full-only.example" ;;
+	esac
+}
+_eval_check_item() {
+	_CHK_COUNT=$((_CHK_COUNT + 1))
+	_CHK_PASSED=1
+	_CHK_LAST_OK="$1"
+}
+check_iface_strict "$PROBE_IFACE" sec all 1 0 || fail "check_iface_strict failed on the probe"
+[ "$_CHK_LAST_OK" = "probe-only.example" ] || fail "probe must use probe_checks, got '$_CHK_LAST_OK'"
+check_iface_strict wan6 sec all 1 0 || fail "check_iface_strict failed on the live iface"
+[ "$_CHK_LAST_OK" = "full-only.example" ] || fail "live iface must use checks, got '$_CHK_LAST_OK'"
+
+# --- speed cache + age -------------------------------------------------------
+load get_cached_speed_for_iface
+load get_speed_age_for_iface
+
+SF=/tmp/warp-healer-speed.zztest
+rm -f "$SF"
+printf "%s|%s|%s\n" "8.47.69.40:4500" "12345" "$(( $(date +%s) - 42 ))" > "$SF"
+[ "$(get_cached_speed_for_iface zztest "8.47.69.40:4500")" = "12345" ] || fail "cached speed not read back"
+[ -z "$(get_cached_speed_for_iface zztest "1.1.1.1:1")" ] || fail "cached speed is not endpoint-keyed"
+age=$(get_speed_age_for_iface zztest "8.47.69.40:4500")
+[ -n "$age" ] && [ "$age" -ge 40 ] && [ "$age" -le 60 ] || fail "unexpected speed age: $age"
+[ -z "$(get_speed_age_for_iface zztest "1.1.1.1:1")" ] || fail "speed age is not endpoint-keyed"
+printf "%s|%s\n" "8.47.69.40:4500" "12345" > "$SF"
+[ "$(get_cached_speed_for_iface zztest "8.47.69.40:4500")" = "12345" ] || fail "legacy 2-field speed cache broke"
+[ -z "$(get_speed_age_for_iface zztest "8.47.69.40:4500")" ] || fail "legacy cache must have no age"
+rm -f "$SF"
+
+# --- RFC 9001 QUIC I1 mask (Appendix A vectors) ------------------------------
+if command -v openssl >/dev/null 2>&1 && command -v hexdump >/dev/null 2>&1; then
+	load _i1_h2b
+	load _i1_b2h
+	load _i1_hmac
+	load _i1_qlabel
+	load _i1_qvint
+	load gen_i1_quic
+
+	qsalt="38762cf7f55934b34d179ae6a4c80cadccbb7f0a"
+	qdcid="8394c8f03e515708"
+	qci=$(_i1_h2b "$qdcid" | _i1_hmac "$qsalt")
+	[ "$qci" = "7db5df06e7a69e432496adedb00851923595221596ae2ae9fb8115c1e9ed0a44" ] || fail "RFC 9001 initial_secret differs: $qci"
+	qclient=$(_i1_qlabel "$qci" "client in" 32)
+	[ "$qclient" = "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea" ] || fail "RFC 9001 client_initial_secret differs: $qclient"
+
+	mask=$(gen_i1_quic "www.apple.com") || fail "gen_i1_quic produced no mask"
+	case "$mask" in *'www.apple.com'*) fail "mask must not leak the SNI in clear" ;; esac
+	bytes=$(printf "%s" "$mask" | awk '{
+		s = $0; total = 0
+		while (match(s, /<b 0x[0-9a-f]+>|<r [0-9]+>/)) {
+			t = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+			if (t ~ /^<b 0x/) { h = t; sub(/^<b 0x/, "", h); sub(/>$/, "", h); total += length(h) / 2 }
+			else { n = t; gsub(/[^0-9]/, "", n); total += n }
+		}
+		printf "%d", total
+	}')
+	[ "$bytes" = "1200" ] || fail "QUIC Initial mask is ${bytes} bytes, expected 1200"
+	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, RFC 9001 I1"
+else
+	echo "WARN: openssl or hexdump missing, RFC 9001 I1 checks were skipped" >&2
+	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache (I1 skipped)"
+fi

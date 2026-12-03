@@ -1,0 +1,61 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # bump SDK_URL together with the OpenWrt release you target; the packages themselves
+      # are noarch (PKGARCH:=all), so the SDK target only affects the package format
+      - name: Fetch OpenWrt SDK
+        run: |
+          set -euo pipefail
+          SDK_URL="https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          curl -fsSL -o /tmp/sdk.tar.zst "$SDK_URL"
+          mkdir -p "$RUNNER_TEMP/sdk"
+          tar --zstd -xf /tmp/sdk.tar.zst -C "$RUNNER_TEMP/sdk" --strip-components=1
+          mkdir -p "$RUNNER_TEMP/sdk/package/warp-healer"
+          cp -a Makefile rootfs "$RUNNER_TEMP/sdk/package/warp-healer/"
+
+      - name: Build packages
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sdk"
+          make defconfig
+          make package/warp-healer/compile V=s -j"$(nproc)"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          find bin/packages -name '*.apk' -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \;
+          ls -l "$GITHUB_WORKSPACE/dist"
+
+      - name: Verify package arch
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/dist"
+          for f in *.apk; do
+            echo "== $f"
+            tar -tzf "$f" >/dev/null && echo "  readable"
+            case "$f" in *.all.apk|*noarch*) echo "  arch ok";; *) echo "  unexpected arch in $f"; exit 1;; esac
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/*.apk
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.apk
+          generate_release_notes: true

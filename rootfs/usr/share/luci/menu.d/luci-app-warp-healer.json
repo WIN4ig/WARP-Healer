@@ -1,0 +1,14 @@
+{
+	"admin/services/warp-healer": {
+		"title": "WARP-Healer",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "warp-healer/warp-healer"
+		},
+		"depends": {
+			"acl": [ "luci-app-warp-healer" ],
+			"uci": { "warp-healer": true }
+		}
+	}
+}

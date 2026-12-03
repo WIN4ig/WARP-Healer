@@ -1,0 +1,652 @@
+'use strict';
+'require view';
+'require form';
+'require uci';
+'require fs';
+'require ui';
+'require poll';
+'require tools.widgets as widgets';
+
+var pinginfo = _('Used only to verify if Internet access is available (simple ping)');
+
+return view.extend({
+	pendingOp: null,
+	lastStatus: undefined,
+	lastLog: undefined,
+	lastBusyKey: '',
+
+	load: function () {
+		return Promise.all([
+			uci.load('warp-healer'),
+			uci.load('network'),
+			fs.read('/tmp/warp-healer-status.json').catch(function () { return null; }),
+			fs.read('/tmp/warp-healer-log.txt').catch(function () { return ''; })
+		]);
+	},
+
+	translateStatusMsg: function (msg) {
+		if (!msg)
+			return '';
+
+		// trailing markers added by the script: "... (check: ntc.party)" and "... (runtime only)"
+		var chkFail = '';
+		var mc = msg.match(/^(.*) \(check: ([^)]+)\)$/);
+		if (mc) {
+			msg = mc[1];
+			chkFail = mc[2];
+		}
+
+		var rtOnly = false;
+		if (msg.slice(-15) === ' (runtime only)') {
+			rtOnly = true;
+			msg = msg.slice(0, -15);
+		}
+
+		var res;
+		var m = msg.match(/^No working WARP yet \(round (\d+)\)$/);
+		if (m) {
+			res = _('No working WARP yet (round %s)').format(m[1]);
+		} else {
+			var map = {
+				'All checks OK': _('All checks OK'),
+				'Switched & verified OK': _('Switched & verified OK'),
+				'Searching working endpoint': _('Searching working endpoint'),
+				'Stage 1: searching working AWG profile': _('Stage 1: searching working AWG profile'),
+				'Stage 2: optimizing AWG profile': _('Stage 2: optimizing AWG profile'),
+				'AWG profile active': _('AWG profile active'),
+				'AWG profile active (rollback)': _('AWG profile active (rollback)'),
+				'AWG profile active (polish reverted)': _('AWG profile active (polish reverted)'),
+				'Ideal AWG active': _('Ideal AWG active'),
+				'Initial AWG restored': _('Initial AWG restored'),
+				'AWG autotune failed': _('AWG autotune failed'),
+				'Autotune failed; previous AWG restored': _('Autotune failed; previous AWG restored'),
+				'Autotune failed; reserve WARP active': _('Autotune failed; reserve WARP active'),
+				'Cannot initialize probe interface': _('Cannot initialize probe interface'),
+				'Cannot register WARP probe account': _('Cannot register WARP probe account'),
+				'No checks configured': _('No checks configured'),
+				'Not a WireGuard/AmneziaWG interface': _('Not a WireGuard/AmneziaWG interface'),
+				'Kept basic working tunnel (no strict match)': _('Kept basic working tunnel (no strict match)'),
+				'Fallback tunnel active (seeking strict match)': _('Fallback tunnel active (seeking strict match)'),
+				'No working WARP endpoint found': _('No working WARP endpoint found'),
+				'No other node found; kept current': _('No other node found; kept current'),
+				'Cannot determine current node; kept current': _('Cannot determine current node; kept current'),
+				'Cannot determine current node': _('Cannot determine current node'),
+				'Manual endpoint switch failed; kept current': _('Manual endpoint switch failed; kept current'),
+				'Manual endpoint switch failed': _('Manual endpoint switch failed'),
+				'Base Internet unavailable': _('Base Internet unavailable'),
+				'Base Internet check failed': _('Base Internet check failed')
+			};
+			res = map[msg] || msg;
+		}
+
+		if (chkFail)
+			res = _('%s (failed check: %s)').format(res, chkFail);
+		if (rtOnly)
+			res = _('%s (runtime only)').format(res);
+
+		return res;
+	},
+
+	refreshStatusBox: function (force) {
+		var self = this;
+		return Promise.all([
+			fs.read('/tmp/warp-healer-status.json').catch(function () { return null; }),
+			fs.read('/tmp/warp-healer-log.txt').catch(function () { return ''; })
+		]).then(function (res) {
+			var parsed = null;
+			var items = [];
+			if (res[0]) {
+				try {
+					parsed = JSON.parse(res[0]);
+					items = Array.isArray(parsed.interfaces) ? parsed.interfaces : (parsed.iface ? [parsed] : []);
+				} catch (e) {}
+			}
+
+			if (self.pendingOp) {
+				var opAge = Date.now() - self.pendingOp.startedAt;
+				// autotune: 240 s candidate budget + 90 s soak + checks, so keep the buttons busy long enough
+				var maxWait = (self.pendingOp.action === 'autotune') ? 420000
+					: (self.pendingOp.action === 'switch' || self.pendingOp.action === 'switch_node') ? 120000 : 60000;
+				if (opAge > maxWait) {
+					self.pendingOp = null;
+				} else if (items.length) {
+					for (var i = 0; i < items.length; i++) {
+						if (items[i].iface === self.pendingOp.iface) {
+							if (items[i].state === 'searching' || items[i].state === 'autotune') {
+								self.pendingOp.seenActive = true;
+							} else if (self.pendingOp.seenActive) {
+								self.pendingOp = null;
+							} else if ((self.pendingOp.action === 'trigger' || self.pendingOp.action === 'restore' || self.pendingOp.action === 'use_ep') &&
+							           Number(items[i].updated_epoch || 0) > self.pendingOp.baseEpoch && opAge > 1200) {
+								self.pendingOp = null;
+							}
+							break;
+						}
+					}
+				}
+			}
+
+			var busyKey = self.pendingOp ? (self.pendingOp.iface + ':' + self.pendingOp.action) : '';
+			if (!force && res[0] === self.lastStatus && res[1] === self.lastLog && busyKey === self.lastBusyKey)
+				return;
+
+			self.lastStatus = res[0];
+			self.lastLog = res[1];
+			self.lastBusyKey = busyKey;
+
+			var cur = document.getElementById('warp-healer-status-box');
+			if (cur && cur.parentNode) {
+				var openMap = {};
+				var oldDets = cur.querySelectorAll('details[data-det-id]');
+				for (var d = 0; d < oldDets.length; d++) {
+					if (oldDets[d].open)
+						openMap[oldDets[d].getAttribute('data-det-id')] = true;
+				}
+				var logOpen = !!openMap['__log__'];
+				var oldPre = logOpen ? cur.querySelector('details[data-det-id="__log__"] pre') : null;
+				var prevScrollTop = oldPre ? oldPre.scrollTop : 0;
+				var wasAtBottom = oldPre ? (oldPre.scrollTop + oldPre.clientHeight >= oldPre.scrollHeight - 16) : false;
+
+				var fresh = self.renderStatusBox(res[0], res[1]);
+				var newDets = fresh.querySelectorAll('details[data-det-id]');
+				for (var d2 = 0; d2 < newDets.length; d2++) {
+					if (openMap[newDets[d2].getAttribute('data-det-id')])
+						newDets[d2].open = true;
+				}
+
+				cur.parentNode.replaceChild(fresh, cur);
+
+				if (logOpen) {
+					var newPre = fresh.querySelector('details[data-det-id="__log__"] pre');
+					if (newPre)
+						newPre.scrollTop = wasAtBottom ? newPre.scrollHeight : prevScrollTop;
+				}
+			}
+		});
+	},
+
+	execAction: function (args, msg, opInfo) {
+		var self = this;
+		if (opInfo) {
+			var baseEpoch = 0;
+			if (self.lastStatus) {
+				try {
+					var curData = JSON.parse(self.lastStatus);
+					var curList = Array.isArray(curData.interfaces) ? curData.interfaces : (curData.iface ? [curData] : []);
+					for (var i = 0; i < curList.length; i++) {
+						if (curList[i].iface === opInfo.iface) {
+							baseEpoch = Number(curList[i].updated_epoch || 0);
+							break;
+						}
+					}
+				} catch (e) {}
+			}
+			self.pendingOp = {
+				iface: opInfo.iface || '',
+				action: opInfo.action || '',
+				startedAt: Date.now(),
+				baseEpoch: baseEpoch,
+				seenActive: false
+			};
+		}
+
+		return fs.exec('/usr/bin/warp-healer', args).then(function () {
+			if (msg)
+				ui.addNotification(null, E('p', msg), 'info');
+			self.refreshStatusBox(true);
+			window.setTimeout(function () { self.refreshStatusBox(false); }, 700);
+			window.setTimeout(function () { self.refreshStatusBox(false); }, 1800);
+		}).catch(function (err) {
+			self.pendingOp = null;
+			self.refreshStatusBox(true);
+			ui.addNotification(null, E('p', _('Execution error: %s').format(err.message)), 'error');
+		});
+	},
+
+	renderStatusBox: function (rawStatus, rawLog) {
+		var self = this;
+		var data = {};
+		try {
+			if (rawStatus) data = JSON.parse(rawStatus);
+		} catch (e) {}
+
+		var list = Array.isArray(data.interfaces) ? data.interfaces : [];
+		if (!list.length && data.iface) list = [data];
+
+		var stateMap = {
+			'ok': { text: _('Working'), color: '#2b8a3e' },
+			'fallback': { text: _('Reserve WARP'), color: '#0284c7' },
+			'searching': { text: _('Searching endpoint...'), color: '#d97706' },
+			'autotune': { text: _('Tuning AWG...'), color: '#1d4ed8' },
+			'no_inet': { text: _('No base Internet'), color: '#dc2626' },
+			'error': { text: _('Error / unavailable'), color: '#dc2626' }
+		};
+
+		var cards = list.length ? list.map(function (s) {
+			var st = stateMap[s.state] || { text: s.state || _('Waiting...'), color: '#6b7280' };
+			// Number() maps '' / undefined / 0 to a non-positive value, so a fresh reading shows no age
+			var spdAge = '';
+			var spdSecs = Number(s.speed_age_s);
+			if (spdSecs > 0) {
+				spdAge = ' (' + (spdSecs < 60 ? _('%ss ago').format(spdSecs)
+					: spdSecs < 3600 ? _('%smin ago').format(Math.floor(spdSecs / 60))
+					: _('%sh ago').format(Math.floor(spdSecs / 3600))) + ')';
+			}
+			var spd = (s.speed_kbps && Number(s.speed_kbps) > 0)
+				? (Number(s.speed_kbps) / 1000).toFixed(1) + ' ' + _('Mbps') + spdAge
+				: '—';
+			var rtt = s.rtt_ms ? s.rtt_ms + ' ' + _('ms') : '—';
+			var hs = (s.handshake_age_s !== '' && s.handshake_age_s !== undefined)
+				? _('%ss ago').format(s.handshake_age_s)
+				: '—';
+			var isPendingThis = !!(self.pendingOp && self.pendingOp.iface === s.iface);
+			var isBusy = (s.state === 'searching' || s.state === 'autotune' || isPendingThis);
+			var activeAction = isPendingThis ? self.pendingOp.action : (s.state === 'autotune' ? 'autotune' : (s.state === 'searching' ? 'switch' : ''));
+
+			var btnCheckLabel = (activeAction === 'trigger') ? _('Testing...') : _('Test tunnel');
+			var btnSwitchLabel = (activeAction === 'switch') ? _('Switching...') : _('Switch endpoint');
+			var btnSwitchNodeLabel = (activeAction === 'switch_node') ? _('Switching node...') : _('Switch node');
+			var btnTuneLabel = (activeAction === 'autotune') ? _('Tuning AWG params...') : _('Tune AWG params');
+			var btnRestoreLabel = (activeAction === 'restore') ? _('Restoring params...') : _('Restore AWG params');
+
+			var btns = [
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'title': _('Run strict tunnel checks, latency/loss/speed test, and switch only on failure'),
+					'disabled': isBusy ? 'disabled' : null,
+					'click': ui.createHandlerFn(self, function () {
+						return self.execAction(
+							['--trigger', s.iface],
+							_('Check started for %s.').format(s.iface),
+							{ iface: s.iface, action: 'trigger' }
+						);
+					})
+				}, btnCheckLabel),
+				E('button', {
+					'class': 'cbi-button cbi-button-apply',
+					'disabled': isBusy ? 'disabled' : null,
+					'click': ui.createHandlerFn(self, function () {
+						return self.execAction(
+							['--force-switch', s.iface],
+							_('Searching new endpoint for %s.').format(s.iface),
+							{ iface: s.iface, action: 'switch' }
+						);
+					})
+				}, btnSwitchLabel),
+				E('button', {
+					'class': 'cbi-button cbi-button-apply',
+					'disabled': isBusy ? 'disabled' : null,
+					'click': ui.createHandlerFn(self, function () {
+						return self.execAction(
+							['--force-switch-node', s.iface],
+							_('Searching another node for %s.').format(s.iface),
+							{ iface: s.iface, action: 'switch_node' }
+						);
+					})
+				}, btnSwitchNodeLabel),
+				E('button', {
+					'class': 'cbi-button cbi-button-neutral',
+					'disabled': isBusy ? 'disabled' : null,
+					'click': ui.createHandlerFn(self, function () {
+						return self.execAction(
+							['--force-autotune', s.iface],
+							_('Started 2-stage AWG parameter tuning for %s.').format(s.iface),
+							{ iface: s.iface, action: 'autotune' }
+						);
+					})
+				}, btnTuneLabel)
+			];
+
+			if (s.has_backup) {
+				btns.push(E('button', {
+					'class': 'cbi-button cbi-button-reset',
+					'disabled': isBusy ? 'disabled' : null,
+					'click': ui.createHandlerFn(self, function () {
+						return self.execAction(
+							['--restore-awg', s.iface],
+							_('Restoring initial AWG profile for %s.').format(s.iface),
+							{ iface: s.iface, action: 'restore' }
+						);
+					})
+				}, btnRestoreLabel));
+			}
+
+			var locMsg = self.translateStatusMsg(s.message);
+			var poolList = Array.isArray(s.pool) ? s.pool : [];
+			var probeList = Array.isArray(s.probes) ? s.probes : [];
+
+			var verdictMap = {
+				'no_hs': _('No handshake'),
+				'node_reject': _('Node rejected'),
+				'check_fail': _('Check failed'),
+				'ok': _('Passed'),
+				'ecmp_fail': _('Live verify failed')
+			};
+
+			var rttLoss = rtt + ((s.rtt_ms && s.loss_pct !== '' && s.loss_pct !== undefined) ? ' (' + s.loss_pct + '%)' : '');
+
+			// dom.append() turns null array entries into a literal "null" text node, so build the list conditionally
+			var statusNodes = [
+				E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Interface / Status')),
+				E('strong', { 'style': 'color:' + st.color }, (s.iface || '—') + ': ' + st.text)
+			];
+			if (s.persisted === false)
+				statusNodes.push(E('span', {
+					'style': 'margin-left:6px;font-size:10px;padding:1px 5px;border-radius:3px;background:#fef3c7;color:#92400e;vertical-align:middle;'
+				}, _('Not saved to UCI')));
+
+			var cardNodes = [
+				E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;' }, [
+					E('div', {}, statusNodes),
+					E('div', {}, [
+						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Endpoint / Node')),
+						E('strong', {}, (s.endpoint || '—') + (s.colo ? ' (' + s.colo + ')' : ''))
+					]),
+					E('div', { 'title': _('Average ping RTT, packet loss % and throughput') }, [
+						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('RTT / Loss / Speed')),
+						E('strong', {}, rttLoss + ' / ' + spd)
+					]),
+					E('div', { 'title': _('Time since last WireGuard/AmneziaWG handshake') }, [
+						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Handshake')),
+						E('strong', {}, hs)
+					]),
+					E('div', { 'title': _('Jc: junk packet count, J: junk size min-max, I1: init signature bytes') }, [
+						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('AWG profile')),
+						E('strong', {}, s.awg || '—')
+					]),
+					E('div', {}, [
+						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Updated')),
+						E('span', {}, (s.updated || '—') + (locMsg ? ' — ' + locMsg : ''))
+					])
+				]),
+				E('div', { 'style': 'margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;' }, btns)
+			];
+
+			if (poolList.length || probeList.length) {
+				var detGrid = [];
+				if (poolList.length) {
+					detGrid.push(E('div', {}, [
+						E('div', { 'style': 'font-size:11px;font-weight:600;margin-bottom:4px;opacity:.8;' }, _('Saved pool (RAM)')),
+						E('table', { 'class': 'table', 'style': 'font-size:12px;margin:0;' }, [
+							E('tr', { 'class': 'tr table-titles' }, [
+								E('th', { 'class': 'th' }, _('Endpoint')),
+								E('th', { 'class': 'th' }, _('Node')),
+								E('th', { 'class': 'th' }, _('RTT')),
+								E('th', { 'class': 'th' }, _('Loss')),
+								E('th', { 'class': 'th right' }, _('Actions'))
+							])
+						].concat(poolList.map(function (item) {
+							var isCurrent = (item.ep === s.endpoint);
+							var pRtt = (item.rtt_ms && item.rtt_ms !== '999') ? (item.rtt_ms + ' ' + _('ms')) : '—';
+							var pLossNum = (item.loss_pct !== '' && item.loss_pct !== undefined) ? Number(item.loss_pct) : 0;
+							var pLoss = isNaN(pLossNum) ? '0%' : (pLossNum + '%');
+							var rowBtns = [];
+							if (isCurrent) {
+								rowBtns.push(E('span', { 'style': 'font-size:11px;opacity:.7;margin-right:4px;' }, _('active')));
+							} else {
+								rowBtns.push(E('button', {
+									'class': 'cbi-button cbi-button-action',
+									'style': 'padding:2px 8px;font-size:11px;margin-right:4px;',
+									'disabled': isBusy ? 'disabled' : null,
+									'click': ui.createHandlerFn(self, function () {
+										return self.execAction(
+											['--use-endpoint', s.iface, item.ep],
+											_('Switching %s to %s.').format(s.iface, item.ep),
+											{ iface: s.iface, action: 'use_ep' }
+										);
+									})
+								}, _('Use')));
+							}
+							rowBtns.push(E('button', {
+								'class': 'cbi-button cbi-button-reset',
+								'style': 'padding:2px 7px;font-size:11px;',
+								'title': _('Remove from pool'),
+								'disabled': isBusy ? 'disabled' : null,
+								'click': ui.createHandlerFn(self, function () {
+									return self.execAction(
+										['--drop-endpoint', s.iface, item.ep],
+										_('Removed %s from pool.').format(item.ep),
+										null
+									);
+								})
+							}, '×'));
+							return E('tr', { 'class': 'tr' }, [
+								E('td', { 'class': 'td', 'style': 'font-family:monospace;' }, item.ep || '—'),
+								E('td', { 'class': 'td' }, item.colo || '—'),
+								E('td', { 'class': 'td' }, pRtt),
+								E('td', { 'class': 'td', 'style': pLossNum > 0 ? 'color:#d97706;font-weight:600;' : null }, pLoss),
+								E('td', { 'class': 'td right', 'style': 'white-space:nowrap;' }, rowBtns)
+							]);
+						})))
+					]));
+				}
+				if (probeList.length) {
+					detGrid.push(E('div', {}, [
+						E('div', { 'style': 'font-size:11px;font-weight:600;margin-bottom:4px;opacity:.8;' }, _('Last scan attempts')),
+						E('table', { 'class': 'table', 'style': 'font-size:12px;margin:0;' }, [
+							E('tr', { 'class': 'tr table-titles' }, [
+								E('th', { 'class': 'th' }, _('Endpoint')),
+								E('th', { 'class': 'th' }, _('Node')),
+								E('th', { 'class': 'th' }, _('Result')),
+								E('th', { 'class': 'th' }, _('RTT')),
+								E('th', { 'class': 'th' }, _('Loss'))
+							])
+						].concat(probeList.map(function (item) {
+							var prRtt = (item.rtt_ms && item.rtt_ms !== '999') ? (item.rtt_ms + ' ' + _('ms')) : '—';
+							var prLoss = (item.loss_pct !== '' && item.loss_pct !== undefined) ? (item.loss_pct + '%') : '—';
+							var vText = verdictMap[item.verdict] || item.verdict || '—';
+							return E('tr', { 'class': 'tr' }, [
+								E('td', { 'class': 'td', 'style': 'font-family:monospace;' }, item.ep || '—'),
+								E('td', { 'class': 'td' }, item.colo || '—'),
+								E('td', { 'class': 'td' }, vText),
+								E('td', { 'class': 'td' }, prRtt),
+								E('td', { 'class': 'td' }, prLoss)
+							]);
+						})))
+					]));
+				}
+				cardNodes.push(E('details', { 'data-det-id': 'iface:' + (s.iface || ''), 'style': 'margin-top:8px;' }, [
+					E('summary', { 'style': 'cursor:pointer;font-size:12px;opacity:.85;' },
+						_('Endpoint pool (%d) & last scan (%d)').format(poolList.length, probeList.length)),
+					E('div', { 'style': 'margin-top:6px;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;' }, detGrid)
+				]));
+			}
+
+			return E('div', { 'style': 'margin-bottom:12px;padding:12px;background:var(--background-color-low,#f8f9fa);border:1px solid var(--border-color-medium,#ddd);border-radius:6px;' }, cardNodes);
+		}) : [
+			E('div', { 'style': 'margin-bottom:12px;padding:10px;border:1px solid var(--border-color-medium,#ddd);border-radius:6px;' }, [
+				E('span', {}, data.message ? (data.updated + ': ' + self.translateStatusMsg(data.message)) : _('Waiting for first service run...')),
+				E('button', {
+					'class': 'cbi-button cbi-button-action',
+					'style': 'margin-left:10px;',
+					'click': ui.createHandlerFn(self, function () {
+						return self.execAction(['--trigger'], _('WARP check started.'));
+					})
+				}, _('Test tunnel'))
+			])
+		];
+
+		var logBlock = E('details', { 'data-det-id': '__log__', 'style': 'margin-top:6px;' }, [
+			E('summary', { 'style': 'cursor:pointer;font-size:12px;opacity:.85;' }, _('Recent events (service log)')),
+			E('div', { 'style': 'margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;' }, [
+				E('span', { 'style': 'font-size:11px;opacity:.7;' }, _('Auto-refresh: every 5s')),
+				E('button', {
+					'class': 'cbi-button cbi-button-neutral',
+					'style': 'padding:2px 8px;font-size:11px;',
+					'click': ui.createHandlerFn(self, function () {
+						return self.execAction(['--clear-log'], _('Service log cleared.'));
+					})
+				}, _('Clear log'))
+			]),
+			E('pre', { 'style': 'margin-top:6px;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:11px;line-height:1.35;padding:8px;background:var(--background-color-medium,#eee);border-radius:4px;' }, rawLog || _('Log is empty yet.'))
+		]);
+
+		return E('div', { 'class': 'cbi-section', 'id': 'warp-healer-status-box', 'style': 'margin-bottom:16px;' }, [
+			E('h3', {}, _('Current WARP Status')),
+			E('div', {}, cards),
+			logBlock
+		]);
+	},
+
+	render: function (data) {
+		var conf = 'warp-healer';
+		var m, s, o;
+		var self = this;
+
+		m = new form.Map(conf, _('WARP-Healer WARP'),
+			_('Monitors WARP availability via WireGuard/AmneziaWG and automatically changes the endpoint and port if connection issues are detected.'));
+
+		s = m.section(form.TypedSection, 'warp-healer', _('General Settings'));
+		s.anonymous = true;
+
+		o = s.option(form.Flag, 'enabled', _('Service Enabled'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'timeout', _('Check launch interval'));
+		o.default = '120';
+		o.rmempty = false;
+		o.value('60', _('1 minute'));
+		o.value('120', _('2 minutes'));
+		o.value('300', _('5 minutes'));
+		o.value('600', _('10 minutes'));
+		o.value('900', _('15 minutes'));
+		o.value('1200', _('20 minutes'));
+		o.value('1500', _('25 minutes'));
+		o.value('1800', _('30 minutes'));
+
+		// LuCI forms have no native collapsible group: rarely used settings live in their own box
+		s = m.section(form.TypedSection, 'warp-healer', _('Advanced settings'),
+			_('Rarely needed: base Internet check, latency thresholds, logging. Everything else is editable in UCI only.'));
+		s.anonymous = true;
+
+		o = s.option(form.Flag, 'log', _('Logging'));
+		o.default = '0';
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'check_inet1', _('Primary Check IP'), pinginfo);
+		o.datatype = 'ipaddr';
+		o.default = '8.8.8.8';
+		o.placeholder = '8.8.8.8';
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'check_inet2', _('Fallback Check IP'), pinginfo);
+		o.datatype = 'ipaddr';
+		o.default = '1.1.1.1';
+		o.placeholder = '1.1.1.1';
+		o.rmempty = false;
+
+		o = s.option(form.Flag, 'check_delay', _('Check delay'));
+		o.default = '0';
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'delay_avg', _('Max delay (ms)'),
+			_('Select the max delay value (in milliseconds). If the measured delay exceeds this value, the test will be considered failed. Valid range: 50–1000 ms.'));
+		o.datatype = 'range(50,1000)';
+		o.default = '150';
+		o.placeholder = '150';
+		o.rmempty = true;
+		o.editable = true;
+		o.depends('check_delay', '1');
+
+		o = s.option(form.Value, 'max_http_ms', _('Max HTTPS time (ms)'),
+			_('If HTTPS check takes longer than specified (0 = disabled, 500–6000 ms), the endpoint check is considered failed.'));
+		o.datatype = 'or(range(0,0),range(500,6000))';
+		o.default = '3000';
+		o.placeholder = '3000';
+		o.rmempty = true;
+		o.editable = true;
+		o.depends('check_delay', '1');
+
+		o = s.option(form.Value, 'min_speed_kbps', _('Min speed (kbps)'),
+			_('Minimum download speed of 1 MB via Cloudflare during search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps).'));
+		o.datatype = 'range(0,50000)';
+		o.default = '500';
+		o.placeholder = '500';
+		o.rmempty = true;
+		o.editable = true;
+		o.depends('check_delay', '1');
+
+		var listTextValue = function (section_id) {
+			var cval = this.cfgvalue(section_id);
+			if (cval == null)
+				cval = this.default;
+			var idx = this.keylist ? this.keylist.indexOf(String(cval)) : -1;
+			if (idx !== -1 && this.vallist && this.vallist[idx] != null)
+				return String(this.vallist[idx]);
+			return (cval != null) ? String(cval) : null;
+		};
+
+		s = m.section(form.GridSection, 'interface', _('Interfaces'),
+			_('Add WARP interfaces (+ / -). Domains are resolved via DoH (1.1.1.1, fallback 1.0.0.1) inside the tunnel; " | " = OR.'));
+
+		s.addremove = true;
+		s.anonymous = true;
+		s.sortable = true;
+
+		o = s.option(widgets.NetworkSelect, 'iface', _('Interface'));
+		o.nocreate = true;
+		o.optional = false;
+		o.multiple = false;
+		o.validate = function (section_id, value) {
+			if (!value)
+				return _('Interface must be selected.');
+			var proto = uci.get('network', value, 'proto');
+			if (proto !== 'amneziawg' && proto !== 'wireguard')
+				return _('Selected interface must use AmneziaWG or WireGuard protocol.');
+			var sids = this.section ? this.section.cfgsections() : [];
+			for (var i = 0; i < sids.length; i++) {
+				if (sids[i] === section_id)
+					continue;
+				var otherVal = this.formvalue(sids[i]);
+				if (otherVal == null || otherVal === '')
+					otherVal = uci.get('warp-healer', sids[i], 'iface');
+				if (otherVal === value)
+					return _('This interface is already configured in another row.');
+			}
+			return true;
+		};
+
+		o = s.option(form.DynamicList, 'checks', _('Checks (domain, IP)'),
+			_('Domain, IP, ping:host'));
+		o.datatype = 'string';
+		o.placeholder = 'ntc.party';
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'node_mode', _('Node filter'),
+			_('By IATA code'));
+		o.value('disabled', _('No filtering'));
+		o.value('include', _('Include only'));
+		o.value('exclude', _('Exclude'));
+		o.default = 'disabled';
+		o.rmempty = false;
+		o.textvalue = listTextValue;
+
+		o = s.option(form.DynamicList, 'nodes', _('Nodes (IATA)'),
+			_('E.g. HEL, ARN, DME'));
+		o.datatype = 'string';
+		o.placeholder = 'HEL';
+		o.rmempty = true;
+
+		o = s.option(form.ListValue, 'awg_autotune', _('AWG autotune'),
+			_('Tune on fail'));
+		o.value('0', _('Disabled'));
+		o.value('1', _('After 1 failed round'));
+		o.value('2', _('After 2 failed rounds (rec.)'));
+		o.default = '2';
+		o.rmempty = false;
+		o.textvalue = listTextValue;
+
+		var statusBox = this.renderStatusBox(data[2], data[3]);
+		this.lastStatus = data[2];
+		this.lastLog = data[3];
+
+		return m.render().then(function (mapEl) {
+			var container = E('div', {}, [ statusBox, mapEl ]);
+			poll.add(function () {
+				return self.refreshStatusBox(false);
+			}, 5);
+			return container;
+		});
+	}
+});

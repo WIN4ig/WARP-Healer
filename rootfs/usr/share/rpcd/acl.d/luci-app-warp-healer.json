@@ -1,0 +1,18 @@
+{
+	"luci-app-warp-healer": {
+		"description": "Grant UCI and status/control access for luci-app-warp-healer",
+		"read": {
+			"uci": [ "warp-healer", "network" ],
+			"file": {
+				"/tmp/warp-healer-status.json": [ "read" ],
+				"/tmp/warp-healer-log.txt": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "warp-healer" ],
+			"file": {
+				"/usr/bin/warp-healer": [ "exec" ]
+			}
+		}
+	}
+}

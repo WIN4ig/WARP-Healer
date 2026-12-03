@@ -1,0 +1,126 @@
+# WARP-Healer — OpenWrt packages: the daemon, the LuCI app and the ru translation.
+# Everything is plain shell/JS, so all three packages are architecture independent
+# (PKGARCH:=all) and install on any target.
+#
+# shortcut: built with the OpenWrt 25.12 SDK in CI (apk packages); a buildroot here is not
+# available, so local verification is limited to a real SDK build.
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=warp-healer
+PKG_VERSION:=1.0.0
+PKG_RELEASE:=1
+PKG_LICENSE:=MIT
+PKG_MAINTAINER:=WARP-Healer contributors
+
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/warp-healer
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=WARP tunnel healer for AmneziaWG/WireGuard
+  URL:=https://github.com/WIN4ig/warp-healer
+  # awg/wg tools themselves come from the AmneziaWG / WireGuard feeds;
+  # ip-full is required because the probe interface needs `ip rule ... oif`.
+  DEPENDS:=+curl +jsonfilter +ip-full +openssl-util
+  PKGARCH:=all
+endef
+
+define Package/warp-healer/description
+  Watches a Cloudflare WARP tunnel over AmneziaWG/WireGuard and, when it stops passing
+  traffic or loses the checked hosts, re-picks the endpoint, port and obfuscation profile.
+endef
+
+define Package/warp-healer/conffiles
+/etc/config/warp-healer
+endef
+
+define Package/warp-healer/install
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/hotplug.d/iface $(1)/etc/config
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/rootfs/usr/bin/warp-healer $(1)/usr/bin/
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/rootfs/etc/init.d/warp-healer $(1)/etc/init.d/
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/rootfs/etc/hotplug.d/iface/60-warp-healer $(1)/etc/hotplug.d/iface/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/etc/config/warp-healer $(1)/etc/config/
+endef
+
+define Package/warp-healer/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	/etc/init.d/warp-healer enable
+	/etc/init.d/warp-healer restart
+}
+exit 0
+endef
+
+define Package/warp-healer/prerm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	/etc/init.d/warp-healer stop
+	/etc/init.d/warp-healer disable
+}
+exit 0
+endef
+
+define Package/luci-app-warp-healer
+  SECTION:=luci
+  CATEGORY:=LuCI
+  SUBMENU:=3. Applications
+  TITLE:=LuCI interface for WARP-Healer
+  URL:=https://github.com/WIN4ig/warp-healer
+  DEPENDS:=+warp-healer +luci-base
+  PKGARCH:=all
+endef
+
+define Package/luci-app-warp-healer/description
+  LuCI page for WARP-Healer: status, endpoint pool, last probes and manual actions.
+endef
+
+define Package/luci-app-warp-healer/install
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/warp-healer
+	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d $(1)/usr/share/ucitrack
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/www/luci-static/resources/view/warp-healer/warp-healer.js $(1)/www/luci-static/resources/view/warp-healer/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/share/luci/menu.d/luci-app-warp-healer.json $(1)/usr/share/luci/menu.d/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/share/rpcd/acl.d/luci-app-warp-healer.json $(1)/usr/share/rpcd/acl.d/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/share/ucitrack/luci-app-warp-healer.json $(1)/usr/share/ucitrack/
+endef
+
+define Package/luci-app-warp-healer/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	/etc/init.d/rpcd reload 2>/dev/null || true
+	rm -f /tmp/luci-indexcache* 2>/dev/null
+}
+exit 0
+endef
+
+define Package/luci-i18n-warp-healer-ru
+  SECTION:=luci
+  CATEGORY:=LuCI
+  SUBMENU:=9. Translations
+  TITLE:=Russian translation for luci-app-warp-healer
+  URL:=https://github.com/WIN4ig/warp-healer
+  DEPENDS:=+luci-app-warp-healer
+  PKGARCH:=all
+endef
+
+define Package/luci-i18n-warp-healer-ru/description
+  Russian translation for the WARP-Healer LuCI interface.
+endef
+
+define Package/luci-i18n-warp-healer-ru/install
+	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/i18n
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/lib/lua/luci/i18n/warp-healer.ru.lmo $(1)/usr/lib/lua/luci/i18n/
+endef
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./rootfs $(PKG_BUILD_DIR)/
+endef
+
+define Build/Compile
+endef
+
+$(eval $(call BuildPackage,warp-healer))
+$(eval $(call BuildPackage,luci-app-warp-healer))
+$(eval $(call BuildPackage,luci-i18n-warp-healer-ru))
