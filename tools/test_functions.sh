@@ -271,6 +271,42 @@ grep -q 'endpoint_host=1.2.3.4' "$CALLS" || fail "endpoint_host was not written:
 grep -q 'commit network' "$CALLS" || fail "network was not committed: $(cat "$CALLS")"
 grep -q '^ifup wan6' "$CALLS" || fail "interface was not brought back up: $(cat "$CALLS")"
 
+# --- canary confirmation: a changed profile must pass 2 of 3 checks ----------------------
+STOP_REQ=0
+sleep_interruptible() { return 0; }
+load soak_confirmed
+CANARY_CALLS=0
+check_iface_strict() { CANARY_CALLS=$((CANARY_CALLS + 1)); [ "$CANARY_CALLS" -gt 2 ]; }
+soak_confirmed x s all && fail "canary must reject a profile whose checks all fail (2 failures of 3)"
+CANARY_CALLS=0
+check_iface_strict() { CANARY_CALLS=$((CANARY_CALLS + 1)); [ "$CANARY_CALLS" -ne 2 ]; }
+soak_confirmed x s all || fail "canary must accept a profile that fails only one check of three"
+CANARY_CALLS=0
+check_iface_strict() { CANARY_CALLS=$((CANARY_CALLS + 1)); [ "$CANARY_CALLS" -ne 1 ]; }
+soak_confirmed x s all || fail "canary must accept a profile that fails only the first check"
+
+# --- endpoint flap damping: suppressed while active, forgotten after it expires -----------
+DAMP_SECS=900
+DRY_RUN=0
+load damped_file_for
+load damp_endpoint
+load endpoint_is_damped
+
+DX=zzdamp
+rm -f "$(damped_file_for $DX)"
+endpoint_is_damped $DX "1.1.1.1:443" && fail "unknown endpoint reported as damped"
+damp_endpoint $DX "1.1.1.1:443"
+endpoint_is_damped $DX "1.1.1.1:443" || fail "freshly damped endpoint not reported as damped"
+endpoint_is_damped $DX "2.2.2.2:443" && fail "other endpoint reported as damped"
+# an entry whose deadline passed must not be honoured any more
+printf "3.3.3.3:443|%s\n" "$(( $(date +%s) - 1 ))" > "$(damped_file_for $DX)"
+endpoint_is_damped $DX "3.3.3.3:443" && fail "expired damping still honoured"
+# and the next damp call drops it instead of keeping it forever
+damp_endpoint $DX "4.4.4.4:443"
+grep -q "3.3.3.3:443" "$(damped_file_for $DX)" && fail "expired damping entry not pruned"
+endpoint_is_damped $DX "4.4.4.4:443" || fail "new damping entry missing after prune"
+rm -f "$(damped_file_for $DX)"
+
 # --- RFC 9001 QUIC I1 mask (Appendix A vectors) ------------------------------
 # The mask builder emits raw bytes through printf "\xHH". dash prints the escape literally
 # instead, so the KAT only means something where that works (busybox sh, bash, ash).
@@ -309,8 +345,8 @@ if [ "$i1_ready" -eq 1 ]; then
 		printf "%d", total
 	}')
 	[ "$bytes" = "1200" ] || fail "QUIC Initial mask is ${bytes} bytes, expected 1200"
-	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, RFC 9001 I1"
+	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, damping, canary, RFC 9001 I1"
 else
 	echo "WARN: openssl/hexdump missing or printf cannot emit raw bytes, RFC 9001 I1 checks were skipped" >&2
-	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache (I1 skipped)"
+	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, damping, canary (I1 skipped)"
 fi

@@ -3749,10 +3749,11 @@ process_section() {
 			split_endpoint "$best_cand_ep"
 			local b_h="$_EP_HOST" b_p="$_EP_PORT"
 			log_warp_healer "$iface: applying best candidate ${best_cand_ep} (colo=${best_cand_colo:-?}, RTT=${best_cand_rtt}ms, ${best_cand_spd}kbps)"
-			rm -f "$fail_file" "$cd_file" "$bo_file"
+			# counters are cleared only once the switch is verified: a failed attempt must not
+			# wipe the autotune cooldown it took 15/30 minutes to earn
 			if apply_endpoint_runtime "$iface" "$wg_sec" "$b_h" "$b_p" && \
 			   verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$b_h" "$b_p"; then
-				rm -f "$pre_round_file"
+				rm -f "$fail_file" "$cd_file" "$bo_file" "$pre_round_file"
 				cleanup_probe_iface
 				return 0
 			fi
