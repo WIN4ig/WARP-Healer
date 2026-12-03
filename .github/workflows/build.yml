@@ -16,6 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # the repo's own checks, so a green build also means the helpers still pass
+      # and the translation binary matches po/ and the JS keys
+      - name: Repo checks
+        run: |
+          sh tools/test_functions.sh
+          python3 tools/build_lmo.py --check
+
       # bump SDK_URL together with the OpenWrt release you target; the packages themselves
       # are noarch (PKGARCH:=all), so the SDK target only affects the package format
       - name: Fetch OpenWrt SDK

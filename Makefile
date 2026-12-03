@@ -78,11 +78,10 @@ endef
 
 define Package/luci-app-warp-healer/install
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/warp-healer
-	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d $(1)/usr/share/ucitrack
+	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/www/luci-static/resources/view/warp-healer/warp-healer.js $(1)/www/luci-static/resources/view/warp-healer/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/share/luci/menu.d/luci-app-warp-healer.json $(1)/usr/share/luci/menu.d/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/share/rpcd/acl.d/luci-app-warp-healer.json $(1)/usr/share/rpcd/acl.d/
-	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/share/ucitrack/luci-app-warp-healer.json $(1)/usr/share/ucitrack/
 endef
 
 define Package/luci-app-warp-healer/postinst

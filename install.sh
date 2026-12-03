@@ -49,9 +49,8 @@ done
 
 apk add --allow-untrusted "$TMP"/*.apk
 
-# the package triggers are not guaranteed on every upgrade path, make the result explicit
-/etc/init.d/warp-healer enable 2>/dev/null || true
-/etc/init.d/warp-healer restart 2>/dev/null || true
+# the package's postinst already enables and restarts the service; only the LuCI cache
+# needs a nudge here (a second restart would kill the pass postinst just started)
 /etc/init.d/rpcd reload 2>/dev/null || true
 rm -f /tmp/luci-indexcache* 2>/dev/null || true
 

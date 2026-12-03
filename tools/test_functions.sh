@@ -197,15 +197,16 @@ nrc=0; node_status "?" exclude "DME" || nrc=$?
 node_status HEL disabled "" || fail "disabled filter must allow anything"
 [ "$(normalize_nodes 'hel, arn')" = "HEL ARN " ] || fail "normalize_nodes"
 
-# --- probe_checks: the probe interface prefers its own lighter list -------------
+# --- the probe is judged by reachability only; the user's checks belong to the live iface ---
 PROBE_IFACE=awg_probe
+PROBE_NEUTRAL_CHECKS="1.1.1.1 | https://1.1.1.1"
 load check_iface_strict
 resolve_dev() { printf "%s" "$1"; }
 log_warp_healer() { :; }
+PROBE_CFG_READ=0
 config_list_foreach() {
 	case "$2" in
-		probe_checks) "$3" "probe-only.example" ;;
-		checks) "$3" "full-only.example" ;;
+		probe_checks|checks) PROBE_CFG_READ=1; "$3" "cfg-only.example" ;;
 	esac
 }
 _eval_check_item() {
@@ -214,9 +215,10 @@ _eval_check_item() {
 	_CHK_LAST_OK="$1"
 }
 check_iface_strict "$PROBE_IFACE" sec all 1 0 || fail "check_iface_strict failed on the probe"
-[ "$_CHK_LAST_OK" = "probe-only.example" ] || fail "probe must use probe_checks, got '$_CHK_LAST_OK'"
+[ "$_CHK_LAST_OK" = "$PROBE_NEUTRAL_CHECKS" ] || fail "probe must use the neutral check, got '$_CHK_LAST_OK'"
+[ "$PROBE_CFG_READ" -eq 0 ] || fail "probe must not read probe_checks/checks from the config"
 check_iface_strict wan6 sec all 1 0 || fail "check_iface_strict failed on the live iface"
-[ "$_CHK_LAST_OK" = "full-only.example" ] || fail "live iface must use checks, got '$_CHK_LAST_OK'"
+[ "$_CHK_LAST_OK" = "cfg-only.example" ] || fail "live iface must use checks, got '$_CHK_LAST_OK'"
 
 # --- speed cache + age -------------------------------------------------------
 load get_cached_speed_for_iface
@@ -234,6 +236,40 @@ printf "%s|%s\n" "8.47.69.40:4500" "12345" > "$SF"
 [ "$(get_cached_speed_for_iface zztest "8.47.69.40:4500")" = "12345" ] || fail "legacy 2-field speed cache broke"
 [ -z "$(get_speed_age_for_iface zztest "8.47.69.40:4500")" ] || fail "legacy cache must have no age"
 rm -f "$SF"
+
+# --- endpoint switch: never ifdown/ifup (nor write UCI) over the user's pending changes ---
+load format_endpoint
+load apply_endpoint_runtime
+
+CALLS="$T/calls"
+PENDING=1
+get_wg_tool() { echo awg; }
+log_warp_healer() { :; }
+dns_reset_dev() { :; }
+resolve_dev() { printf "%s" "$1"; }
+sleep_interruptible() { return 0; }
+network_has_pending_changes() { [ "$PENDING" -eq 1 ]; }
+awg() { return 1; }
+uci() {
+	case "$*" in
+		*set*|*commit*|*delete*) printf "uci %s\n" "$*" >> "$CALLS" ;;
+	esac
+	return 0
+}
+ifdown() { printf "ifdown %s\n" "$*" >> "$CALLS"; }
+ifup() { printf "ifup %s\n" "$*" >> "$CALLS"; }
+
+: > "$CALLS"
+apply_endpoint_runtime wan6 network.wan6 1.2.3.4 443 && fail "applied the endpoint with pending UCI changes"
+[ -s "$CALLS" ] && fail "touched UCI or the interface with pending UCI changes: $(cat "$CALLS")"
+
+# the same call must go through once the user has nothing pending
+PENDING=0
+: > "$CALLS"
+apply_endpoint_runtime wan6 network.wan6 1.2.3.4 443 || fail "apply_endpoint_runtime failed on the clean path"
+grep -q 'endpoint_host=1.2.3.4' "$CALLS" || fail "endpoint_host was not written: $(cat "$CALLS")"
+grep -q 'commit network' "$CALLS" || fail "network was not committed: $(cat "$CALLS")"
+grep -q '^ifup wan6' "$CALLS" || fail "interface was not brought back up: $(cat "$CALLS")"
 
 # --- RFC 9001 QUIC I1 mask (Appendix A vectors) ------------------------------
 if command -v openssl >/dev/null 2>&1 && command -v hexdump >/dev/null 2>&1; then

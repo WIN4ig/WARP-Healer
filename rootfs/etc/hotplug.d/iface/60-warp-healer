@@ -10,6 +10,9 @@ else
 fi
 [ "${enabled:-1}" = "1" ] || exit 0
 
+# a service disabled with /etc/init.d must not be woken up by a WAN ifup either
+/etc/init.d/warp-healer enabled 2>/dev/null || exit 0
+
 # Skip interfaces our own tunnels ride on; a static WAN is a legitimate trigger source
 proto=$(uci -q get "network.$INTERFACE.proto")
 case "$proto" in
