@@ -23,9 +23,18 @@
 Пакеты публикуются в Releases:
 
 ```sh
-apk add --allow-untrusted ./warp-healer-1.0.0-r1.all.apk
-apk add --allow-untrusted ./luci-app-warp-healer-1.0.0-r1.all.apk
-apk add --allow-untrusted ./luci-i18n-warp-healer-ru-1.0.0-r1.all.apk
+apk add --allow-untrusted ./warp-healer-1.0.0-r1.apk \
+                        ./luci-app-warp-healer-1.0.0-r1.apk \
+                        ./luci-i18n-warp-healer-ru-1.0.0-r1.apk
+```
+
+Пакеты `noarch` (архитектура видна в метаданных, а не в имени — так устроен формат `apk`):
+
+```sh
+apk list -I | grep warp
+# warp-healer-1.0.0-r1 noarch {...} [installed]
+# luci-app-warp-healer-1.0.0-r1 noarch {...} [installed]
+# luci-i18n-warp-healer-ru-1.0.0-r1 noarch {...} [installed]
 ```
 
 После установки в LuCI появляется **Службы → WARP-Healer**, сервис включён и запущен.
