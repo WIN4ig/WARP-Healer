@@ -2540,6 +2540,8 @@ recover_verified() {
 			return 0
 		fi
 	done < "$hfile"
+	# nothing worked: end on the last verified state, never on the last thing we tried
+	restore_verified "$iface" "$wg_sec" "$section" "$check_logic" || true
 	return 1
 }
 
@@ -3331,6 +3333,11 @@ process_section() {
 			fi
 			# The tune must not leave the tunnel worse than the last verified state.
 			recover_verified "$iface" "$wg_sec" "$section" "$check_logic" || true
+			# A failed manual tune arms the automatic cooldown too, so the next pass does not
+			# spend another few minutes on the same experiment straight away.
+			if [ ! -f "$cd_file" ] || [ "$(cut -d'|' -f1 "$cd_file" 2>/dev/null || echo 0)" -le "$(date +%s)" ]; then
+				printf "%s|1\n" "$(( $(date +%s) + 900 ))" > "$cd_file"
+			fi
 			# Re-verify live interface after rollback rather than assuming tunnel is dead
 			cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 			cur_colo=$(get_trace_colo "$dev" 2 || true)
