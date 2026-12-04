@@ -394,9 +394,12 @@ STOP_REQ=0
 WATCHDOG_PID=""
 $(extract kill_children)
 $(extract start_watchdog)
+# the daemon has a TERM trap, so a TERM sent while a foreground child runs is deferred until
+# that child returns: only the KILL stage can end a child that ignores TERM. Without this trap
+# the test would pass on the TERM stage alone and never exercise the escalation.
+trap 'exit 143' TERM
 start_watchdog
-sh -c 'trap "" TERM; sleep 40' &
-wait \$!
+sh -c 'trap "" TERM; sleep 40'
 WATCHDOG_EOF
 	sh "$T/wd_child.sh" >/dev/null 2>&1 &
 	wd_child=$!

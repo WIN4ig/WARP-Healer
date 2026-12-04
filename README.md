@@ -40,6 +40,8 @@ curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh 
 ```
 
 Установщик проверяет пакеты по `SHA256SUMS` из релиза и **отказывается** ставить релиз без них.
+Анонимный GitHub API отдаёт 60 запросов в час на IP; если этого мало (CGNAT), передайте
+`GITHUB_TOKEN=… ` — установщик учтёт его в запросе к API.
 Суммы публикуются начиная с 1.0.3; для более старых тегов есть явный обход:
 `… | WARP_HEALER_INSECURE=1 sh -s v1.0.2`.
 
