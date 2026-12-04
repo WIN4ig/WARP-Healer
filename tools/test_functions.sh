@@ -283,6 +283,57 @@ grep -q 'endpoint_host=1.2.3.4' "$CALLS" || fail "endpoint_host was not written:
 grep -q 'commit network' "$CALLS" || fail "network was not committed: $(cat "$CALLS")"
 grep -q '^ifup wan6' "$CALLS" || fail "interface was not brought back up: $(cat "$CALLS")"
 
+# The PSK file must still exist when the rollback re-adds the peer. Regression: it was removed
+# before that branch, so the restore called awg with a missing file and left no peer at all.
+# The runtime path needs /sys/class/net/<iface>, so this only runs on Linux (router, CI).
+if [ -d /sys/class/net/lo ]; then
+	PSK_SEEN=""
+	PSK_PREV=""
+	uci() {
+		case "$*" in
+			*get*network.lo.public_key*) echo "cHVicHViaz0=" ;;
+			*get*network.lo.preshared_key*) echo "c2VjcmV0cHNr" ;;
+			*) : ;;
+		esac
+		return 0
+	}
+	awg() {
+		case "$*" in
+			*show*peers*) echo "cHVicHViaz0=" ;;
+			*show*endpoints*) echo "cHVicHViaz0= 1.1.1.1:443" ;;
+			*"remove"*) ;;
+			*"listen-port"*) ;;
+			*preshared-key*)
+				for a in "$@"; do
+					if [ "$PSK_PREV" = "preshared-key" ] && [ -f "$a" ]; then
+						PSK_SEEN="yes"
+					fi
+					PSK_PREV="$a"
+				done
+				return 1
+				;;
+			*) return 1 ;;
+		esac
+		return 0
+	}
+	CALLS="$T/calls"
+	: > "$CALLS"
+	_NO_UCI_COMMIT=1
+	apply_endpoint_runtime lo network.lo 1.2.3.4 443 >/dev/null 2>&1 || true
+	_NO_UCI_COMMIT=0
+	[ "$PSK_SEEN" = "yes" ] || fail "the rollback used a PSK file that was already deleted"
+	awg() { return 1; }
+	uci() {
+		case "$*" in
+			*set*|*commit*|*delete*) printf "uci %s\n" "$*" >> "$CALLS" ;;
+		esac
+		return 0
+	}
+	PENDING=1
+else
+	echo "WARN: /sys/class/net is missing (not Linux), the PSK rollback check was skipped" >&2
+fi
+
 # a runtime-only apply that could not even restore the peer must not report success
 _NO_UCI_COMMIT=1
 : > "$CALLS"

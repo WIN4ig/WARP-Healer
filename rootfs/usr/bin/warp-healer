@@ -342,6 +342,9 @@ start_watchdog() {
 		kill_children TERM $$ "$me"
 		kill -TERM $$ 2>/dev/null
 		sleep 10
+		# KILL the whole process group: a shell shim has its own children (sleep), and killing
+		# only the direct children leaves them behind
+		kill -KILL "-$$" 2>/dev/null && exit 0
 		kill_children KILL $$ "$me"
 		kill -KILL $$ 2>/dev/null
 	) &
