@@ -334,9 +334,10 @@ start_watchdog() {
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	(
 		sleep "$secs"
-		# $$ inside a subshell is the parent, so our own PID comes from the file the parent
-		# writes right after forking; without it we would kill ourselves first
-		me=$(cat /tmp/warp-healer-watchdog.pid 2>/dev/null || true)
+		# $$ inside a subshell is the parent; a child sh reports our own PID as its PPID, so
+		# no file is needed (and a full /tmp cannot bring the self-kill back)
+		me=$(sh -c 'echo $PPID' 2>/dev/null || true)
+		[ -n "$me" ] || me=$(cat /tmp/warp-healer-watchdog.pid 2>/dev/null || true)
 		printf "[%s] watchdog: pass exceeded %ss, terminating\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$secs" >> "$LOG_FILE" 2>/dev/null
 		# a hung awg/uci/ifup ignores TERM until it returns, so take its children first
 		kill_children TERM $$ "$me"

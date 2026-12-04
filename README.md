@@ -36,8 +36,11 @@ curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh 
 Закрепить версию:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh -s v1.0.0
+curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh -s v1.0.3
 ```
+
+Релизы старше 1.0.3 не публикуют `SHA256SUMS`, и установщик их не ставит; для такого случая
+есть явный обход: `… | WARP_HEALER_INSECURE=1 sh -s v1.0.2`.
 
 Скрипт скачивает три пакета релиза, **сверяет их с опубликованным `SHA256SUMS`** (без сумм —
 отказывается ставить, если не задан `WARP_HEALER_INSECURE=1`), ставит их через

@@ -322,6 +322,12 @@ if [ -d /sys/class/net/lo ]; then
 	apply_endpoint_runtime lo network.lo 1.2.3.4 443 >/dev/null 2>&1 || true
 	_NO_UCI_COMMIT=0
 	[ "$PSK_SEEN" = "yes" ] || fail "the rollback used a PSK file that was already deleted"
+	# the branch for uncommitted UCI changes takes the same rollback path
+	PSK_SEEN=""
+	PENDING=1
+	_NO_UCI_COMMIT=0
+	apply_endpoint_runtime lo network.lo 1.2.3.4 443 >/dev/null 2>&1 || true
+	[ "$PSK_SEEN" = "yes" ] || fail "the pending-changes rollback used a PSK file that was already deleted"
 	awg() { return 1; }
 	uci() {
 		case "$*" in
@@ -375,6 +381,21 @@ damp_endpoint $DX "4.4.4.4:443"
 grep -q "3.3.3.3:443" "$(damped_file_for $DX)" && fail "expired damping entry not pruned"
 endpoint_is_damped $DX "4.4.4.4:443" || fail "new damping entry missing after prune"
 rm -f "$(damped_file_for $DX)"
+
+# --- install.sh: the checksum lookup accepts both "./name.apk" and "name.apk" -------------
+INSTALL_SH="$(dirname "$0")/../install.sh"
+if [ -f "$INSTALL_SH" ]; then
+	SUM_AWK=$(sed -n "s/^SUM_AWK='//; s/'\(;.*\)\{0,1\}$//p" "$INSTALL_SH" | head -n 1)
+	[ -n "$SUM_AWK" ] || fail "SUM_AWK not found in install.sh"
+	SUM_DIR="$T/sums"
+	mkdir -p "$SUM_DIR"
+	: > "$SUM_DIR/warp-healer-1.0.2-r1-all.apk"
+	printf "aaa  ./warp-healer-1.0.2-r1-all.apk\nbbb  luci-app-warp-healer-1.0.2-r1-all.apk\n" > "$SUM_DIR/SHA256SUMS"
+	[ "$(awk -v n='warp-healer-1.0.2-r1-all.apk' "$SUM_AWK" "$SUM_DIR/SHA256SUMS")" = "aaa" ] || fail "lookup fails on a ./ prefixed name"
+	[ "$(awk -v n='luci-app-warp-healer-1.0.2-r1-all.apk' "$SUM_AWK" "$SUM_DIR/SHA256SUMS")" = "bbb" ] || fail "lookup fails on a bare name"
+else
+	echo "WARN: install.sh not next to the tests, the checksum lookup check was skipped" >&2
+fi
 
 # --- target experiment budget: 5/10/15/30 minutes, first window included ---------------
 load budget_window_secs

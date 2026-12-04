@@ -10,6 +10,9 @@ set -eu
 
 REPO="WIN4ig/warp-healer"
 TAG="${1:-}"
+# lookups are written to accept both "name.apk" and "./name.apk" (older releases, plain sha256sum)
+SUM_AWK='{ p = $2; sub(/^\.\//, "", p); if (p == n || p == "*" n) { print $1; exit } }'
+
 API="https://api.github.com/repos/${REPO}/releases"
 TMP="${TMPDIR:-/tmp}/warp-healer-install.$$"
 
@@ -25,8 +28,16 @@ command -v curl >/dev/null 2>&1 || {
 url="$API/latest"
 [ -n "$TAG" ] && url="$API/tags/$TAG"
 
-json=$(curl -fsSL "$url") || {
-	echo "warp-healer: cannot query the release metadata" >&2
+# the anonymous API allows 60 requests per hour per IP; behind CGNAT that is not enough
+token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+if [ -n "$token" ]; then
+	json=$(curl -fsSL -H "Authorization: Bearer $token" "$url") || json=""
+else
+	json=$(curl -fsSL "$url") || json=""
+fi
+[ -n "$json" ] || {
+	echo "warp-healer: cannot query the release metadata ($url)" >&2
+	echo "warp-healer: if this is a rate limit, retry with GITHUB_TOKEN=<token> sh install.sh" >&2
 	exit 1
 }
 assets=$(printf '%s' "$json" | grep -o 'https://[^"]*\.apk' | sort -u)
@@ -54,7 +65,7 @@ done
 # busybox sha256sum has no --ignore-missing, and this script runs on the router.
 if [ -n "$sums" ]; then
 	for f in "$TMP"/*.apk; do
-		want=$(printf '%s\n' "$sums" | awk -v n="${f##*/}" '$2 == n || $2 == "*" n { print $1; exit }')
+		want=$(printf '%s\n' "$sums" | awk -v n="${f##*/}" "$SUM_AWK")
 		[ -n "$want" ] || { echo "warp-healer: no checksum for ${f##*/}" >&2; exit 1; }
 		got=$(sha256sum "$f" | cut -d' ' -f1)
 		[ "$want" = "$got" ] || { echo "warp-healer: checksum mismatch for ${f##*/}" >&2; exit 1; }
