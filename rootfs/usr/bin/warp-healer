@@ -39,7 +39,6 @@ _RUNTIME_ONLY=0
 _MANUAL_REPAIR=0
 _NO_UCI_COMMIT=0
 _PROBE_USE_CHECKS=0
-_SWITCH_REASON=""
 _PENDING_IFUP=""
 _PASS_NUM=1
 _RAND_SEQ=0
@@ -289,6 +288,8 @@ cleanup_probe_iface() {
 kill_children() {
 	local sig="$1" parent="$2" skip="${3:-}" p pp
 	[ -n "$sig" ] && [ -n "$parent" ] && [ -d /proc ] || return 0
+	# the daemon runs with set -f, so the /proc glob below would stay a literal and match nothing
+	set +f
 	for p in /proc/[0-9]*; do
 		p=${p##*/}
 		[ "$p" = "$skip" ] && continue
@@ -296,14 +297,17 @@ kill_children() {
 		pp=$(awk '/^PPid:/ { print $2; exit }' "/proc/$p/status" 2>/dev/null)
 		[ "$pp" = "$parent" ] && kill -"$sig" "$p" 2>/dev/null
 	done
+	set -f
 	return 0
 }
 
 cleanup_all() {
 	[ -n "$WATCHDOG_PID" ] && {
+		# the marker goes first: killing the watchdog's sleep makes its subshell continue, and
+		# without this it would report a timeout and TERM the pass that just finished
+		rm -f "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true
 		kill_children TERM "$WATCHDOG_PID"
 		kill "$WATCHDOG_PID" 2>/dev/null || true
-		rm -f /tmp/warp-healer-watchdog.pid 2>/dev/null || true
 		WATCHDOG_PID=""
 	}
 	[ "$DRY_RUN" -eq 1 ] && return 0
@@ -333,13 +337,16 @@ start_watchdog() {
 	local secs="${WATCHDOG_SECS:-900}"
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	(
+		# $$ inside a subshell is the daemon; kill_children must skip this subshell, so it needs
+		# its own PID. /proc/self/stat gives it in one read under dash, ash and bash alike;
+		# $PPID from a helper sh is the helper's parent on some bash versions and was wrong.
+		read -r me _ < /proc/self/stat 2>/dev/null
+		[ -n "$me" ] || me=$(cat "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true)
 		sleep "$secs"
-		# $$ inside a subshell is the parent; a child sh reports our own PID as its PPID, so no
-		# file is needed (and a full /tmp cannot bring the self-kill back). The substitution must
-		# stay a single command: with '|| true' the shell keeps an intermediate subshell, $PPID
-		# becomes its PID instead of ours, and the watchdog kills itself again.
-		me=$(sh -c 'echo $PPID' 2>/dev/null)
-		[ -n "$me" ] || me=$(cat /tmp/warp-healer-watchdog.pid 2>/dev/null || true)
+		# the marker names the pass that owns this watchdog; if it is gone, that pass finished
+		# normally and there is nothing to kill
+		[ -n "$me" ] || exit 0
+		[ "$(cat "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true)" = "$me" ] || exit 0
 		printf "[%s] watchdog: pass exceeded %ss, terminating\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$secs" >> "$LOG_FILE" 2>/dev/null
 		# a hung awg/uci/ifup ignores TERM until it returns, so take its children first
 		kill_children TERM $$ "$me"
@@ -352,7 +359,7 @@ start_watchdog() {
 		kill -KILL $$ 2>/dev/null
 	) &
 	WATCHDOG_PID=$!
-	printf "%s\n" "$WATCHDOG_PID" > /tmp/warp-healer-watchdog.pid 2>/dev/null || true
+	printf "%s\n" "$WATCHDOG_PID" > "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true
 }
 
 log_warp_healer() {
@@ -833,6 +840,17 @@ pick_word() {
 		fi
 		c=$((c + 1))
 	done
+}
+
+# port_mode=all draws the 4 well-known ports and the 50 unusual ones: a uniform pick gave the
+# known ones a 7% share, so the common case became the rare one. Keep the known ones in half.
+pick_candidate_port() {
+	local mode="$1" seq="$2"
+	if [ "$mode" = "all" ] && [ $(( $(rand_u32 "$seq") % 2 )) -eq 1 ]; then
+		pick_word "$EXTENDED_PORTS" "$seq"
+	else
+		pick_word "$PRIMARY_PORTS" "$seq"
+	fi
 }
 
 nth_word() {
@@ -2579,8 +2597,9 @@ switch_stats_file_for() {
 	echo "/tmp/warp-healer-switches.$1"
 }
 
-# Called only after a live verification passed: an attempt that was rolled back is not a
-# switch. The endpoint is stored, so a rollback back to the known value does not count again.
+# Called after a live verification passed, or for an accepted basic fallback: an attempt that
+# was rolled back is not a switch. The endpoint is stored, so a rollback back to the known
+# value does not count again.
 record_switch() {
 	local iface="$1" reason="${2:-endpoint}" ep="${3:-}" f now last=""
 	[ "$DRY_RUN" -eq 1 ] && return 0
@@ -2874,13 +2893,8 @@ eval_awg_profile() {
 			probe_endpoint_handshake "$tool" "$ep_host" "$ep_port" || return 1
 
 			probe_colo=$(get_trace_colo "$PROBE_IFACE" 2 || true)
-			if [ -n "$probe_colo" ] && colo_is_damped "$iface" "$probe_colo"; then
-				log_warp_healer "Probe $((attempt+1))/$round_max ($iface): ${ep_fmt} colo=$probe_colo is damped"
-				record_probe_result "$iface" "$ep_fmt" "$probe_colo" "node_reject" "" ""
-				"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
-				attempt=$((attempt + 1))
-				continue
-			fi
+			# Damping is a search heuristic, not a ban: the endpoint was already picked here, and a
+			# colo is often damped because the live link failed - which is exactly why we tune.
 			if [ -z "$probe_colo" ] || [ "$probe_colo" = "?" ]; then
 				ecmp_try=$((ecmp_try + 1))
 				[ "$ecmp_try" -le 2 ] && continue
@@ -2956,11 +2970,7 @@ pick_test_endpoints() {
 		[ "$count" -ge 4 ] && break
 		h=$(random_warp_ip)
 		_RAND_SEQ=$((_RAND_SEQ + 1))
-		if [ "$port_mode" = "all" ]; then
-			p=$(pick_word "$PRIMARY_PORTS $EXTENDED_PORTS" "$_RAND_SEQ")
-		else
-			p=$(pick_word "$PRIMARY_PORTS" "$_RAND_SEQ")
-		fi
+		p=$(pick_candidate_port "$port_mode" "$_RAND_SEQ")
 		list="$list $(format_endpoint "$h" "$p")"
 		count=$((count + 1))
 	done
@@ -3130,11 +3140,7 @@ EOF
 				[ "$(date +%s)" -ge "$deadline" ] && break
 				ex_h=$(random_warp_ip)
 				_RAND_SEQ=$((_RAND_SEQ + 1))
-				if [ "$port_mode" = "all" ]; then
-					ex_p=$(pick_word "$PRIMARY_PORTS $EXTENDED_PORTS" "$_RAND_SEQ")
-				else
-					ex_p=$(pick_word "$PRIMARY_PORTS" "$_RAND_SEQ")
-				fi
+				ex_p=$(pick_candidate_port "$port_mode" "$_RAND_SEQ")
 				"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
 				probe_endpoint_handshake "$tool" "$ex_h" "$ex_p" || continue
 				ex_colo=$(get_trace_colo "$PROBE_IFACE" 2 || true)
@@ -3401,6 +3407,7 @@ try_cached_endpoints() {
 			log_warp_healer "Cache probe ($iface): $c_ep (colo=${pcolo:-?}) PASSED, applying"
 			record_probe_result "$iface" "$c_ep" "$pcolo" "ok" "$c_rtt" "$c_loss"
 			apply_endpoint_runtime "$iface" "$wg_sec" "$c_h" "$c_p" || continue
+			_SWITCH_REASON="cache"
 			if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$c_h" "$c_p"; then
 				exec 3<&-
 				return 0
@@ -3493,6 +3500,7 @@ process_section() {
 	local f_use_iface="" f_drop_iface="" use_ep="" use_h="" use_p="" drop_ep="" dry_res="" dry_colo="" dry_rtt=""
 	local is_manual_trigger=0 is_manual_action=0 switch_node_only=0 excluded_colo=""
 	local fb_basic=0 fb_switched=0 fb_rt_msg=""
+	local _SWITCH_REASON=""
 
 	_RUNTIME_ONLY=0
 	_MANUAL_REPAIR=0
@@ -3898,6 +3906,7 @@ process_section() {
 	[ "$switch_node_only" -eq 1 ] && [ "$max_rounds" -lt 3 ] && max_rounds=3
 
 	local port_rot_queue="" rot_port="" subnet_queue="" subnet_idx=0
+	local rot_taken=0 rot_any_hs=0 rot_cand=0
 	if [ -n "$cur_ep" ] && split_endpoint "$cur_ep"; then
 		local cur_h="$_EP_HOST" cur_p="$_EP_PORT"
 		for rot_port in $PRIMARY_PORTS; do
@@ -3929,7 +3938,17 @@ process_section() {
 
 		while [ "$attempt" -lt "$round_max" ]; do
 			[ "$STOP_REQ" -eq 1 ] && break
+			# Two alternate ports without a handshake mean the IP is dead, not the port: the
+			# remaining rotation entries (and the extended ports) would only burn the round.
 			if [ -n "$port_rot_queue" ]; then
+				rot_taken=$((rot_taken + 1))
+				if [ "$rot_taken" -ge 3 ] && [ "$rot_any_hs" -eq 0 ]; then
+					log_warp_healer "$iface: no handshake on the alternate ports of the current IP, moving to another subnet"
+					port_rot_queue=""
+				fi
+			fi
+			if [ -n "$port_rot_queue" ]; then
+				rot_cand=1
 				local rot_ep=${port_rot_queue%% *}
 				if [ "$rot_ep" = "$port_rot_queue" ]; then
 					port_rot_queue=""
@@ -3940,6 +3959,7 @@ process_section() {
 				ep_host="$_EP_HOST"
 				ep_port="$_EP_PORT"
 			else
+				rot_cand=0
 				if [ -n "$subnet_queue" ]; then
 					local cur_s24 cur_host_oct
 					cur_s24=$(nth_word "$subnet_queue" "$subnet_idx")
@@ -3989,6 +4009,7 @@ process_section() {
 			fi
 			consec_no_hs=0
 			_ROUND_ANY_HS=1
+			[ "$rot_cand" -eq 1 ] && rot_any_hs=1
 
 			ep_fmt=$(format_endpoint "$ep_host" "$ep_port")
 			probe_colo=""
@@ -4119,6 +4140,7 @@ process_section() {
 			cleanup_probe_iface
 			if apply_endpoint_runtime "$iface" "$wg_sec" "$fb_host" "$fb_port"; then
 				commit_endpoint_uci "$iface" "$wg_sec" "$fb_host" "$fb_port"
+				record_switch "$iface" "fallback" "$fb_ep"
 				[ "$_RUNTIME_ONLY" -eq 1 ] && rt_msg=" (runtime only)"
 				fb_basic=1
 				fb_switched=1

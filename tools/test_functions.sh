@@ -411,12 +411,88 @@ printf "%s|endpoint\n" "$(date +%s)" > "$SWF"
 [ "$(switch_stats_summary $SWX | cut -d'|' -f1)" -eq 1 ] || fail "legacy two-field switch line broke the counter"
 rm -f "$SWF"
 
+# --- eval_awg_profile: a damped colo must not spin forever (it used to re-handshake forever) --
+load eval_awg_profile
+setup_probe_iface() { return 0; }
+probe_endpoint_handshake() { return 0; }
+get_trace_colo() { echo HEL; }
+colo_is_damped() { return 0; }
+record_probe_result() { :; }
+check_iface_strict() { return 0; }
+node_status() { return 0; }
+awg() { :; }
+ping_avg_ms_dev() { echo 20; }
+speed_kbps_dev() { echo 1000; }
+STOP_REQ=0
+PROBE_IFACE=zzprobe
+PROBE_PEER_PUB=zzpeer
+_LAST_SPEED_KBPS=""
+( eval_awg_profile zzif zzsect all disabled "" 1.2.3.4 4500 1 1 2 && : > "$T/eval.done" ) &
+ep_pid=$!
+ep_i=0
+while [ "$ep_i" -lt 10 ]; do
+	kill -0 "$ep_pid" 2>/dev/null || break
+	sleep 1
+	ep_i=$((ep_i + 1))
+done
+if kill -0 "$ep_pid" 2>/dev/null; then
+	kill -9 "$ep_pid" 2>/dev/null || true
+	fail "eval_awg_profile never returned with a damped colo"
+fi
+wait "$ep_pid" 2>/dev/null || true
+[ -f "$T/eval.done" ] || fail "eval_awg_profile died without returning on a damped colo"
+
+# --- kill_children: the daemon runs with set -f, so a plain /proc glob would kill nobody ----
+load kill_children
+if [ -d /proc ]; then
+	sleep 30 &
+	kc_child=$!
+	sleep 1
+	set -f
+	kill_children TERM $$
+	set +f
+	sleep 1
+	kill -0 "$kc_child" 2>/dev/null && { kill -9 "$kc_child" 2>/dev/null; fail "kill_children missed a child while set -f was active"; }
+	kill -0 "$kc_child" 2>/dev/null && fail "kill_children left the child alive"
+else
+	echo "WARN: /proc is missing, the kill_children check was skipped" >&2
+fi
+
+# --- port candidates: the 4 known WARP ports must keep half of the all-mode draws -----------
+PRIMARY_PORTS="2408 500 1701 4500"
+EXTENDED_PORTS="854 859 864 878 880"
+load rand_u32
+load pick_word
+load pick_candidate_port
+pk=0 pe=0 pseq=0
+while [ "$pseq" -lt 100 ]; do
+	pseq=$((pseq + 1))
+	pk_ep=$(pick_candidate_port all "$pseq")
+	case " $PRIMARY_PORTS " in
+		*" $pk_ep "*) pk=$((pk + 1)) ;;
+		*) pe=$((pe + 1)) ;;
+	esac
+done
+[ "$pk" -ge 30 ] && [ "$pk" -le 70 ] || fail "all-mode picked a known port $pk/100 times"
+[ "$pe" -ge 20 ] || fail "all-mode picked an extended port only $pe/100 times"
+pe=0 pseq=0
+while [ "$pseq" -lt 20 ]; do
+	pseq=$((pseq + 1))
+	pk_ep=$(pick_candidate_port primary "$pseq")
+	case " $PRIMARY_PORTS " in
+		*" $pk_ep "*) : ;;
+		*) pe=$((pe + 1)) ;;
+	esac
+done
+[ "$pe" -eq 0 ] || fail "primary mode picked an extended port $pe/20 times"
+
 # --- watchdog: a hung pass must die, and it must not kill itself first ---------------------
 # The real start_watchdog runs in its own process ($$ must be that process, as in the daemon);
 # needs /proc for kill_children, so it runs on Linux (router, CI) and says so elsewhere.
 if [ -d /proc ]; then
 	cat > "$T/wd_child.sh" <<WATCHDOG_EOF
 WATCHDOG_SECS=2
+WATCHDOG_MARKER="$T/wd.pid"
 LOG_FILE="$T/wd.log"
 DRY_RUN=0
 STOP_REQ=0
