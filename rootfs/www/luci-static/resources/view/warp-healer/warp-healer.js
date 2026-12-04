@@ -54,17 +54,11 @@ return view.extend({
 			'AWG profile active (polish reverted)': _('AWG profile active (polish reverted)'),
 			'Ideal AWG active': _('Ideal AWG active'),
 			'Initial AWG restored': _('Initial AWG restored'),
-			'Initial AWG restored, checks failed': _('Initial AWG restored, checks failed'),
 			'Last verified state restored': _('Last verified state restored'),
 			'Checks recovered on retry': _('Checks recovered on retry'),
 			'Checks fail on this path; tunnel kept': _('Checks fail on this path; tunnel kept'),
-			'Checks failed, re-checking before acting': _('Checks failed, re-checking before acting'),
-			'Checks failed, re-checking before acting': _('Checks failed, re-checking before acting'),
-			'Initial AWG restored, checks failed': _('Initial AWG restored, checks failed'),
 			'AWG autotune failed': _('AWG autotune failed'),
-			'Autotune failed; previous AWG restored': _('Autotune failed; previous AWG restored'),
 			'Autotune failed; only basic traffic works': _('Autotune failed; only basic traffic works'),
-			'Autotune failed; reserve WARP active': _('Autotune failed; reserve WARP active'),
 			'Cannot initialize probe interface': _('Cannot initialize probe interface'),
 			'Cannot register WARP probe account': _('Cannot register WARP probe account'),
 			'No checks configured': _('No checks configured'),
@@ -77,8 +71,7 @@ return view.extend({
 			'Cannot determine current node': _('Cannot determine current node'),
 			'Manual endpoint switch failed; kept current': _('Manual endpoint switch failed; kept current'),
 			'Manual endpoint switch failed': _('Manual endpoint switch failed'),
-			'Base Internet unavailable': _('Base Internet unavailable'),
-			'Base Internet check failed': _('Base Internet check failed')
+			'Base Internet unavailable': _('Base Internet unavailable')
 		};
 		var res = map[msg] || msg;
 

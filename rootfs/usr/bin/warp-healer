@@ -66,9 +66,9 @@ is_valid_endpoint() {
 	local ep="$1" host port o
 	case "$ep" in
 		\[*\]:*) host=${ep#\[}; host=${host%%\]*}; port=${ep##*:} ;;
-		*:*) host=${ep%%:*}; port=${ep##*:}
-			# an unbracketed IPv4 endpoint must not contain a second colon
-			case "$host" in *:*) return 1 ;; esac ;;
+		*:*) host=${ep%%:*}; port=${ep#*:}
+			# an unbracketed endpoint must not contain a second colon (1.2.3.4:80:90)
+			case "$port" in *:*) return 1 ;; esac ;;
 		*) return 1 ;;
 	esac
 	case "$port" in ''|*[!0-9]*) return 1 ;; esac
@@ -88,7 +88,9 @@ is_valid_endpoint() {
 spawn_bg_run() {
 	local fd target
 	exec </dev/null >/dev/null 2>&1
-	for fd in $(ls "/proc/$$/fd" 2>/dev/null); do
+	for fdp in /proc/$$/fd/*; do
+		[ -e "$fdp" ] || continue
+		fd=${fdp##*/}
 		case "$fd" in ''|*[!0-9]*) continue ;; esac
 		[ "$fd" -le 2 ] && continue
 		target=$(readlink "/proc/$$/fd/$fd" 2>/dev/null || true)
@@ -285,11 +287,13 @@ cleanup_probe_iface() {
 # Children of a PID, from /proc: "kill $pid" alone leaves its own children behind and a
 # shell trap only runs once the current foreground command returns.
 kill_children() {
-	local sig="$1" parent="$2" p pp
+	local sig="$1" parent="$2" skip="${3:-}" p pp
 	[ -n "$sig" ] && [ -n "$parent" ] && [ -d /proc ] || return 0
 	for p in /proc/[0-9]*; do
 		p=${p##*/}
-		pp=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null)
+		[ "$p" = "$skip" ] && continue
+		# PPid from /proc/$p/status: parsing stat breaks on process names with spaces
+		pp=$(awk '/^PPid:/ { print $2; exit }' "/proc/$p/status" 2>/dev/null)
 		[ "$pp" = "$parent" ] && kill -"$sig" "$p" 2>/dev/null
 	done
 	return 0
@@ -299,6 +303,7 @@ cleanup_all() {
 	[ -n "$WATCHDOG_PID" ] && {
 		kill_children TERM "$WATCHDOG_PID"
 		kill "$WATCHDOG_PID" 2>/dev/null || true
+		rm -f /tmp/warp-healer-watchdog.pid 2>/dev/null || true
 		WATCHDOG_PID=""
 	}
 	[ "$DRY_RUN" -eq 1 ] && return 0
@@ -329,15 +334,19 @@ start_watchdog() {
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	(
 		sleep "$secs"
+		# $$ inside a subshell is the parent, so our own PID comes from the file the parent
+		# writes right after forking; without it we would kill ourselves first
+		me=$(cat /tmp/warp-healer-watchdog.pid 2>/dev/null || true)
 		printf "[%s] watchdog: pass exceeded %ss, terminating\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$secs" >> "$LOG_FILE" 2>/dev/null
 		# a hung awg/uci/ifup ignores TERM until it returns, so take its children first
-		kill_children TERM $$
+		kill_children TERM $$ "$me"
 		kill -TERM $$ 2>/dev/null
 		sleep 10
-		kill_children KILL $$
+		kill_children KILL $$ "$me"
 		kill -KILL $$ 2>/dev/null
 	) &
 	WATCHDOG_PID=$!
+	printf "%s\n" "$WATCHDOG_PID" > /tmp/warp-healer-watchdog.pid 2>/dev/null || true
 }
 
 log_warp_healer() {
@@ -2291,13 +2300,13 @@ apply_endpoint_runtime() {
 		fi
 	fi
 
-	[ -n "$psk_file" ] && rm -f "$psk_file"
-
+	# The rollback branches below need $psk_file, so it is removed after them, not before.
 	if [ "$_NO_UCI_COMMIT" -eq 1 ]; then
 		if [ "$peer_removed" -eq 1 ] && [ -n "$old_ep" ] && [ "$old_ep" != "(none)" ]; then
 			"$tool" set "$iface" peer "$live_pub" allowed-ips "$allowed" endpoint "$old_ep" persistent-keepalive "$ka" $rekey_opts >/dev/null 2>&1 || true
 			[ -n "$listen_port" ] && "$tool" set "$iface" listen-port "$listen_port" 2>/dev/null || true
 		fi
+		[ -n "$psk_file" ] && rm -f "$psk_file"
 		log_warp_healer "$iface: runtime endpoint change failed, nothing was committed"
 		return 1
 	fi
@@ -2306,9 +2315,11 @@ apply_endpoint_runtime() {
 			"$tool" set "$iface" peer "$live_pub" allowed-ips "$allowed" endpoint "$old_ep" persistent-keepalive "$ka" $rekey_opts >/dev/null 2>&1 || true
 			[ -n "$listen_port" ] && "$tool" set "$iface" listen-port "$listen_port" 2>/dev/null || true
 		fi
+		[ -n "$psk_file" ] && rm -f "$psk_file"
 		log_warp_healer "$iface: interface down and network UCI has pending user changes; cannot ifdown/ifup safely"
 		return 1
 	fi
+	[ -n "$psk_file" ] && rm -f "$psk_file"
 	uci -q set "$wg_sec.endpoint_host=$ep_host"
 	uci -q set "$wg_sec.endpoint_port=$ep_port"
 	uci commit network
@@ -2796,7 +2807,8 @@ recover_verified() {
 	init_awg_history "$iface"
 	hfile=$(awg_history_file "$iface")
 	[ -f "$hfile" ] || return 1
-	while IFS= read -r line && [ "$n" -lt 3 ]; do
+	exec 3<"$hfile"
+	while IFS= read -r line <&3 && [ "$n" -lt 3 ]; do
 		n=$((n + 1))
 		parse_awg_tuple "$line" || continue
 		[ -n "$_T_JC" ] || continue
@@ -2810,7 +2822,8 @@ recover_verified() {
 			mark_verified "$iface"
 			return 0
 		fi
-	done < "$hfile"
+	done
+	exec 3<&-
 	# nothing worked: end on the last verified state, never on the last thing we tried
 	restore_verified "$iface" "$wg_sec" "$section" "$check_logic" || true
 	return 1
@@ -4072,7 +4085,7 @@ process_section() {
 			# a different AWG profile may be what makes the checks pass again.
 			fb_basic=1
 			rm -f "$bo_file"
-			log_warp_healer "$iface: no strict match in round $round, keeping the basic tunnel; checking the AWG profile next"
+			log_warp_healer "$iface: no strict match in round $round, keeping the basic tunnel (transport is fine, so no profile tune)"
 			cleanup_probe_iface
 		fi
 
@@ -4147,25 +4160,25 @@ process_section() {
 		case "$cd_fails" in ''|*[!0-9]*) cd_fails=0 ;; esac
 	fi
 
-		if [ "$now" -ge "$cd_until" ]; then
-			if check_internet; then
-				if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 0 "$cur_ep"; then
-					rm -f "$fail_file" "$cd_file" "$bo_file"
-					return 0
-				fi
-				cd_fails=$((cd_fails + 1))
-				if [ "$cd_fails" -eq 1 ]; then
-					cd_until=$((now + 900))
-					log_warp_healer "$iface: AWG autotune failed, entering 15m cooldown before next AWG sweep"
-				else
-					cd_until=$((now + 1800))
-					log_warp_healer "$iface: AWG autotune failed (#$cd_fails), entering 30m cooldown"
-				fi
-				printf "%s|%s\n" "$cd_until" "$cd_fails" > "$cd_file"
+	if [ "$now" -ge "$cd_until" ]; then
+		if check_internet; then
+			if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 0 "$cur_ep"; then
+				rm -f "$fail_file" "$cd_file" "$bo_file"
+				return 0
 			fi
-		else
-			log_warp_healer "$iface: AWG autotune in cooldown ($((cd_until - now))s remaining)"
+			cd_fails=$((cd_fails + 1))
+			if [ "$cd_fails" -eq 1 ]; then
+				cd_until=$((now + 900))
+				log_warp_healer "$iface: AWG autotune failed, entering 15m cooldown before next AWG sweep"
+			else
+				cd_until=$((now + 1800))
+				log_warp_healer "$iface: AWG autotune failed (#$cd_fails), entering 30m cooldown"
+			fi
+			printf "%s|%s\n" "$cd_until" "$cd_fails" > "$cd_file"
 		fi
+	else
+		log_warp_healer "$iface: AWG autotune in cooldown ($((cd_until - now))s remaining)"
+	fi
 	fi
 	if [ "$fb_basic" -eq 1 ]; then
 		# Ladder exhausted for this pass: something works (basic traffic), the rest does not.

@@ -7,14 +7,15 @@ on:
   pull_request:
   workflow_dispatch:
 
+# read-only by default: only the release job gets write access
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   packages:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # the repo's own checks, so a green build also means the helpers still pass
       # and the translation binary matches po/ and the JS keys
@@ -24,13 +25,30 @@ jobs:
           bash tools/test_functions.sh
           python3 tools/build_lmo.py --check
 
+      - name: Shell portability
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq busybox-static shellcheck
+          busybox sh tools/test_functions.sh
+          shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
+            rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer \
+            rootfs/usr/bin/warp-healer
+
       # bump SDK_URL together with the OpenWrt release you target; the packages themselves
       # are noarch (PKGARCH:=all), so the SDK target only affects the package format
       - name: Fetch OpenWrt SDK
         run: |
           set -euo pipefail
-          SDK_URL="https://downloads.openwrt.org/releases/25.12.6/targets/x86/64/openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
-          curl -fsSL -o /tmp/sdk.tar.zst "$SDK_URL"
+          SDK_DIR="https://downloads.openwrt.org/releases/25.12.6/targets/x86/64"
+          SDK_FILE="openwrt-sdk-25.12.6-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          curl -fsSL -o /tmp/sdk.tar.zst "$SDK_DIR/$SDK_FILE"
+          # verify against the checksum list OpenWrt publishes next to the image
+          curl -fsSL -o /tmp/sha256sums "$SDK_DIR/sha256sums"
+          want=$(awk -v n="$SDK_FILE" '$2 == "*" n || $2 == n { print $1; exit }' /tmp/sha256sums)
+          [ -n "$want" ] || { echo "SDK checksum not listed"; exit 1; }
+          got=$(sha256sum /tmp/sdk.tar.zst | cut -d' ' -f1)
+          [ "$want" = "$got" ] || { echo "SDK checksum mismatch"; exit 1; }
           mkdir -p "$RUNNER_TEMP/sdk"
           tar --zstd -xf /tmp/sdk.tar.zst -C "$RUNNER_TEMP/sdk" --strip-components=1
           mkdir -p "$RUNNER_TEMP/sdk/package/warp-healer"
@@ -73,26 +91,27 @@ jobs:
           sha256sum ./*.apk > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Shell portability
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq busybox-static shellcheck
-          busybox sh tools/test_functions.sh
-          shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
-            rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer \
-            rootfs/usr/bin/warp-healer
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: packages
           path: |
             dist/*.apk
             dist/SHA256SUMS
 
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packages
+          path: dist
+
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             dist/*.apk

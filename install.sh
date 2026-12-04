@@ -60,7 +60,14 @@ if [ -n "$sums" ]; then
 		[ "$want" = "$got" ] || { echo "warp-healer: checksum mismatch for ${f##*/}" >&2; exit 1; }
 	done
 else
-	echo "warp-healer: this release publishes no SHA256SUMS, installing without verification" >&2
+	# fail closed: this runs from a pipe as root, so an unverifiable release is not installed
+	if [ "${WARP_HEALER_INSECURE:-0}" = "1" ]; then
+		echo "warp-healer: no SHA256SUMS in this release, installing unverified (WARP_HEALER_INSECURE=1)" >&2
+	else
+		echo "warp-healer: this release publishes no SHA256SUMS; refusing to install unverified packages" >&2
+		echo "warp-healer: set WARP_HEALER_INSECURE=1 to install anyway" >&2
+		exit 1
+	fi
 fi
 
 apk add --allow-untrusted "$TMP"/*.apk

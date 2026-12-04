@@ -51,8 +51,6 @@ msgstr "Переключений за 24 ч"
 msgid "Endpoint switches in the last 24 hours and when the last one happened"
 msgstr "Переключения endpoint за последние 24 часа и время последнего"
 
-msgid "Checks failed, re-checking before acting"
-msgstr "Проверки не проходят, перед действиями — повторная проверка"
 
 msgid "Degraded"
 msgstr "Ухудшено"
@@ -60,17 +58,11 @@ msgstr "Ухудшено"
 msgid "Autotune failed; only basic traffic works"
 msgstr "Автоподбор не удался; идёт только базовый трафик"
 
-msgid "Initial AWG restored, checks failed"
-msgstr "Исходный профиль AWG восстановлен, проверки не проходят"
 
 msgid "AWG autotune failed"
 msgstr "Автоподбор AWG не удался"
 
-msgid "Autotune failed; previous AWG restored"
-msgstr "Автоподбор не удался; возвращён прежний профиль AWG"
 
-msgid "Autotune failed; reserve WARP active"
-msgstr "Автоподбор не удался; активен резервный WARP"
 
 msgid "%s (runtime only)"
 msgstr "%s (только runtime — сохраните или отмените правки сети в LuCI)"
@@ -120,8 +112,6 @@ msgstr "Не сохранено в UCI"
 msgid "Base Internet unavailable"
 msgstr "Базовый Интернет недоступен"
 
-msgid "Base Internet check failed"
-msgstr "Проверка базового Интернета не пройдена"
 
 msgid "Execution error: %s"
 msgstr "Ошибка выполнения: %s"

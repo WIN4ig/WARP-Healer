@@ -39,6 +39,7 @@ bad "1.2.3.256:443"
 bad "8.47.69.40:0"
 bad "8.47.69.40:65536"
 bad "example.com:443"
+bad "1.2.3.4:80:90"
 bad "[2606:4700:4700::1111]"
 
 split_endpoint "1.2.3.4:443" || fail "split_endpoint IPv4"
@@ -103,6 +104,8 @@ dns_resolver_down zzdev && fail "stale resolver-down marker honoured"
 load dns_reset_dev
 printf "host.a|A|1.2.3.4|%s\nhost.b|NEG|-|%s\n" "$(date +%s)" "$(date +%s)" > "$DC"
 dns_mark_resolver_down zzdev
+# load() defines it at runtime; the only static definition is the stub far below
+# shellcheck disable=SC2218
 dns_reset_dev zzdev
 [ -f /tmp/warp-healer-dns-down.zzdev ] && fail "dns-down marker survived the endpoint switch"
 grep -q 'host.b' "$DC" && fail "NEG row survived the endpoint switch"
