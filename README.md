@@ -20,10 +20,10 @@
 - OpenWrt 25.12 или новее (пакеты `apk`);
 - `awg` (amneziawg-tools) или `wg` (wireguard-tools) из фидов — в зависимости не вынесены, потому
   что это «одно из двух»;
-- `curl`, `jsonfilter`, `ip-full` (нужен `ip rule ... oif`), `openssl-util` — в зависимостях;
+- `curl`, `jsonfilter`, `ip-full` (нужен `ip rule ... oif`) — в зависимостях;
 - `hexdump` из busybox — для генерации I1-масок; без него скрипт работает с упрощёнными масками;
-- `openssl-util` — по желанию: нужен только генератору QUIC-масок (`I1`), без него берутся
-  статические маски.
+- `openssl-util` — **по желанию**, жёсткой зависимостью не ставится: нужен только генератору
+  QUIC-масок (`I1`), без него берутся статические маски.
 
 ## Установка и обновление
 
@@ -179,8 +179,12 @@ warp-healer --clear-log
 
 - `/tmp/warp-healer-status.json` — состояние, endpoint, RTT/потери/скорость с возрастом замера,
   число переключений за 24 ч и время последнего,
-  `persisted` (`false` — endpoint не записан в UCI), пул и последние пробы;
-- `/tmp/warp-healer-log.txt` — журнал (в LuCI — «Последние события»);
+  `persisted` (`false` — endpoint не записан в UCI), `switches_24h`, `last_switch_ts` и
+  `last_switch_reason` (почему переключались: `search`, `target`, `force-switch`,
+  `use-endpoint`), пул и последние пробы;
+- `/tmp/warp-healer-log.txt` — журнал (в LuCI — «Последние события»); зависший проход
+  (`awg`, `uci`, `ifup`) прерывается сторожем через 15 минут, в журнале остаётся строка
+  `watchdog: pass exceeded …`;
 - `warp-healer --diag` — интерфейс, правила маршрутизации, пул, история AWG-профилей, probe-аккаунт.
 
 ## Ограничения и заметки

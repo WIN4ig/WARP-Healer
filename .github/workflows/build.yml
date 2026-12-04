@@ -80,7 +80,8 @@ jobs:
           sudo apt-get install -y -qq busybox-static shellcheck
           busybox sh tools/test_functions.sh
           shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
-            rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer
+            rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer \
+            rootfs/usr/bin/warp-healer
 
       - uses: actions/upload-artifact@v4
         with:

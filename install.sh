@@ -50,11 +50,15 @@ for a in $assets; do
 	curl -fsSL -o "$TMP/${a##*/}" "$a"
 done
 
+# Verify every package against the published list. The comparison is written out by hand:
+# busybox sha256sum has no --ignore-missing, and this script runs on the router.
 if [ -n "$sums" ]; then
-	( cd "$TMP" && printf '%s\n' "$sums" | sha256sum -c --ignore-missing - ) || {
-		echo "warp-healer: checksum mismatch, refusing to install" >&2
-		exit 1
-	}
+	for f in "$TMP"/*.apk; do
+		want=$(printf '%s\n' "$sums" | awk -v n="${f##*/}" '$2 == n || $2 == "*" n { print $1; exit }')
+		[ -n "$want" ] || { echo "warp-healer: no checksum for ${f##*/}" >&2; exit 1; }
+		got=$(sha256sum "$f" | cut -d' ' -f1)
+		[ "$want" = "$got" ] || { echo "warp-healer: checksum mismatch for ${f##*/}" >&2; exit 1; }
+	done
 else
 	echo "warp-healer: this release publishes no SHA256SUMS, installing without verification" >&2
 fi

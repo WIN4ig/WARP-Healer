@@ -282,8 +282,25 @@ cleanup_probe_iface() {
 	rm -f "$PROBE_KEY_FILE"
 }
 
+# Children of a PID, from /proc: "kill $pid" alone leaves its own children behind and a
+# shell trap only runs once the current foreground command returns.
+kill_children() {
+	local sig="$1" parent="$2" p pp
+	[ -n "$sig" ] && [ -n "$parent" ] && [ -d /proc ] || return 0
+	for p in /proc/[0-9]*; do
+		p=${p##*/}
+		pp=$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null)
+		[ "$pp" = "$parent" ] && kill -"$sig" "$p" 2>/dev/null
+	done
+	return 0
+}
+
 cleanup_all() {
-	[ -n "$WATCHDOG_PID" ] && { kill "$WATCHDOG_PID" 2>/dev/null || true; WATCHDOG_PID=""; }
+	[ -n "$WATCHDOG_PID" ] && {
+		kill_children TERM "$WATCHDOG_PID"
+		kill "$WATCHDOG_PID" 2>/dev/null || true
+		WATCHDOG_PID=""
+	}
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	if [ "$_CLI_DIAG" -eq 1 ]; then
 		return 0
@@ -313,7 +330,12 @@ start_watchdog() {
 	(
 		sleep "$secs"
 		printf "[%s] watchdog: pass exceeded %ss, terminating\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$secs" >> "$LOG_FILE" 2>/dev/null
+		# a hung awg/uci/ifup ignores TERM until it returns, so take its children first
+		kill_children TERM $$
 		kill -TERM $$ 2>/dev/null
+		sleep 10
+		kill_children KILL $$
+		kill -KILL $$ 2>/dev/null
 	) &
 	WATCHDOG_PID=$!
 }
@@ -1739,7 +1761,16 @@ read_live_awg_tuple() {
 	i3=$(_awg_dump_field "$dump" "i3")
 	i4=$(_awg_dump_field "$dump" "i4")
 	i5=$(_awg_dump_field "$dump" "i5")
-	[ "$(_awg_dump_field "$dump" "random-trailers")" = "on" ] && rt="1"
+	rt=$(_awg_dump_field "$dump" "random-trailers")
+	if [ "$rt" = "on" ] || [ "$rt" = "1" ]; then
+		rt="1"
+	elif [ -z "$rt" ]; then
+		# the field is not always printed: fall back to UCI instead of assuming off
+		rt="0"
+		[ "$(uci -q get "network.$iface.awg_random_trailers")" = "1" ] && rt="1"
+	else
+		rt="0"
+	fi
 	[ -n "$jc" ] || return 1
 	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt"
 }
@@ -2263,8 +2294,12 @@ apply_endpoint_runtime() {
 	[ -n "$psk_file" ] && rm -f "$psk_file"
 
 	if [ "$_NO_UCI_COMMIT" -eq 1 ]; then
-		log_warp_healer "$iface: keeping the new endpoint runtime-only"
-		return 0
+		if [ "$peer_removed" -eq 1 ] && [ -n "$old_ep" ] && [ "$old_ep" != "(none)" ]; then
+			"$tool" set "$iface" peer "$live_pub" allowed-ips "$allowed" endpoint "$old_ep" persistent-keepalive "$ka" $rekey_opts >/dev/null 2>&1 || true
+			[ -n "$listen_port" ] && "$tool" set "$iface" listen-port "$listen_port" 2>/dev/null || true
+		fi
+		log_warp_healer "$iface: runtime endpoint change failed, nothing was committed"
+		return 1
 	fi
 	if network_has_pending_changes; then
 		if [ "$peer_removed" -eq 1 ] && [ -n "$old_ep" ] && [ "$old_ep" != "(none)" ]; then
@@ -2681,12 +2716,22 @@ restore_verified() {
 	return 0
 }
 
+# 5/10/15/30 minutes, then stay at 30: "fails" counts the experiments already spent
+budget_window_secs() {
+	case "${1:-0}" in
+		0) echo 300 ;;
+		1) echo 600 ;;
+		2) echo 900 ;;
+		*) echo 1800 ;;
+	esac
+}
+
 # The live path works but the checked hosts do not. Try an endpoint that satisfies them, but
 # pre-screen it on the probe and allow one live experiment per backoff window: switching for a
 # site that is down costs a rekey and drops every established connection.
 target_recovery() {
 	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" port_mode="$7" tool="$8" cur_ep="$9"
-	local budget_file ep n=0 eh ep_p colo now until fails b
+	local budget_file ep n=0 eh ep_p colo now until=0 fails=0 b
 	budget_file="/tmp/warp-healer-target-budget-${iface}"
 	now=$(date +%s)
 	if [ -f "$budget_file" ]; then
@@ -2698,12 +2743,7 @@ target_recovery() {
 			return 1
 		fi
 	fi
-	case "$fails" in
-		0) b=300 ;;
-		1) b=600 ;;
-		2) b=900 ;;
-		*) b=1800 ;;
-	esac
+	b=$(budget_window_secs "$fails")
 	_RAND_SEQ=$((_RAND_SEQ + 1))
 	b=$((b + $(rand_u32 "$_RAND_SEQ") % 60))
 	printf "%s|%s\n" "$((now + b))" "$((fails + 1))" > "$budget_file"
@@ -2726,6 +2766,7 @@ target_recovery() {
 			record_probe_result "$iface" "$ep" "$colo" "check_fail" "" ""
 			continue
 		fi
+		_SWITCH_REASON="target"
 		log_warp_healer "$iface: $ep satisfies the checks on the probe, trying it live"
 		"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
 		_PROBE_USE_CHECKS=0
@@ -2734,7 +2775,8 @@ target_recovery() {
 		   verify_live_after_switch "$iface" "$section" "$logic" "$node_mode" "$nodes" "$wg_sec" "$eh" "$ep_p"; then
 			return 0
 		fi
-		log_warp_healer "$iface: $ep failed on the live interface, damping ${colo:-?} for a while"
+		log_warp_healer "$iface: $ep failed on the live interface, rolling back and damping ${colo:-?}"
+		rollback_live_endpoint "$iface" "$wg_sec" "$cur_ep" || true
 		damp_endpoint "$iface" "$ep"
 		damp_colo "$iface" "$colo"
 		return 1
@@ -2807,6 +2849,13 @@ eval_awg_profile() {
 			probe_endpoint_handshake "$tool" "$ep_host" "$ep_port" || return 1
 
 			probe_colo=$(get_trace_colo "$PROBE_IFACE" 2 || true)
+			if [ -n "$probe_colo" ] && colo_is_damped "$iface" "$probe_colo"; then
+				log_warp_healer "Probe $((attempt+1))/$round_max ($iface): ${ep_fmt} colo=$probe_colo is damped"
+				record_probe_result "$iface" "$ep_fmt" "$probe_colo" "node_reject" "" ""
+				"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+				attempt=$((attempt + 1))
+				continue
+			fi
 			if [ -z "$probe_colo" ] || [ "$probe_colo" = "?" ]; then
 				ecmp_try=$((ecmp_try + 1))
 				[ "$ecmp_try" -le 2 ] && continue
@@ -2869,6 +2918,7 @@ pick_test_endpoints() {
 				node_status "$c_colo" "$node_mode" "$nodes"
 				nrc=$?
 				[ "$nrc" -eq 1 ] && continue
+				colo_is_damped "$iface" "$c_colo" && continue
 			fi
 			list="$list $c_ep"
 			count=$((count + 1))
@@ -3605,6 +3655,7 @@ process_section() {
 		if [ -n "$use_ep" ] && split_endpoint "$use_ep"; then
 			use_h="$_EP_HOST"
 			use_p="$_EP_PORT"
+			_SWITCH_REASON="use-endpoint"
 			log_warp_healer "$iface: manual switch to endpoint $use_ep requested"
 			write_status "$iface" "searching" "$cur_ep" "$cur_colo" "" "" "Searching working endpoint"
 			if apply_endpoint_runtime "$iface" "$wg_sec" "$use_h" "$use_p" && \
@@ -3676,6 +3727,7 @@ process_section() {
 		fi
 	elif [ -f "$f_sw_iface" ] || [ -f "$f_sw_all" ]; then
 		rm -f "$f_sw_iface" "$bo_file"
+		_SWITCH_REASON="force-switch"
 		log_warp_healer "$iface: manual force-switch requested"
 		need_search=1
 		if get_trace_colo "$dev" 1 >/dev/null 2>&1; then
@@ -3699,6 +3751,7 @@ process_section() {
 			if [ "$is_manual_trigger" -eq 1 ] && [ -z "$cur_spd" ]; then
 				cur_spd=$(speed_kbps_dev "$dev" || true)
 			fi
+			rm -f "/tmp/warp-healer-target-budget-${iface}"
 			save_good_endpoint "$iface" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_loss"
 			mark_verified "$iface" "$cur_ep" "$cur_colo"
 			write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "All checks OK" "$cur_loss"
@@ -3988,6 +4041,7 @@ process_section() {
 		if [ -n "$best_cand_ep" ]; then
 			split_endpoint "$best_cand_ep"
 			local b_h="$_EP_HOST" b_p="$_EP_PORT"
+			[ -n "$_SWITCH_REASON" ] || _SWITCH_REASON="search"
 			log_warp_healer "$iface: applying best candidate ${best_cand_ep} (colo=${best_cand_colo:-?}, RTT=${best_cand_rtt}ms, ${best_cand_spd}kbps)"
 			# counters are cleared only once the switch is verified: a failed attempt must not
 			# wipe the autotune cooldown it took 15/30 minutes to earn
@@ -4264,7 +4318,11 @@ while [ "$pass" -lt 2 ] || { [ "$pass" -eq 2 ] && [ -f /tmp/warp-healer-recheck 
 	rm -f /tmp/warp-healer-trigger.__ALL__ /tmp/warp-healer-force-switch.__ALL__ /tmp/warp-healer-force-switch-node.__ALL__ /tmp/warp-healer-force-autotune.__ALL__ 2>/dev/null || true
 	has_pending_action_flags || break
 done
-[ "$DRY_RUN" -eq 0 ] && clear_pending_action_flags
+# Remove only the flags this pass actually picked up: a click that arrived while the pass was
+# running must survive to the next one instead of being wiped by a blind clear.
+if [ "$DRY_RUN" -eq 0 ] && [ -n "$_PASS_ACTION_LIST" ]; then
+	for _f in $_PASS_ACTION_LIST; do rm -f "$_f" 2>/dev/null || true; done
+fi
 
 log_warp_healer "All interfaces processed."
 exit 0

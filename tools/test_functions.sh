@@ -280,6 +280,12 @@ grep -q 'endpoint_host=1.2.3.4' "$CALLS" || fail "endpoint_host was not written:
 grep -q 'commit network' "$CALLS" || fail "network was not committed: $(cat "$CALLS")"
 grep -q '^ifup wan6' "$CALLS" || fail "interface was not brought back up: $(cat "$CALLS")"
 
+# a runtime-only apply that could not even restore the peer must not report success
+_NO_UCI_COMMIT=1
+: > "$CALLS"
+apply_endpoint_runtime wan6 network.wan6 1.2.3.4 443 && fail "runtime-only apply reported success after a failed peer update"
+_NO_UCI_COMMIT=0
+
 # --- canary confirmation: a changed profile must pass 2 of 3 checks ----------------------
 STOP_REQ=0
 sleep_interruptible() { return 0; }
@@ -315,6 +321,27 @@ damp_endpoint $DX "4.4.4.4:443"
 grep -q "3.3.3.3:443" "$(damped_file_for $DX)" && fail "expired damping entry not pruned"
 endpoint_is_damped $DX "4.4.4.4:443" || fail "new damping entry missing after prune"
 rm -f "$(damped_file_for $DX)"
+
+# --- target experiment budget: 5/10/15/30 minutes, first window included ---------------
+load budget_window_secs
+[ "$(budget_window_secs)" = "300" ] || fail "first budget window must be 5 min, got '$(budget_window_secs)'"
+[ "$(budget_window_secs 0)" = "300" ] || fail "budget window 0 must be 300"
+[ "$(budget_window_secs 1)" = "600" ] || fail "budget window 1 must be 600"
+[ "$(budget_window_secs 2)" = "900" ] || fail "budget window 2 must be 900"
+[ "$(budget_window_secs 9)" = "1800" ] || fail "budget window must cap at 1800"
+
+# --- the running profile is what gets remembered (RT from UCI when the dump hides it) ---
+load _awg_dump_field
+load read_live_awg_tuple
+get_wg_proto() { echo amneziawg; }
+awg() { printf 'interface: wan6\n  jc: 4\n  jmin: 50\n  jmax: 100\n  i1: <b 0x01>\n'; }
+RT_UCI=""
+uci() { printf "%s" "$RT_UCI"; }
+[ "$(read_live_awg_tuple wan6)" = "4|50|100|<b 0x01>|||||0" ] || fail "live tuple without random-trailers: $(read_live_awg_tuple wan6)"
+RT_UCI="1"
+[ "$(read_live_awg_tuple wan6)" = "4|50|100|<b 0x01>|||||1" ] || fail "random-trailers from UCI ignored: $(read_live_awg_tuple wan6)"
+awg() { printf 'interface: wan6\n  jc: 4\n  jmin: 50\n  jmax: 100\n  i1: <b 0x01>\n  random-trailers: on\n'; }
+[ "$(read_live_awg_tuple wan6)" = "4|50|100|<b 0x01>|||||1" ] || fail "random-trailers from the dump ignored"
 
 # --- RFC 9001 QUIC I1 mask (Appendix A vectors) ------------------------------
 # The mask builder emits raw bytes through printf "\xHH". dash prints the escape literally
@@ -354,8 +381,8 @@ if [ "$i1_ready" -eq 1 ]; then
 		printf "%d", total
 	}')
 	[ "$bytes" = "1200" ] || fail "QUIC Initial mask is ${bytes} bytes, expected 1200"
-	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, damping, canary, RFC 9001 I1"
+	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, damping, canary, budget, live tuple, RFC 9001 I1"
 else
 	echo "WARN: openssl/hexdump missing or printf cannot emit raw bytes, RFC 9001 I1 checks were skipped" >&2
-	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, damping, canary (I1 skipped)"
+	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, damping, canary, budget, live tuple (I1 skipped)"
 fi
