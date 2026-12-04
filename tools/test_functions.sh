@@ -382,6 +382,41 @@ grep -q "3.3.3.3:443" "$(damped_file_for $DX)" && fail "expired damping entry no
 endpoint_is_damped $DX "4.4.4.4:443" || fail "new damping entry missing after prune"
 rm -f "$(damped_file_for $DX)"
 
+# --- watchdog: a hung pass must die, and it must not kill itself first ---------------------
+# The real start_watchdog runs in its own process ($$ must be that process, as in the daemon);
+# needs /proc for kill_children, so it runs on Linux (router, CI) and says so elsewhere.
+if [ -d /proc ]; then
+	cat > "$T/wd_child.sh" <<WATCHDOG_EOF
+WATCHDOG_SECS=2
+LOG_FILE="$T/wd.log"
+DRY_RUN=0
+STOP_REQ=0
+WATCHDOG_PID=""
+$(extract kill_children)
+$(extract start_watchdog)
+start_watchdog
+sh -c 'trap "" TERM; sleep 40' &
+wait \$!
+WATCHDOG_EOF
+	sh "$T/wd_child.sh" >/dev/null 2>&1 &
+	wd_child=$!
+	i=0
+	while [ "$i" -lt 15 ]; do
+		kill -0 "$wd_child" 2>/dev/null || break
+		sleep 1
+		i=$((i + 1))
+	done
+	if kill -0 "$wd_child" 2>/dev/null; then
+		kill -9 "$wd_child" 2>/dev/null || true
+		fail "the watchdog did not terminate a hung pass within 15 s"
+	fi
+	wait "$wd_child" 2>/dev/null || true
+	[ -f "$T/wd.log" ] || fail "the watchdog never fired (no log line)"
+	grep -q "watchdog: pass exceeded" "$T/wd.log" || fail "the watchdog log line is missing"
+else
+	echo "WARN: /proc is missing (not Linux), the watchdog check was skipped" >&2
+fi
+
 # --- install.sh: the checksum lookup accepts both "./name.apk" and "name.apk" -------------
 INSTALL_SH="$(dirname "$0")/../install.sh"
 if [ -f "$INSTALL_SH" ]; then
