@@ -2259,7 +2259,6 @@ apply_endpoint_runtime() {
 	tool=$(get_wg_tool "$iface")
 	local prev_endpoint=""
 	prev_endpoint=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
-	[ "$prev_endpoint" = "$(format_endpoint "$ep_host" "$ep_port")" ] || record_switch "$iface" "$_SWITCH_REASON"
 	live_pub=$(uci -q get "$wg_sec.public_key")
 	[ -z "$live_pub" ] && live_pub=$("$tool" show "$iface" peers 2>/dev/null | head -n 1)
 	allowed=$(uci -q get "$wg_sec.allowed_ips" | tr ' ' ',')
@@ -2473,6 +2472,7 @@ verify_live_after_switch() {
 			[ -z "$pm" ] && { rtt=""; loss="0"; }
 			spd="${_LAST_SPEED_KBPS:-}"
 			[ -z "$spd" ] && spd=$(speed_kbps_dev "$dev" || true)
+			record_switch "$iface" "$_SWITCH_REASON" "$ep_fmt"
 			save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
 			mark_verified "$iface" "$ep_fmt" "$cur_colo"
 			if [ "$_RUNTIME_ONLY" -eq 1 ]; then
@@ -2494,6 +2494,7 @@ verify_live_after_switch() {
 				[ -z "$pm" ] && { rtt=""; loss="0"; }
 				spd="${_LAST_SPEED_KBPS:-}"
 				[ -z "$spd" ] && spd=$(speed_kbps_dev "$dev" || true)
+				record_switch "$iface" "$_SWITCH_REASON" "$ep_fmt"
 				save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
 				mark_verified "$iface" "$ep_fmt" "$cur_colo"
 				if [ "$_RUNTIME_ONLY" -eq 1 ]; then
@@ -2578,14 +2579,19 @@ switch_stats_file_for() {
 	echo "/tmp/warp-healer-switches.$1"
 }
 
+# Called only after a live verification passed: an attempt that was rolled back is not a
+# switch. The endpoint is stored, so a rollback back to the known value does not count again.
 record_switch() {
-	local iface="$1" reason="${2:-endpoint}" f now
+	local iface="$1" reason="${2:-endpoint}" ep="${3:-}" f now last=""
 	[ "$DRY_RUN" -eq 1 ] && return 0
+	[ -n "$ep" ] || return 0
 	f=$(switch_stats_file_for "$iface")
+	[ -f "$f" ] && last=$(awk -F'|' 'END { print $3 }' "$f" 2>/dev/null)
+	[ -n "$last" ] && [ "$last" = "$ep" ] && return 0
 	now=$(date +%s)
 	{
 		[ -f "$f" ] && awk -F'|' -v now="$now" '$1 > now - 86400' "$f"
-		printf "%s|%s\n" "$now" "$reason"
+		printf "%s|%s|%s\n" "$now" "$reason" "$ep"
 	} > "${f}.tmp" 2>/dev/null && chmod 600 "${f}.tmp" 2>/dev/null && mv -f "${f}.tmp" "$f" 2>/dev/null
 	return 0
 }
@@ -2950,8 +2956,8 @@ pick_test_endpoints() {
 		[ "$count" -ge 4 ] && break
 		h=$(random_warp_ip)
 		_RAND_SEQ=$((_RAND_SEQ + 1))
-		if [ "$port_mode" = "all" ] && [ "$idx" -eq 3 ]; then
-			p=$(pick_word "$EXTENDED_PORTS" "$_RAND_SEQ")
+		if [ "$port_mode" = "all" ]; then
+			p=$(pick_word "$PRIMARY_PORTS $EXTENDED_PORTS" "$_RAND_SEQ")
 		else
 			p=$(pick_word "$PRIMARY_PORTS" "$_RAND_SEQ")
 		fi
@@ -3124,8 +3130,8 @@ EOF
 				[ "$(date +%s)" -ge "$deadline" ] && break
 				ex_h=$(random_warp_ip)
 				_RAND_SEQ=$((_RAND_SEQ + 1))
-				if [ "$port_mode" = "all" ] && [ "$ex" -eq 4 ]; then
-					ex_p=$(pick_word "$EXTENDED_PORTS" "$_RAND_SEQ")
+				if [ "$port_mode" = "all" ]; then
+					ex_p=$(pick_word "$PRIMARY_PORTS $EXTENDED_PORTS" "$_RAND_SEQ")
 				else
 					ex_p=$(pick_word "$PRIMARY_PORTS" "$_RAND_SEQ")
 				fi
@@ -3896,6 +3902,17 @@ process_section() {
 		local cur_h="$_EP_HOST" cur_p="$_EP_PORT"
 		for rot_port in $PRIMARY_PORTS; do
 			[ "$rot_port" = "$cur_p" ] && continue
+			port_rot_queue="${port_rot_queue} $(format_endpoint "$cur_h" "$rot_port")"
+		done
+		# Main Cloudflare ports first; the unusual ones are the answer to port-based blocking on
+		# the same egress (no new subnet, no new colo), so they follow straight away.
+		local rot_n=2
+		[ "$port_mode" = "all" ] && rot_n=3
+		while [ "$rot_n" -gt 0 ]; do
+			rot_n=$((rot_n - 1))
+			_RAND_SEQ=$((_RAND_SEQ + 1))
+			rot_port=$(pick_word "$EXTENDED_PORTS" "$_RAND_SEQ")
+			case " $port_rot_queue " in *" $(format_endpoint "$cur_h" "$rot_port") "*) continue ;; esac
 			port_rot_queue="${port_rot_queue} $(format_endpoint "$cur_h" "$rot_port")"
 		done
 		port_rot_queue=${port_rot_queue# }

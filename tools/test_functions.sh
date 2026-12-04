@@ -260,7 +260,6 @@ dns_reset_dev() { :; }
 resolve_dev() { printf "%s" "$1"; }
 sleep_interruptible() { return 0; }
 network_has_pending_changes() { [ "$PENDING" -eq 1 ]; }
-record_switch() { :; }
 awg() { return 1; }
 uci() {
 	case "$*" in
@@ -381,6 +380,36 @@ damp_endpoint $DX "4.4.4.4:443"
 grep -q "3.3.3.3:443" "$(damped_file_for $DX)" && fail "expired damping entry not pruned"
 endpoint_is_damped $DX "4.4.4.4:443" || fail "new damping entry missing after prune"
 rm -f "$(damped_file_for $DX)"
+
+# --- switch counter: only a verified change counts, and a rollback to the known value does not
+DRY_RUN=0
+load record_switch
+load switch_stats_summary
+load switch_stats_file_for
+
+SWX=zzsw
+SWF=$(switch_stats_file_for $SWX)
+rm -f "$SWF"
+record_switch $SWX endpoint ""
+[ -f "$SWF" ] && fail "record_switch wrote a switch without an endpoint"
+record_switch $SWX endpoint "1.1.1.1:443"
+[ "$(wc -l < "$SWF" | tr -d ' ')" -eq 1 ] || fail "first switch not recorded: $(cat "$SWF")"
+record_switch $SWX endpoint "1.1.1.1:443"
+[ "$(wc -l < "$SWF" | tr -d ' ')" -eq 1 ] || fail "the same endpoint counted twice: $(cat "$SWF")"
+record_switch $SWX endpoint "2.2.2.2:443"
+record_switch $SWX endpoint "1.1.1.1:443"
+[ "$(wc -l < "$SWF" | tr -d ' ')" -eq 3 ] || fail "a return to a known endpoint must count: $(cat "$SWF")"
+[ "$(switch_stats_summary $SWX | cut -d'|' -f1)" -eq 3 ] || fail "summary count: $(switch_stats_summary $SWX)"
+[ "$(switch_stats_summary $SWX | cut -d'|' -f3)" = "endpoint" ] || fail "summary reason"
+# an entry older than the 24 h window is neither counted nor kept
+printf "%s|endpoint|9.9.9.9:443\n" "$(( $(date +%s) - 90000 ))" >> "$SWF"
+[ "$(switch_stats_summary $SWX | cut -d'|' -f1)" -eq 3 ] || fail "expired switch counted in the 24 h window"
+record_switch $SWX endpoint "3.3.3.3:443"
+grep -q "9.9.9.9:443" "$SWF" && fail "expired switch not pruned"
+# two-field lines (written before the endpoint column existed) still parse
+printf "%s|endpoint\n" "$(date +%s)" > "$SWF"
+[ "$(switch_stats_summary $SWX | cut -d'|' -f1)" -eq 1 ] || fail "legacy two-field switch line broke the counter"
+rm -f "$SWF"
 
 # --- watchdog: a hung pass must die, and it must not kill itself first ---------------------
 # The real start_watchdog runs in its own process ($$ must be that process, as in the daemon);

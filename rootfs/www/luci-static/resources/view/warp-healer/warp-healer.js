@@ -24,6 +24,16 @@ return view.extend({
 		]);
 	},
 
+	// one human age format for every "N ago" in the card; 0 is a real age ("0s ago"), not "no data"
+	fmtAge: function (secs) {
+		secs = Math.max(0, Math.round(Number(secs) || 0));
+		if (secs < 60)
+			return _('%ss ago').format(secs);
+		if (secs < 3600)
+			return _('%smin ago').format(Math.floor(secs / 60));
+		return _('%sh ago').format(Math.floor(secs / 3600));
+	},
+
 	translateStatusMsg: function (msg) {
 		if (!msg)
 			return '';
@@ -224,11 +234,8 @@ return view.extend({
 			// Number() maps '' / undefined / 0 to a non-positive value, so a fresh reading shows no age
 			var spdAge = '';
 			var spdSecs = Number(s.speed_age_s);
-			if (spdSecs > 0) {
-				spdAge = ' (' + (spdSecs < 60 ? _('%ss ago').format(spdSecs)
-					: spdSecs < 3600 ? _('%smin ago').format(Math.floor(spdSecs / 60))
-					: _('%sh ago').format(Math.floor(spdSecs / 3600))) + ')';
-			}
+			if (spdSecs > 0)
+				spdAge = ' (' + self.fmtAge(spdSecs) + ')';
 			var spd = (s.speed_kbps && Number(s.speed_kbps) > 0)
 				? (Number(s.speed_kbps) / 1000).toFixed(1) + ' ' + _('Mbps') + spdAge
 				: '—';
@@ -346,7 +353,9 @@ return view.extend({
 					E('div', { 'title': _('Endpoint switches in the last 24 hours and when the last one happened') }, [
 						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Switches (24 h)')),
 						E('strong', {}, String(s.switches_24h || 0) +
-							(s.last_switch_ts ? ' · ' + _('%ss ago').format(Math.max(0, Math.round(Date.now() / 1000 - s.last_switch_ts))) : ''))
+							(s.last_switch_ts
+								? ' · ' + self.fmtAge(Math.max(0, Math.round(Date.now() / 1000 - s.last_switch_ts)))
+								: ''))
 					]),
 					E('div', { 'title': _('Time since last WireGuard/AmneziaWG handshake') }, [
 						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Handshake')),
