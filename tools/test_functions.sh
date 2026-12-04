@@ -411,6 +411,24 @@ printf "%s|endpoint\n" "$(date +%s)" > "$SWF"
 [ "$(switch_stats_summary $SWX | cut -d'|' -f1)" -eq 1 ] || fail "legacy two-field switch line broke the counter"
 rm -f "$SWF"
 
+# --- cleanup: a leftover PSK file must go even though the daemon runs with set -f -----------
+load cleanup_all
+ifup() { :; }
+cleanup_probe_iface() { :; }
+release_lock() { :; }
+DRY_RUN=0
+_CLI_DIAG=0
+WATCHDOG_PID=""
+_PENDING_IFUP=""
+LOG_FILE="$T/zz.log"
+STATUS_FILE="$T/zz.json"
+PSKX=/tmp/warp-healer-psk.zztest
+: > "$PSKX"
+set -f
+cleanup_all
+set +f
+[ -e "$PSKX" ] && { rm -f "$PSKX"; fail "cleanup_all left a PSK file behind under set -f"; }
+
 # --- eval_awg_profile: a damped colo must not spin forever (it used to re-handshake forever) --
 load eval_awg_profile
 setup_probe_iface() { return 0; }

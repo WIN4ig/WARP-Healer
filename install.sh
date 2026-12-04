@@ -14,7 +14,6 @@ TAG="${1:-}"
 SUM_AWK='{ p = $2; sub(/^\.\//, "", p); if (p == n || p == "*" n) { print $1; exit } }'
 
 API="https://api.github.com/repos/${REPO}/releases"
-TMP="${TMPDIR:-/tmp}/warp-healer-install.$$"
 
 command -v apk >/dev/null 2>&1 || {
 	echo "warp-healer: OpenWrt 25.12+ (apk) is required; older releases need an .ipk build" >&2
@@ -52,10 +51,18 @@ n=$(printf '%s\n' "$assets" | wc -l)
 }
 # checksums are published next to the packages; verify them when the release has them
 sums_url="$(printf '%s\n' "$assets" | head -n 1 | sed 's#/[^/]*$#/SHA256SUMS#')"
-sums=$(curl -fsSL "$sums_url" 2>/dev/null || true)
+sums_rc=0
+sums=$(curl -fsSL "$sums_url" 2>/dev/null) || sums_rc=$?
+# 22 is curl's HTTP error: the release really has no SHA256SUMS. Anything else is a network
+# problem, and saying "the release publishes none" there sends the user down the wrong path.
+if [ "$sums_rc" -ne 0 ] && [ "$sums_rc" -ne 22 ]; then
+	echo "warp-healer: cannot download $sums_url (curl exit $sums_rc)" >&2
+	echo "warp-healer: refusing to install unverified packages" >&2
+	exit 1
+fi
 
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/warp-healer-install.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT INT TERM
-mkdir -p "$TMP"
 for a in $assets; do
 	echo "downloading ${a##*/}"
 	curl -fsSL -o "$TMP/${a##*/}" "$a"

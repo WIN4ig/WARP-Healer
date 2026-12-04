@@ -122,7 +122,8 @@ return view.extend({
 								self.pendingOp.seenActive = true;
 							} else if (self.pendingOp.seenActive) {
 								self.pendingOp = null;
-							} else if ((self.pendingOp.action === 'trigger' || self.pendingOp.action === 'restore' || self.pendingOp.action === 'use_ep') &&
+							} else if ((self.pendingOp.action === 'trigger' || self.pendingOp.action === 'restore' || self.pendingOp.action === 'use_ep' ||
+							            self.pendingOp.action === 'switch' || self.pendingOp.action === 'switch_node') &&
 							           Number(items[i].updated_epoch || 0) > self.pendingOp.baseEpoch && opAge > 1200) {
 								self.pendingOp = null;
 							}
@@ -196,7 +197,15 @@ return view.extend({
 			};
 		}
 
-		return fs.exec('/usr/bin/warp-healer', args).then(function () {
+		return fs.exec('/usr/bin/warp-healer', args).then(function (res) {
+			var code = (res && typeof res.code === 'number') ? res.code : 0;
+			if (code !== 0) {
+				self.pendingOp = null;
+				self.refreshStatusBox(true);
+				var why = ((res && res.stderr) || '').trim() || ('exit ' + code);
+				ui.addNotification(null, E('p', _('Execution error: %s').format(why)), 'error');
+				return;
+			}
 			if (msg)
 				ui.addNotification(null, E('p', msg), 'info');
 			self.refreshStatusBox(true);

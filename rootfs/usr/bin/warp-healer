@@ -87,6 +87,7 @@ is_valid_endpoint() {
 spawn_bg_run() {
 	local fd target
 	exec </dev/null >/dev/null 2>&1
+	set +f
 	for fdp in /proc/$$/fd/*; do
 		[ -e "$fdp" ] || continue
 		fd=${fdp##*/}
@@ -97,6 +98,7 @@ spawn_bg_run() {
 			pipe:*|socket:*) eval "exec ${fd}>&-" 2>/dev/null || true ;;
 		esac
 	done
+	set -f
 	if command -v setsid >/dev/null 2>&1; then
 		(setsid /usr/bin/warp-healer </dev/null >/dev/null 2>&1 &)
 	else
@@ -320,7 +322,9 @@ cleanup_all() {
 	fi
 	cleanup_probe_iface
 	find /tmp -maxdepth 1 -type f -name 'warp-healer-good.*.pre_round' -exec rm -f {} + 2>/dev/null || true
+	set +f
 	rm -f /tmp/warp-healer-psk.* 2>/dev/null || true
+	set -f
 	rm -f /tmp/warp-healer-awg-cands /tmp/warp-healer.good.tmp /tmp/warp-healer.good.tmp.sorted /tmp/warp-healer.good.sort /tmp/warp-healer.hist.tmp /tmp/warp-healer.hist.tmp.trim "${LOG_FILE}.tmp" "${STATUS_FILE}.tmp"
 	find /tmp -maxdepth 1 -type f -name 'warp-healer-dns.*.tmp' -exec rm -f {} + 2>/dev/null || true
 	release_lock
