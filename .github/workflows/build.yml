@@ -114,15 +114,39 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: packages
           path: dist
 
+      # the generated notes gave a bare compare link; the commit subjects are the changelog
+      - name: Changelog
+        id: changelog
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          prev=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          {
+            echo "## Что изменилось в ${tag}"
+            echo
+            if [ -n "$prev" ]; then
+              git log --no-merges --pretty='- %s' "$prev..HEAD"
+              echo
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${prev}...${GITHUB_REF_NAME}"
+            fi
+          } > CHANGES.md
+          echo "name=WARP-Healer ${tag}" >> "$GITHUB_OUTPUT"
+
       - name: Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          name: ${{ steps.changelog.outputs.name }}
+          body_path: CHANGES.md
           files: |
             dist/*.apk
             dist/SHA256SUMS
-          generate_release_notes: true
