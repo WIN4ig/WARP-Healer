@@ -51,18 +51,24 @@ n=$(printf '%s\n' "$assets" | wc -l)
 }
 # checksums are published next to the packages; verify them when the release has them
 sums_url="$(printf '%s\n' "$assets" | head -n 1 | sed 's#/[^/]*$#/SHA256SUMS#')"
-sums_rc=0
-sums=$(curl -fsSL "$sums_url" 2>/dev/null) || sums_rc=$?
-# 22 is curl's HTTP error: the release really has no SHA256SUMS. Anything else is a network
-# problem, and saying "the release publishes none" there sends the user down the wrong path.
-if [ "$sums_rc" -ne 0 ] && [ "$sums_rc" -ne 22 ]; then
-	echo "warp-healer: cannot download $sums_url (curl exit $sums_rc)" >&2
-	echo "warp-healer: refusing to install unverified packages" >&2
-	exit 1
-fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/warp-healer-install.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT INT TERM
+
+# Only a 404 means the release really publishes no checksums; a 403/5xx or a dead connection
+# is a different problem and must not be reported as "no SHA256SUMS".
+sums=""
+sums_http=$(curl -sSL -o "$TMP/SHA256SUMS" -w '%{http_code}' "$sums_url" 2>/dev/null) || sums_http=0
+case "$sums_http" in
+	200) sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true) ;;
+	404) ;;
+	*)
+		echo "warp-healer: cannot download $sums_url (HTTP ${sums_http:-none})" >&2
+		echo "warp-healer: refusing to install unverified packages" >&2
+		exit 1
+		;;
+esac
+rm -f "$TMP/SHA256SUMS"
 for a in $assets; do
 	echo "downloading ${a##*/}"
 	curl -fsSL -o "$TMP/${a##*/}" "$a"

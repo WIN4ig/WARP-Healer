@@ -85,9 +85,9 @@ is_valid_endpoint() {
 }
 
 spawn_bg_run() {
-	local fd target
+	local fd target fdp had_f=0
 	exec </dev/null >/dev/null 2>&1
-	set +f
+	case "$-" in *f*) had_f=1; set +f ;; esac
 	for fdp in /proc/$$/fd/*; do
 		[ -e "$fdp" ] || continue
 		fd=${fdp##*/}
@@ -98,7 +98,7 @@ spawn_bg_run() {
 			pipe:*|socket:*) eval "exec ${fd}>&-" 2>/dev/null || true ;;
 		esac
 	done
-	set -f
+	[ "$had_f" -eq 1 ] && set -f
 	if command -v setsid >/dev/null 2>&1; then
 		(setsid /usr/bin/warp-healer </dev/null >/dev/null 2>&1 &)
 	else
@@ -288,10 +288,10 @@ cleanup_probe_iface() {
 # Children of a PID, from /proc: "kill $pid" alone leaves its own children behind and a
 # shell trap only runs once the current foreground command returns.
 kill_children() {
-	local sig="$1" parent="$2" skip="${3:-}" p pp
+	local sig="$1" parent="$2" skip="${3:-}" p pp had_f=0
 	[ -n "$sig" ] && [ -n "$parent" ] && [ -d /proc ] || return 0
 	# the daemon runs with set -f, so the /proc glob below would stay a literal and match nothing
-	set +f
+	case "$-" in *f*) had_f=1; set +f ;; esac
 	for p in /proc/[0-9]*; do
 		p=${p##*/}
 		[ "$p" = "$skip" ] && continue
@@ -299,11 +299,12 @@ kill_children() {
 		pp=$(awk '/^PPid:/ { print $2; exit }' "/proc/$p/status" 2>/dev/null)
 		[ "$pp" = "$parent" ] && kill -"$sig" "$p" 2>/dev/null
 	done
-	set -f
+	[ "$had_f" -eq 1 ] && set -f
 	return 0
 }
 
 cleanup_all() {
+	local had_f=0
 	[ -n "$WATCHDOG_PID" ] && {
 		# the marker goes first: killing the watchdog's sleep makes its subshell continue, and
 		# without this it would report a timeout and TERM the pass that just finished
@@ -322,9 +323,9 @@ cleanup_all() {
 	fi
 	cleanup_probe_iface
 	find /tmp -maxdepth 1 -type f -name 'warp-healer-good.*.pre_round' -exec rm -f {} + 2>/dev/null || true
-	set +f
+	case "$-" in *f*) had_f=1; set +f ;; esac
 	rm -f /tmp/warp-healer-psk.* 2>/dev/null || true
-	set -f
+	[ "$had_f" -eq 1 ] && set -f
 	rm -f /tmp/warp-healer-awg-cands /tmp/warp-healer.good.tmp /tmp/warp-healer.good.tmp.sorted /tmp/warp-healer.good.sort /tmp/warp-healer.hist.tmp /tmp/warp-healer.hist.tmp.trim "${LOG_FILE}.tmp" "${STATUS_FILE}.tmp"
 	find /tmp -maxdepth 1 -type f -name 'warp-healer-dns.*.tmp' -exec rm -f {} + 2>/dev/null || true
 	release_lock
@@ -346,11 +347,13 @@ start_watchdog() {
 		# $PPID from a helper sh is the helper's parent on some bash versions and was wrong.
 		read -r me _ < /proc/self/stat 2>/dev/null
 		[ -n "$me" ] || me=$(cat "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true)
-		sleep "$secs"
-		# the marker names the pass that owns this watchdog; if it is gone, that pass finished
-		# normally and there is nothing to kill
+		# a sleep killed by cleanup means the pass is over: say nothing and go
+		sleep "$secs" || exit 0
 		[ -n "$me" ] || exit 0
-		[ "$(cat "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true)" = "$me" ] || exit 0
+		# an empty marker means it could not be written (full /tmp), not that the pass ended;
+		# a marker naming another pass does mean this watchdog is stale
+		wk=$(cat "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true)
+		[ -z "$wk" ] || [ "$wk" = "$me" ] || exit 0
 		printf "[%s] watchdog: pass exceeded %ss, terminating\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$secs" >> "$LOG_FILE" 2>/dev/null
 		# a hung awg/uci/ifup ignores TERM until it returns, so take its children first
 		kill_children TERM $$ "$me"
@@ -1156,7 +1159,7 @@ dns_path_id() {
 # A file is used because resolvers run inside command substitutions (subshells).
 # The NEG pseudo-type marks a host that did not resolve; it expires much faster.
 dns_cache_get() {
-	local f="/tmp/warp-healer-dns.$1" now ttl path
+	local f="/tmp/warp-healer-dns.$1" now path
 	[ -f "$f" ] || return 1
 	now=$(date +%s)
 	path=$(dns_path_id "$1")
@@ -1916,8 +1919,6 @@ read_probe_acct_file() {
 	PROBE_PEER_PUB=""
 	PROBE_V4=""
 	PROBE_V6=""
-	PROBE_REG_ID=""
-	PROBE_REG_TOKEN=""
 
 	[ -f "$file" ] || return 1
 	while IFS= read -r line || [ -n "$line" ]; do
@@ -1934,8 +1935,6 @@ read_probe_acct_file() {
 					PROBE_PEER_PUB) PROBE_PEER_PUB="$val" ;;
 					PROBE_V4) PROBE_V4="$val" ;;
 					PROBE_V6) PROBE_V6="$val" ;;
-					PROBE_REG_ID) PROBE_REG_ID="$val" ;;
-					PROBE_REG_TOKEN) PROBE_REG_TOKEN="$val" ;;
 				esac
 				;;
 		esac
@@ -2091,8 +2090,6 @@ PROBE_PRIV=$priv
 PROBE_PEER_PUB=$peer_pub
 PROBE_V4=$v4
 PROBE_V6=$v6
-PROBE_REG_ID=$reg_id
-PROBE_REG_TOKEN=$reg_tok
 EOF
 	chmod 600 "${PROBE_ACCT}.tmp"
 	mv -f "${PROBE_ACCT}.tmp" "$PROBE_ACCT"
@@ -2279,8 +2276,6 @@ apply_endpoint_runtime() {
 	local psk psk_file="" listen_port="" rekey_opts=""
 
 	tool=$(get_wg_tool "$iface")
-	local prev_endpoint=""
-	prev_endpoint=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 	live_pub=$(uci -q get "$wg_sec.public_key")
 	[ -z "$live_pub" ] && live_pub=$("$tool" show "$iface" peers 2>/dev/null | head -n 1)
 	allowed=$(uci -q get "$wg_sec.allowed_ips" | tr ' ' ',')
@@ -3325,7 +3320,7 @@ EOF
 					save_awg_history "$iface" "${draft_jc}|${draft_jmin}|${draft_jmax}|${draft_i1}|${draft_i2}|${draft_i3}|${draft_i4}|${draft_i5}|${draft_rt}"
 					# the numbers above were measured on the profile that just failed the soak
 					final_colo=$(get_trace_colo "$live_dev" 1 || true)
-					local rv_pm="" rv_loss="0"
+					local rv_pm=""
 					rv_pm=$(ping_metrics_dev "$live_dev" "1.1.1.1" || true)
 					live_rtt=${rv_pm%%|*}; live_loss=${rv_pm##*|}
 					[ -z "$rv_pm" ] && { live_rtt=""; live_loss="0"; }
@@ -3500,7 +3495,7 @@ process_section() {
 	local fb_ep="" fb_colo="" fb_node_ok=0 round=0 max_rounds=1
 	local fail_file fail_count=0 cd_file cd_until=0 cd_fails=0 bo_file bo_until=0 bo_fails=0 now sleep_sec
 	local best_cand_ep="" best_cand_colo="" best_cand_rtt=9999 best_cand_spd=0 best_score=99999 bonus_left=0
-	local f_tr_iface f_tr_all f_sw_iface f_sw_all f_swn_iface f_swn_all f_at_iface f_at_all f_rst_iface
+	local f_tr_iface f_sw_iface f_sw_all f_swn_iface f_swn_all f_at_iface f_at_all f_rst_iface
 	local f_use_iface="" f_drop_iface="" use_ep="" use_h="" use_p="" drop_ep="" dry_res="" dry_colo="" dry_rtt=""
 	local is_manual_trigger=0 is_manual_action=0 switch_node_only=0 excluded_colo=""
 	local fb_basic=0 fb_switched=0 fb_rt_msg=""
@@ -3580,7 +3575,6 @@ process_section() {
 	cd_file="/tmp/warp-healer-awg-cooldown-${iface}"
 	bo_file="/tmp/warp-healer-search-backoff-${iface}"
 	f_tr_iface="/tmp/warp-healer-trigger.${iface}"
-	f_tr_all="/tmp/warp-healer-trigger.__ALL__"
 	f_sw_iface="/tmp/warp-healer-force-switch.${iface}"
 	f_sw_all="/tmp/warp-healer-force-switch.__ALL__"
 	f_swn_iface="/tmp/warp-healer-force-switch-node.${iface}"

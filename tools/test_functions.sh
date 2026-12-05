@@ -539,6 +539,35 @@ WATCHDOG_EOF
 	wait "$wd_child" 2>/dev/null || true
 	[ -f "$T/wd.log" ] || fail "the watchdog never fired (no log line)"
 	grep -q "watchdog: pass exceeded" "$T/wd.log" || fail "the watchdog log line is missing"
+
+	# a marker that cannot be written (full /tmp) must not disable the watchdog
+	cat > "$T/wd_nomarker.sh" <<WATCHDOG_EOF
+WATCHDOG_SECS=2
+WATCHDOG_MARKER="$T/no-such-dir/marker"
+LOG_FILE="$T/wd2.log"
+DRY_RUN=0
+STOP_REQ=0
+WATCHDOG_PID=""
+$(extract kill_children)
+$(extract start_watchdog)
+trap 'exit 143' TERM
+start_watchdog
+sh -c 'trap "" TERM; sleep 40'
+WATCHDOG_EOF
+	sh "$T/wd_nomarker.sh" >/dev/null 2>&1 &
+	wd_nm=$!
+	i=0
+	while [ "$i" -lt 15 ]; do
+		kill -0 "$wd_nm" 2>/dev/null || break
+		sleep 1
+		i=$((i + 1))
+	done
+	if kill -0 "$wd_nm" 2>/dev/null; then
+		kill -9 "$wd_nm" 2>/dev/null || true
+		fail "the watchdog gave up when its marker could not be written"
+	fi
+	wait "$wd_nm" 2>/dev/null || true
+	grep -q "watchdog: pass exceeded" "$T/wd2.log" 2>/dev/null || fail "no watchdog line without a marker"
 else
 	echo "WARN: /proc is missing (not Linux), the watchdog check was skipped" >&2
 fi
