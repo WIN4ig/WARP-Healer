@@ -2838,6 +2838,7 @@ target_recovery() {
 	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" port_mode="$7" tool="$8" cur_ep="$9"
 	local budget_file ep n=0 hs=0 probed=0 eh ep_p colo now until=0 fails=0 b
 	_TARGET_NO_HS=0
+	_TARGET_NO_WORK=0
 	budget_file="/tmp/warp-healer-target-budget-${iface}"
 	now=$(date +%s)
 	if [ -f "$budget_file" ]; then
@@ -2891,10 +2892,14 @@ target_recovery() {
 	done
 	_PROBE_USE_CHECKS=0
 	cleanup_probe_iface
-	# Evidence for the caller: probing is pointless when the profile rejects every handshake.
+	# Evidence for the caller: probing is pointless when the profile rejects every handshake,
+	# and a profile that handshakes but never satisfies the checks is the next suspect.
 	if [ "$probed" -ge 3 ] && [ "$hs" -eq 0 ]; then
 		_TARGET_NO_HS=1
 		log_warp_healer "$iface: none of the $probed probed endpoints handshook, the profile is the suspect"
+	elif [ "$probed" -ge 3 ]; then
+		_TARGET_NO_WORK=1
+		log_warp_healer "$iface: none of the $probed probed endpoints satisfied the checks, the profile is the suspect"
 	fi
 	log_warp_healer "$iface: no endpoint satisfies the checks on the probe, keeping the live tunnel"
 	return 1
@@ -3930,7 +3935,8 @@ process_section() {
 			fi
 			# The live path answers but no probe could handshake: an AWG sweep can find out
 			# whether the profile is what blocks new sessions, so it outranks "keep the tunnel".
-			if [ "${_TARGET_NO_HS:-0}" -eq 1 ] && [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -ge "$awg_autotune" ]; then
+			if { [ "${_TARGET_NO_HS:-0}" -eq 1 ] || [ "${_TARGET_NO_WORK:-0}" -eq 1 ]; } && \
+			   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && 			   [ "$((fail_count + 1))" -ge "$awg_autotune" ]; then
 				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
 					rm -f "$fail_file" "$cd_file" "$bo_file"
 					return 0

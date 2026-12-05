@@ -498,8 +498,10 @@ colo_is_damped() { return 1; }
 check_iface_strict() { return 1; }
 rm -f "$TBF"
 _TARGET_NO_HS=0
+_TARGET_NO_WORK=0
 target_recovery zztarget zzsect all disabled "" zzwg primary awg "9.9.9.9:443" && fail "target_recovery with failing checks reported success"
 [ "$_TARGET_NO_HS" -eq 0 ] || fail "target_recovery flagged a profile problem although endpoints handshook"
+[ "$_TARGET_NO_WORK" -eq 1 ] || fail "target_recovery did not record that no endpoint passed the checks"
 rm -f "$TBF"
 
 # --- eval_awg_profile: a damped colo must not spin forever (it used to re-handshake forever) --
