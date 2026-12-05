@@ -626,24 +626,56 @@ read_reg_cooldown
 [ "$_RC_FAILS" -eq 3 ] || fail "read_reg_cooldown expected 3 fails, got $_RC_FAILS"
 rm -f "$REG_COOLDOWN_FILE"
 
-# --- periodic speed TTL helper ---------------------------------------------------------------
+# --- periodic speed TTL, baseline & hybrid collapse guard -----------------------------------
+load speed_baseline_get
+load speed_baseline_update
+load speed_check_mark
+load speed_floor_for_check
+load speed_test_dev
 load should_run_periodic_speed
+DRY_RUN=0
 CHECK_DELAY=1
 MIN_SPEED_KBPS=500
-SPEED_INTERVAL=900
+SPEED_CHECK_TTL_S=900
+PROBE_IFACE=awg_probe
+_SPEED_MIN_OVERRIDE=""
+log_warp_healer() { :; }
 get_cached_speed_for_iface() { printf "%s" "${_MOCK_SPD:-}"; }
 get_speed_age_for_iface() { printf "%s" "${_MOCK_AGE:-}"; }
+rm -f /tmp/warp-healer-speedbase.zzs /tmp/warp-healer-speedcheck.zzs
 _MOCK_SPD=""; _MOCK_AGE=""
-should_run_periodic_speed zzs 1.1.1.1:443 0 || fail "missing cached speed must trigger measurement"
-_MOCK_SPD="12000"; _MOCK_AGE="300"
-should_run_periodic_speed zzs 1.1.1.1:443 0 && fail "fresh speed cache must skip extra download"
-_MOCK_AGE="900"
-should_run_periodic_speed zzs 1.1.1.1:443 0 || fail "expired speed cache must trigger periodic check"
-_MOCK_AGE="300"
+should_run_periodic_speed zzs 1.1.1.1:443 0 || fail "missing cached/check speed must trigger measurement"
+speed_check_mark zzs 1.1.1.1:443
+should_run_periodic_speed zzs 1.1.1.1:443 0 && fail "fresh speedcheck marker must skip extra download"
+should_run_periodic_speed zzs 2.2.2.2:443 0 || fail "switched endpoint must trigger speed measurement"
+printf "1.1.1.1:443|%s\n" "$(( $(date +%s) - 905 ))" > /tmp/warp-healer-speedcheck.zzs
+should_run_periodic_speed zzs 1.1.1.1:443 0 || fail "expired speedcheck marker must trigger periodic check"
+printf "1.1.1.1:443|%s\n" "$(date +%s)" > /tmp/warp-healer-speedcheck.zzs
 should_run_periodic_speed zzs 1.1.1.1:443 1 || fail "manual trigger must always check speed"
-SPEED_INTERVAL=0
-_MOCK_SPD=""; _MOCK_AGE=""
-should_run_periodic_speed zzs 1.1.1.1:443 0 && fail "SPEED_INTERVAL=0 must disable background speed checks"
+
+# Hybrid floor: fast link gets min(baseline/5, 2000), slow link keeps min_speed_kbps
+speed_baseline_update zzs 1.1.1.1:443 50000
+[ "$(speed_baseline_get zzs 1.1.1.1:443)" = "50000" ] || fail "initial baseline wrong"
+speed_baseline_update zzs 1.1.1.1:443 10000
+[ "$(speed_baseline_get zzs 1.1.1.1:443)" = "40000" ] || fail "EWMA baseline smoothing wrong: $(speed_baseline_get zzs 1.1.1.1:443)"
+[ "$(speed_floor_for_check zzs 1.1.1.1:443 1)" = "2000" ] || fail "fast link hybrid floor should cap at 2000 kbps"
+[ "$(speed_floor_for_check zzs 1.1.1.1:443 0)" = "500" ] || fail "probe floor should stay at min_speed_kbps"
+speed_baseline_update zzs2 9.9.9.9:443 3000
+[ "$(speed_floor_for_check zzs2 9.9.9.9:443 1)" = "600" ] || fail "3 Mbps link floor should be 600 kbps (20%)"
+rm -f /tmp/warp-healer-speedbase.zzs2
+
+# Busy tunnel bypasses 1 MB probe; collapsed idle tunnel fails hybrid check
+_SC_CALLS=0
+speed_kbps_dev() { _SC_CALLS=$((_SC_CALLS + 1)); echo "$_MOCK_DL"; }
+iface_live_rx_kbps() { echo "$_MOCK_RX"; }
+_MOCK_RX=2500; _MOCK_DL=100; _LAST_SPEED_KBPS=""
+speed_test_dev zzdev zzs 1.1.1.1:443 1 || fail "active live traffic >= 2000 kbps must pass without probe"
+[ "$_SC_CALLS" -eq 0 ] || fail "live traffic bypass still ran speed_kbps_dev"
+_MOCK_RX=10; _MOCK_DL=900; _LAST_SPEED_KBPS=""
+speed_test_dev zzdev zzs 1.1.1.1:443 1 && fail "collapsed 900 kbps (<2000 on 40 Mbps baseline) should fail"
+_MOCK_RX=10; _MOCK_DL=3500; _LAST_SPEED_KBPS=""
+speed_test_dev zzdev zzs 1.1.1.1:443 1 || fail "3500 kbps (>= 2000) should pass without flapping"
+rm -f /tmp/warp-healer-speedbase.zzs /tmp/warp-healer-speedcheck.zzs
 
 # --- polish mode: a different draft profile must not rekey the healthy tunnel --------------
 load run_awg_autotune

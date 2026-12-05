@@ -33,7 +33,9 @@ DRY_RUN=0
 DNS_TTL_S=300
 DNS_NEG_TTL_S=10
 DNS_DOWN_TTL_S=15
+SPEED_CHECK_TTL_S=900
 DOH_RESOLVERS="1.1.1.1 1.0.0.1"
+_SPEED_MIN_OVERRIDE=""
 _RUNTIME_ONLY=0
 _MANUAL_REPAIR=0
 _NO_UCI_COMMIT=0
@@ -544,7 +546,6 @@ config_get CHECK_DELAY "$MAIN_SEC" check_delay 0
 config_get DELAY_AVG "$MAIN_SEC" delay_avg 150
 config_get MAX_HTTP_MS "$MAIN_SEC" max_http_ms 3000
 config_get MIN_SPEED_KBPS "$MAIN_SEC" min_speed_kbps 500
-config_get SPEED_INTERVAL "$MAIN_SEC" speed_interval 900
 
 [ -n "$_SUBNETS_MSG" ] && log_warp_healer "$_SUBNETS_MSG"
 
@@ -1563,13 +1564,89 @@ speed_kbps_dev() {
 	return 0
 }
 
+iface_live_rx_kbps() {
+	local dev="$1" f="/sys/class/net/${1}/statistics/rx_bytes" r1 r2
+	[ -r "$f" ] || return 1
+	read -r r1 < "$f" 2>/dev/null || return 1
+	sleep 1
+	read -r r2 < "$f" 2>/dev/null || return 1
+	case "$r1" in ''|*[!0-9]*) return 1 ;; esac
+	case "$r2" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$r2" -ge "$r1" ] || return 1
+	printf "%s" "$(( (r2 - r1) * 8 / 1000 ))"
+}
+
+speed_baseline_get() {
+	local iface="$1" ep="${2:-}" bf="/tmp/warp-healer-speedbase.${1}" bep bval
+	[ -n "$iface" ] && [ -n "$ep" ] && [ -f "$bf" ] || return 0
+	IFS='|' read -r bep bval < "$bf" 2>/dev/null || true
+	[ "$bep" = "$ep" ] || return 0
+	case "$bval" in ''|*[!0-9]*) return 0 ;; esac
+	printf "%s" "$bval"
+}
+
+speed_baseline_update() {
+	local iface="$1" ep="${2:-}" cur="${3:-}" bf="/tmp/warp-healer-speedbase.${1}" prev newb
+	[ "$DRY_RUN" -eq 1 ] && return 0
+	[ -n "$iface" ] && [ -n "$ep" ] && [ "$iface" != "$PROBE_IFACE" ] || return 0
+	case "$cur" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$cur" -gt 0 ] || return 0
+	prev=$(speed_baseline_get "$iface" "$ep")
+	if [ -n "$prev" ] && [ "$prev" -gt 0 ] 2>/dev/null; then
+		newb=$(( (prev * 3 + cur) / 4 ))
+	else
+		newb="$cur"
+	fi
+	printf "%s|%s\n" "$ep" "$newb" > "$bf" 2>/dev/null && chmod 600 "$bf" 2>/dev/null || true
+}
+
+speed_check_mark() {
+	local iface="$1" ep="${2:-}" cf="/tmp/warp-healer-speedcheck.${1}"
+	[ "$DRY_RUN" -eq 1 ] && return 0
+	[ -n "$iface" ] && [ -n "$ep" ] && [ "$iface" != "$PROBE_IFACE" ] || return 0
+	printf "%s|%s\n" "$ep" "$(date +%s)" > "$cf" 2>/dev/null && chmod 600 "$cf" 2>/dev/null || true
+}
+
+# Hybrid speed threshold: hard user floor min_speed_kbps + severe collapse guard
+# (<20% of smoothed baseline and <2000 kbps) so fast links notice throttling without jitter flaps.
+speed_floor_for_check() {
+	local iface="$1" ep="${2:-}" is_live="${3:-1}" floor base rel
+	floor="${_SPEED_MIN_OVERRIDE:-${MIN_SPEED_KBPS:-0}}"
+	case "$floor" in ''|*[!0-9]*) floor=0 ;; esac
+	if [ "$is_live" -eq 1 ] && [ -z "$_SPEED_MIN_OVERRIDE" ]; then
+		base=$(speed_baseline_get "$iface" "$ep")
+		if [ -n "$base" ] && [ "$base" -gt 0 ] 2>/dev/null; then
+			rel=$((base / 5))
+			[ "$rel" -gt 2000 ] && rel=2000
+			[ "$rel" -gt "$floor" ] && floor="$rel"
+		fi
+	fi
+	printf "%s" "$floor"
+}
+
 speed_test_dev() {
-	local dev="$1" k1 k2 best
+	local dev="$1" iface="${2:-$1}" ep="${3:-}" skip_live="${4:-0}"
+	local is_live=1 floor=0 busy_floor=1000 live_rx="" base="" k1="" k2="" best=""
+
+	[ "$iface" = "$PROBE_IFACE" ] && is_live=0
+	floor=$(speed_floor_for_check "$iface" "$ep" "$is_live")
+	[ "$is_live" -eq 1 ] && base=$(speed_baseline_get "$iface" "$ep")
+
+	if [ "$skip_live" -eq 1 ] && [ "$is_live" -eq 1 ] && [ "$CHECK_DELAY" = "1" ] && [ "$floor" -gt 0 ] 2>/dev/null; then
+		[ "$floor" -gt "$busy_floor" ] && busy_floor="$floor"
+		live_rx=$(iface_live_rx_kbps "$dev" || true)
+		if [ -n "$live_rx" ] && [ "$live_rx" -ge "$busy_floor" ] 2>/dev/null; then
+			speed_check_mark "$iface" "$ep"
+			[ -n "$_LAST_SPEED_KBPS" ] || _LAST_SPEED_KBPS=$(get_cached_speed_for_iface "$iface" "$ep")
+			return 0
+		fi
+	fi
+
 	k1=$(speed_kbps_dev "$dev" || true)
 	_LAST_SPEED_KBPS="$k1"
 
-	if [ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null; then
-		if [ -z "$k1" ] || [ "$k1" -lt "$MIN_SPEED_KBPS" ] 2>/dev/null; then
+	if [ "$CHECK_DELAY" = "1" ] && [ "$floor" -gt 0 ] 2>/dev/null; then
+		if [ -z "$k1" ] || [ "$k1" -lt "$floor" ] 2>/dev/null; then
 			# Re-run once to smooth transient jitter or slow-start bursts
 			k2=$(speed_kbps_dev "$dev" || true)
 			best="$k1"
@@ -1578,24 +1655,33 @@ speed_test_dev() {
 			fi
 			_LAST_SPEED_KBPS="$best"
 			[ -z "$best" ] && return 1
-			if [ "$best" -lt "$MIN_SPEED_KBPS" ] 2>/dev/null; then
-				log_warp_healer "$dev: download speed too low (${best} kbps < ${MIN_SPEED_KBPS} kbps)"
+			if [ "$best" -lt "$floor" ] 2>/dev/null; then
+				log_warp_healer "$dev: download speed too low (${best} kbps < ${floor} kbps${base:+; baseline=${base} kbps})"
 				return 1
 			fi
 		fi
 	fi
+	if [ -n "$_LAST_SPEED_KBPS" ] && [ "$is_live" -eq 1 ] && [ -n "$ep" ]; then
+		speed_check_mark "$iface" "$ep"
+		speed_baseline_update "$iface" "$ep" "$_LAST_SPEED_KBPS"
+	fi
 	[ -n "$_LAST_SPEED_KBPS" ]
 }
 
-# Run speed test on manual trigger, or periodically once cached speed is missing or >= SPEED_INTERVAL s old.
+# Run speed test on manual trigger, or periodically every SPEED_CHECK_TTL_S (900 s).
 should_run_periodic_speed() {
-	local iface="$1" ep="$2" manual="${3:-0}" ttl="${SPEED_INTERVAL:-900}" spd age
+	local iface="$1" ep="$2" manual="${3:-0}" ttl="${SPEED_CHECK_TTL_S:-900}" cf c_ep c_ts now age
 	[ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null || return 1
 	[ "$manual" -eq 1 ] && return 0
-	case "$ttl" in ''|*[!0-9]*) ttl=900 ;; esac
-	[ "$ttl" -eq 0 ] && return 1
-	spd=$(get_cached_speed_for_iface "$iface" "$ep")
-	[ -z "$spd" ] && return 0
+	cf="/tmp/warp-healer-speedcheck.${iface}"
+	if [ -f "$cf" ]; then
+		IFS='|' read -r c_ep c_ts < "$cf" 2>/dev/null || true
+		[ "$c_ep" = "$ep" ] || return 0
+		case "$c_ts" in ''|*[!0-9]*) return 0 ;; esac
+		now=$(date +%s)
+		[ "$((now - c_ts))" -ge "$ttl" ]
+		return $?
+	fi
 	age=$(get_speed_age_for_iface "$iface" "$ep")
 	case "$age" in ''|*[!0-9]*) return 0 ;; esac
 	[ "$age" -ge "$ttl" ]
@@ -1703,8 +1789,8 @@ get_trace_colo() {
 }
 
 check_iface_strict() {
-	local iface="$1" section="$2" logic="$3" quiet="${4:-0}" run_speed="${5:-0}"
-	local dev
+	local iface="$1" section="$2" logic="$3" quiet="${4:-0}" run_speed="${5:-0}" live_rx_bypass="${6:-0}" ep_hint="${7:-}"
+	local dev chk_ok=0
 
 	dev=$(resolve_dev "$iface")
 	_CHK_DEV="$dev"
@@ -1736,34 +1822,36 @@ check_iface_strict() {
 	[ "$_CHK_COUNT" -eq 0 ] && return 1
 
 	if [ "$_CHK_LOGIC" = "all" ]; then
-		if [ "$_CHK_FAILED" -eq 0 ]; then
-			if [ "$run_speed" -eq 1 ] && [ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null; then
-				if ! speed_test_dev "$dev"; then
-					_SPEED_FAILED=1
-					_CHK_LAST_FAIL="speed"
-					return 1
-				fi
-			fi
-			[ "$quiet" -eq 0 ] && log_warp_healer "$iface: all $_CHK_COUNT check(s) OK"
-			return 0
-		fi
-		[ "$quiet" -eq 0 ] && log_warp_healer "$iface: check failed on '$_CHK_LAST_FAIL'"
-		return 1
+		[ "$_CHK_FAILED" -eq 0 ] && chk_ok=1
 	else
-		if [ "$_CHK_PASSED" -eq 1 ]; then
-			if [ "$run_speed" -eq 1 ] && [ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null; then
-				if ! speed_test_dev "$dev"; then
-					_SPEED_FAILED=1
-					_CHK_LAST_FAIL="speed"
-					return 1
-				fi
-			fi
-			[ "$quiet" -eq 0 ] && log_warp_healer "$iface: check OK ($_CHK_LAST_OK)"
-			return 0
-		fi
-		[ "$quiet" -eq 0 ] && log_warp_healer "$iface: all $_CHK_COUNT check(s) failed"
-		return 1
+		[ "$_CHK_PASSED" -eq 1 ] && chk_ok=1
 	fi
+
+	if [ "$chk_ok" -eq 1 ]; then
+		if [ "$run_speed" -eq 1 ] && [ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null; then
+			if ! speed_test_dev "$dev" "$iface" "$ep_hint" "$live_rx_bypass"; then
+				_SPEED_FAILED=1
+				_CHK_LAST_FAIL="speed"
+				return 1
+			fi
+		fi
+		if [ "$quiet" -eq 0 ]; then
+			if [ "$_CHK_LOGIC" = "all" ]; then
+				log_warp_healer "$iface: all $_CHK_COUNT check(s) OK"
+			else
+				log_warp_healer "$iface: check OK ($_CHK_LAST_OK)"
+			fi
+		fi
+		return 0
+	fi
+	if [ "$quiet" -eq 0 ]; then
+		if [ "$_CHK_LOGIC" = "all" ]; then
+			log_warp_healer "$iface: check failed on '$_CHK_LAST_FAIL'"
+		else
+			log_warp_healer "$iface: all $_CHK_COUNT check(s) failed"
+		fi
+	fi
+	return 1
 }
 
 normalize_nodes() {
@@ -2760,6 +2848,10 @@ verify_live_after_switch() {
 			[ -z "$pm" ] && { rtt=""; loss="0"; }
 			spd="${_LAST_SPEED_KBPS:-}"
 			[ -z "$spd" ] && spd=$(speed_kbps_dev "$dev" || true)
+			if [ -n "$spd" ]; then
+				speed_check_mark "$iface" "$ep_fmt"
+				speed_baseline_update "$iface" "$ep_fmt" "$spd"
+			fi
 			record_switch "$iface" "$_SWITCH_REASON" "$ep_fmt"
 			: > "/tmp/warp-healer-polish.$iface"
 			save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
@@ -2783,6 +2875,10 @@ verify_live_after_switch() {
 				[ -z "$pm" ] && { rtt=""; loss="0"; }
 				spd="${_LAST_SPEED_KBPS:-}"
 				[ -z "$spd" ] && spd=$(speed_kbps_dev "$dev" || true)
+				if [ -n "$spd" ]; then
+					speed_check_mark "$iface" "$ep_fmt"
+					speed_baseline_update "$iface" "$ep_fmt" "$spd"
+				fi
 				record_switch "$iface" "$_SWITCH_REASON" "$ep_fmt"
 				: > "/tmp/warp-healer-polish.$iface"
 				save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
@@ -3133,7 +3229,7 @@ target_recovery() {
 		colo=$(get_trace_colo "$PROBE_IFACE" 1 || true)
 		node_status "$colo" "$node_mode" "$nodes" || continue
 		colo_is_damped "$iface" "$colo" && continue
-		if ! check_iface_strict "$PROBE_IFACE" "$section" "$logic" 1 "$speed_req"; then
+		if ! check_iface_strict "$PROBE_IFACE" "$section" "$logic" 1 "$speed_req" 0 "$ep"; then
 			record_probe_result "$iface" "$ep" "$colo" "check_fail" "" ""
 			continue
 		fi
@@ -4126,7 +4222,8 @@ process_section() {
 		fi
 	fi
 
-	local run_spd=0 need_speed_recover=0 low_spd=""
+	local run_spd=0 need_speed_recover=0 low_spd="" live_rx_ok=1
+	[ "$is_manual_trigger" -eq 1 ] && live_rx_ok=0
 	should_run_periodic_speed "$iface" "$cur_ep" "$is_manual_trigger" && run_spd=1
 
 	if [ -f "$f_swn_iface" ] || [ -f "$f_swn_all" ]; then
@@ -4177,7 +4274,7 @@ process_section() {
 		if get_trace_colo "$dev" 1 >/dev/null 2>&1; then
 			live_basic_ok=1
 		fi
-	elif check_iface_strict "$iface" "$section" "$check_logic" 0 "$run_spd"; then
+	elif check_iface_strict "$iface" "$section" "$check_logic" 0 "$run_spd" "$live_rx_ok" "$cur_ep"; then
 		rm -f "$fail_file" "$cd_file" "$bo_file"
 		cur_colo=$(get_trace_colo "$dev" 2 || true)
 		node_status "$cur_colo" "$node_mode" "$nodes"
@@ -4228,7 +4325,7 @@ process_section() {
 			# tunnel is only touched on a budget and only after a pre-check on the probe.
 			if [ "$is_manual_trigger" -eq 0 ] && [ "$_MANUAL_REPAIR" -eq 0 ] && [ "$STOP_REQ" -eq 0 ]; then
 				sleep_interruptible 12 || return 0
-				if check_iface_strict "$iface" "$section" "$check_logic" 1 "$run_spd"; then
+				if check_iface_strict "$iface" "$section" "$check_logic" 1 "$run_spd" "$live_rx_ok" "$cur_ep"; then
 					log_warp_healer "$iface: checks passed on the retry, nothing to repair"
 					cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 					cur_colo=$(get_trace_colo "$dev" 1 || true)
@@ -4247,9 +4344,14 @@ process_section() {
 				write_status "$iface" "ok" "$cur_ep" "$cur_colo" "" "" "Last verified state restored"
 				return 0
 			fi
+			if [ "$need_speed_recover" -eq 1 ]; then
+				_SPEED_MIN_OVERRIDE=$(speed_floor_for_check "$iface" "$cur_ep" 1)
+			fi
 			if target_recovery "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$port_mode" "$tool" "$cur_ep" "$need_speed_recover"; then
+				_SPEED_MIN_OVERRIDE=""
 				return 0
 			fi
+			_SPEED_MIN_OVERRIDE=""
 			# The live path answers but no probe could handshake: an AWG sweep can find out
 			# whether the profile is what blocks new sessions, so it outranks "keep the tunnel".
 			if { [ "${_TARGET_NO_HS:-0}" -eq 1 ] || [ "${_TARGET_NO_WORK:-0}" -eq 1 ]; } && \
