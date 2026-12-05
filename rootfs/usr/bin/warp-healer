@@ -13,16 +13,15 @@ UPDATE_TTL_S=21600
 STATUS_FILE="/tmp/warp-healer-status.json"
 LOG_FILE="/tmp/warp-healer-log.txt"
 SUBNETS_FILE="/etc/warp-healer.subnets"
-PROBE_IFACE="awg_probe"
-PROBE_TABLE=555
-# 555 is reserved for the probe: cleanup_probe_iface flushes the whole table on every exit,
-# so a policy-routing rule of your own must not live there.
+PROBE_IFACE="wh_probe"
+PROBE_TABLE=""
+PROBE_TABLE_FILE="/tmp/warp-healer-probe.table"
+PROBE_TABLE_BASE=55600
+PROBE_TABLE_MAX=55699
 PROBE_ACCT="/tmp/warp-healer-probe.acct"
 # The probe interface is judged by reachability only: its WARP account has a different egress
 # than the live tunnel, so the user's own checks are applied on the live interface instead.
 PROBE_NEUTRAL_CHECKS="1.1.1.1 | https://1.1.1.1"
-LEGACY_PROBE_ACCT="/etc/wdoc-warp-probe.acct"
-OLD_PROBE_ACCT="/tmp/wdoc-warp-probe-acct"
 PROBE_KEY_FILE="/tmp/warp-healer-probe.key"
 # Anonymous WARP registration endpoint used for the probe account (Cloudflare's private
 # mobile API). If these strings ever change, an existing account or a UAPI key is needed.
@@ -328,17 +327,73 @@ if [ "$_CLI_DIAG" -eq 0 ]; then
 	fi
 fi
 
+_rt_tables_has() {
+	local tid="$1" f="" had_f=0
+	[ -r /etc/iproute2/rt_tables ] && grep -Eq "^[[:space:]]*${tid}[[:space:]]" /etc/iproute2/rt_tables 2>/dev/null && return 0
+	if [ -d /etc/iproute2/rt_tables.d ]; then
+		case "$-" in *f*) had_f=1; set +f ;; esac
+		for f in /etc/iproute2/rt_tables.d/*.conf; do
+			[ -r "$f" ] || continue
+			if grep -Eq "^[[:space:]]*${tid}[[:space:]]" "$f" 2>/dev/null; then
+				[ "$had_f" -eq 1 ] && set -f
+				return 0
+			fi
+		done
+		[ "$had_f" -eq 1 ] && set -f
+	fi
+	return 1
+}
+
+find_free_probe_table() {
+	local base="${PROBE_TABLE_BASE:-55600}" max="${PROBE_TABLE_MAX:-55699}" tid rules_4 rules_6
+	rules_4=$(ip -4 rule show 2>/dev/null || true)
+	rules_6=$(ip -6 rule show 2>/dev/null || true)
+	tid="$base"
+	while [ "$tid" -le "$max" ]; do
+		if ! _rt_tables_has "$tid" && \
+		   ! printf "%s\n%s\n" "$rules_4" "$rules_6" | grep -Eq "[[:space:]]lookup[[:space:]]+${tid}([[:space:]]|$)" && \
+		   ! ip -4 route show table "$tid" 2>/dev/null | grep -q . && \
+		   ! ip -6 route show table "$tid" 2>/dev/null | grep -q .; then
+			printf "%s" "$tid"
+			return 0
+		fi
+		tid=$((tid + 1))
+	done
+	return 1
+}
+
 cleanup_probe_iface() {
 	[ "$DRY_RUN" -eq 1 ] && return 0
-	# duplicated rules survive a hard kill, so delete in a loop (bounded)
-	local i=0
-	while [ "$i" -lt 10 ] && ip -4 rule del oif "$PROBE_IFACE" lookup "$PROBE_TABLE" 2>/dev/null; do i=$((i + 1)); done
-	i=0
-	while [ "$i" -lt 10 ] && ip -6 rule del oif "$PROBE_IFACE" lookup "$PROBE_TABLE" 2>/dev/null; do i=$((i + 1)); done
-	ip -4 route flush table "$PROBE_TABLE" 2>/dev/null || true
-	ip -6 route flush table "$PROBE_TABLE" 2>/dev/null || true
+	# duplicated rules survive a hard kill, so collect every table bound to our probe dev and clean each
+	local tables="" t="" ft="" i=0
+	if [ -n "$PROBE_TABLE" ]; then
+		case "$PROBE_TABLE" in ''|*[!0-9]*) ;; *) tables="$PROBE_TABLE" ;; esac
+	fi
+	if [ -f "$PROBE_TABLE_FILE" ]; then
+		ft=$(cat "$PROBE_TABLE_FILE" 2>/dev/null || true)
+		case "$ft" in ''|*[!0-9]*) ;; *) tables="$tables $ft" ;; esac
+	fi
+	ft=$(ip -4 rule show 2>/dev/null | awk -v dev="$PROBE_IFACE" '
+		{ for (i = 1; i < NF; i++) if ($i == "oif" && $(i+1) == dev) for (j = 1; j < NF; j++) if ($j == "lookup") print $(j+1) }
+	' || true)
+	[ -n "$ft" ] && tables="$tables $ft"
+	ft=$(ip -6 rule show 2>/dev/null | awk -v dev="$PROBE_IFACE" '
+		{ for (i = 1; i < NF; i++) if ($i == "oif" && $(i+1) == dev) for (j = 1; j < NF; j++) if ($j == "lookup") print $(j+1) }
+	' || true)
+	[ -n "$ft" ] && tables="$tables $ft"
+
+	for t in $(printf "%s\n" $tables | awk 'NF && !seen[$1]++'); do
+		case "$t" in ''|*[!0-9]*) continue ;; esac
+		i=0
+		while [ "$i" -lt 10 ] && ip -4 rule del oif "$PROBE_IFACE" lookup "$t" 2>/dev/null; do i=$((i + 1)); done
+		i=0
+		while [ "$i" -lt 10 ] && ip -6 rule del oif "$PROBE_IFACE" lookup "$t" 2>/dev/null; do i=$((i + 1)); done
+		ip -4 route flush table "$t" 2>/dev/null || true
+		ip -6 route flush table "$t" 2>/dev/null || true
+	done
 	ip link del dev "$PROBE_IFACE" 2>/dev/null || true
-	rm -f "$PROBE_KEY_FILE"
+	rm -f "$PROBE_KEY_FILE" "$PROBE_TABLE_FILE"
+	PROBE_TABLE=""
 }
 
 # Children of a PID, from /proc: "kill $pid" alone leaves its own children behind and a
@@ -589,16 +644,7 @@ awg_history_file() {
 }
 
 init_awg_history() {
-	local iface="$1" hfile legacy_hfile
-	hfile=$(awg_history_file "$iface")
-	legacy_hfile="/etc/wdoc-warp-awg.history.${iface}"
-	if [ ! -f "$hfile" ] && [ -f "$legacy_hfile" ]; then
-		if cp -f "$legacy_hfile" "$hfile" 2>/dev/null; then
-			chmod 600 "$hfile" 2>/dev/null || true
-			# otherwise the frozen flash snapshot is resurrected after every reboot
-			rm -f "$legacy_hfile"
-		fi
-	fi
+	return 0
 }
 
 cache_tmp_file_for() {
@@ -671,16 +717,8 @@ drain_drop_queue() {
 }
 
 init_iface_cache() {
-	local iface="$1" tfile legacy_ffile tmp_sort="/tmp/warp-healer.good.sort"
+	local iface="$1" tfile tmp_sort="/tmp/warp-healer.good.sort"
 	tfile=$(cache_tmp_file_for "$iface")
-	legacy_ffile="/etc/wdoc-warp-good.${iface}"
-	if [ ! -f "$tfile" ] && [ -f "$legacy_ffile" ]; then
-		if cp -f "$legacy_ffile" "$tfile" 2>/dev/null; then
-			chmod 600 "$tfile" 2>/dev/null || true
-			# otherwise the frozen flash snapshot is resurrected after every reboot
-			rm -f "$legacy_ffile"
-		fi
-	fi
 	drain_drop_queue "$iface"
 	if [ -s "$tfile" ] && sort_good_pool_file "$tfile" "$tmp_sort" 8; then
 		if ! cmp -s "$tmp_sort" "$tfile"; then
@@ -2410,16 +2448,7 @@ ensure_probe_account() {
 	local priv pub reg_raw reg_code reg_json reg_id reg_tok peer_pub v4 v6 now
 	local win_args="" try_args="" d="" active_ifs="" res_ip reg_path="direct" win_url="$CF_REG_URL"
 
-	if [ ! -f "$PROBE_ACCT" ] && [ -f "$LEGACY_PROBE_ACCT" ]; then
-		cp -f "$LEGACY_PROBE_ACCT" "$PROBE_ACCT" 2>/dev/null && chmod 600 "$PROBE_ACCT"
-	fi
-	if [ ! -f "$PROBE_ACCT" ] && [ -f "$OLD_PROBE_ACCT" ]; then
-		cp -f "$OLD_PROBE_ACCT" "$PROBE_ACCT" 2>/dev/null && chmod 600 "$PROBE_ACCT"
-	fi
-
 	if read_probe_acct_file "$PROBE_ACCT"; then
-		# migrated account is usable: the legacy copies hold the private key on flash, drop them
-		rm -f "$LEGACY_PROBE_ACCT" "$OLD_PROBE_ACCT" 2>/dev/null || true
 		return 0
 	fi
 
@@ -2602,6 +2631,12 @@ setup_probe_iface() {
 	_PROBE_ERR=""
 
 	cleanup_probe_iface
+	PROBE_TABLE=$(find_free_probe_table) || {
+		log_warp_healer "$src_iface: no free routing table for $PROBE_IFACE (${PROBE_TABLE_BASE}-${PROBE_TABLE_MAX})"
+		return 1
+	}
+	printf "%s\n" "$PROBE_TABLE" > "$PROBE_TABLE_FILE"
+	chmod 600 "$PROBE_TABLE_FILE" 2>/dev/null || true
 	dns_reset_dev "$PROBE_IFACE"
 	printf "%s\n" "$PROBE_PRIV" > "$PROBE_KEY_FILE"
 	chmod 600 "$PROBE_KEY_FILE"
@@ -5255,7 +5290,7 @@ print_diag_section() {
 	if [ -n "$wg_sec" ]; then
 		uci -q show "$wg_sec" 2>/dev/null | sed -E "s/(private_key|preshared_key)=.*/\1='***'/" || true
 	fi
-	ip rule show 2>/dev/null | grep -E "($iface|$dev|555)" || true
+	ip rule show 2>/dev/null | grep -E "($iface|$dev|$PROBE_IFACE)" || true
 	ip route show dev "$dev" 2>/dev/null || true
 	echo "[RAM pool /tmp/warp-healer-good.$iface]"
 	cat "/tmp/warp-healer-good.$iface" 2>/dev/null || echo "(empty)"
@@ -5302,7 +5337,7 @@ rm -f "$REG_COOLDOWN_LEGACY" 2>/dev/null || true
 config_foreach _collect_iface interface
 if [ "$DRY_RUN" -eq 0 ]; then
 	revert_soft_pendings
-	if [ -e "/sys/class/net/$PROBE_IFACE" ] || [ -e "$PROBE_KEY_FILE" ]; then
+	if [ -e "/sys/class/net/$PROBE_IFACE" ] || [ -e "$PROBE_KEY_FILE" ] || [ -e "$PROBE_TABLE_FILE" ]; then
 		cleanup_probe_iface
 	fi
 	log_rotate

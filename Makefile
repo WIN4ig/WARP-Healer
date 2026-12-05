@@ -25,7 +25,6 @@ define Package/warp-healer
   # ip-full is required because the probe interface needs `ip rule ... oif`.
   DEPENDS:=+curl +jsonfilter +ip-full
   # openssl-util is optional (only the QUIC I1 mask generator needs it)
-  CONFLICTS:=wdoc-warp luci-app-wdoc-warp
   PKGARCH:=all
 endef
 

@@ -217,7 +217,7 @@ node_status HEL disabled "" || fail "disabled filter must allow anything"
 [ "$(normalize_nodes 'hel, arn')" = "HEL ARN " ] || fail "normalize_nodes"
 
 # --- the probe is judged by reachability only; the user's checks belong to the live iface ---
-PROBE_IFACE=awg_probe
+PROBE_IFACE=wh_probe
 PROBE_NEUTRAL_CHECKS="1.1.1.1 | https://1.1.1.1"
 _PROBE_USE_CHECKS=0
 load check_iface_strict
@@ -637,7 +637,7 @@ DRY_RUN=0
 CHECK_DELAY=1
 MIN_SPEED_KBPS=500
 SPEED_CHECK_TTL_S=900
-PROBE_IFACE=awg_probe
+PROBE_IFACE=wh_probe
 _SPEED_MIN_OVERRIDE=""
 log_warp_healer() { :; }
 get_cached_speed_for_iface() { printf "%s" "${_MOCK_SPD:-}"; }
@@ -1079,4 +1079,21 @@ out_pb=$(_ping_burst_parse zzdev 1.1.1.1 -4) || fail "_ping_burst_parse failed o
 [ "$out_pb" = "4|3|0|21|0" ] || fail "expected clean burst 4|3|0|21|0, got $out_pb"
 unset -f mock_ping
 PING_BIN="/bin/ping"
-echo "OK: switch cap, manual grace, and tail-drop burst passed"
+
+load _rt_tables_has
+load find_free_probe_table
+PROBE_TABLE_BASE=55600
+PROBE_TABLE_MAX=55605
+_rt_tables_has() { [ "$1" = "55600" ]; }
+ip() {
+	case "$*" in
+		"-4 rule show") printf "50:\tfrom all oif other lookup 55601\n" ;;
+		"-6 rule show") : ;;
+		"-4 route show table 55602") printf "default dev other\n" ;;
+		*) : ;;
+	esac
+}
+t_alloc=$(find_free_probe_table) || fail "find_free_probe_table failed"
+[ "$t_alloc" = "55603" ] || fail "expected first free probe table 55603, got $t_alloc"
+unset -f ip
+echo "OK: switch cap, manual grace, tail-drop burst, and dynamic probe table passed"
