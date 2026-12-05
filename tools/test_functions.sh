@@ -646,6 +646,15 @@ _load_probe_static zz "$D1" || fail "the cache failed although the live dump has
 D2="  s1: 6"
 _load_probe_static zz2 "$D2" || fail "the cache failed for a second interface"
 [ "$_PSC_S1" = "6" ] || fail "the second interface reused the first cache"
+# any awg_* value in UCI is authoritative: s1-s4/h1-h4 are optional, an empty dump is fine
+uci() {
+	case "$*" in
+		*network.zz3.awg_jc*) echo 8 ;;
+		*) : ;;
+	esac
+}
+_load_probe_static zz3 "" || fail "UCI-only config was refused because s/h are absent"
+[ "$_PSC_IFACE" = "zz3" ] || fail "UCI-only config was not cached"
 _PSC_IFACE=""
 
 # --- the lock: a stale lock and concurrent starters must yield exactly one owner -----------

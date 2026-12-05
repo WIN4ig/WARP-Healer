@@ -1190,19 +1190,22 @@ dns_path_id() {
 # A file is used because resolvers run inside command substitutions (subshells).
 # The NEG pseudo-type marks a host that did not resolve; it expires much faster.
 dns_cache_get() {
-	local f="/tmp/warp-healer-dns.$1" now path
+	local f="/tmp/warp-healer-dns.$1" now path val
 	[ -f "$f" ] || return 1
 	now=$(date +%s)
+	# a real answer is path-independent, so the path is not needed to serve it
+	val=$(awk -F'|' -v h="$2" -v t="$3" -v now="$now" -v ttl="$DNS_TTL_S" \
+		'$1 == h && $2 == t && $2 != "NEG" && (now - $4) < ttl { print $3; found = 1; exit }
+		 END { exit(found ? 0 : 1) }' "$f")
+	if [ -n "$val" ]; then
+		printf "%s" "$val"
+		return 0
+	fi
+	# only the negative marker is path-bound
 	path=$(dns_path_id "$1")
 	# shellcheck disable=SC2016
-	awk -F'|' -v h="$2" -v t="$3" -v now="$now" -v ttl="$DNS_TTL_S" -v nttl="$DNS_NEG_TTL_S" -v p="$path" \
-		'$1 == h && $2 == t {
-			# only the negative marker is path-bound; real answers stay valid across a switch
-			if (t != "NEG" || $5 == p) {
-				lt = ($2 == "NEG") ? nttl : ttl
-				if ((now - $4) < lt) { print $3; found = 1; exit }
-			}
-		}
+	awk -F'|' -v h="$2" -v now="$now" -v nttl="$DNS_NEG_TTL_S" -v p="$path" \
+		'$1 == h && $2 == "NEG" && $5 == p && (now - $4) < nttl { print $3; found = 1; exit }
 		 END { exit(found ? 0 : 1) }' "$f"
 }
 
@@ -1446,6 +1449,20 @@ curl_test_dev() {
 	return 0
 }
 
+# A pass in the "tunnel kept" state runs every timeout (120 s); a fresh 1 MB download each
+# time cost tens of MB per hour. Reuse the cached reading while it is recent.
+speed_or_cached() {
+	local iface="$1" dev="$2" ep="${3:-}" k age
+	k=$(get_cached_speed_for_iface "$iface" "$ep")
+	age=$(get_speed_age_for_iface "$iface" "$ep")
+	case "$age" in ''|*[!0-9]*) age=999999 ;; esac
+	if [ -n "$k" ] && [ "$age" -le 900 ]; then
+		printf "%s" "$k"
+		return 0
+	fi
+	speed_kbps_dev "$dev" || true
+}
+
 speed_kbps_dev() {
 	local dev="$1" res code bytes t_start t_total kbps url="https://speed.cloudflare.com/__down?bytes=1048576"
 
@@ -1505,7 +1522,11 @@ run_parsed_check() {
 			return $?
 			;;
 		*:*)
-			ping_test_dev "$dev" "$item"
+			if is_valid_ipv6 "$item"; then
+				ping_test_dev "$dev" "$item"
+			else
+				curl_test_dev "$dev" "$item"
+			fi
 			return $?
 			;;
 		*)
@@ -1984,6 +2005,10 @@ read_reg_cooldown() {
 	_RC_UNTIL=0; _RC_FAILS=0
 	for f in "$REG_COOLDOWN_FILE" "$REG_COOLDOWN_PERSIST"; do
 		[ -f "$f" ] || continue
+		# a router without an RTC starts at the epoch; the flash cooldown would look like forever
+		if [ "$f" = "$REG_COOLDOWN_PERSIST" ] && [ "$(date +%s)" -lt 1577836800 ]; then
+			continue
+		fi
 		IFS='|' read -r u n < "$f" 2>/dev/null || true
 		case "$u" in ''|*[!0-9]*) u=0 ;; esac
 		case "$n" in ''|*[!0-9]*) n=0 ;; esac
@@ -2136,9 +2161,12 @@ _awg_dump_field() {
 
 _PSC_IFACE=""
 _load_probe_static() {
-	local iface="$1" dump="$2" need_dump=0
+	local iface="$1" dump="$2" need_dump=0 uci_any=0
 	[ "$_PSC_IFACE" = "$iface" ] && return 0
 	_PSC_S1=$(uci -q get "network.$iface.awg_s1"); [ -z "$_PSC_S1" ] && { need_dump=1; _PSC_S1=$(_awg_dump_field "$dump" "s1"); }
+	[ -n "$_PSC_S1" ] && uci_any=1
+	# jc/jmin/jmax also count: a config with only the J parameters is complete (s/h default)
+	[ "$uci_any" -eq 0 ] && [ -n "$(uci -q get "network.$iface.awg_jc")" ] && uci_any=1
 	_PSC_S2=$(uci -q get "network.$iface.awg_s2"); [ -z "$_PSC_S2" ] && { need_dump=1; _PSC_S2=$(_awg_dump_field "$dump" "s2"); }
 	_PSC_S3=$(uci -q get "network.$iface.awg_s3"); [ -z "$_PSC_S3" ] && { need_dump=1; _PSC_S3=$(_awg_dump_field "$dump" "s3"); }
 	_PSC_S4=$(uci -q get "network.$iface.awg_s4"); [ -z "$_PSC_S4" ] && { need_dump=1; _PSC_S4=$(_awg_dump_field "$dump" "s4"); }
@@ -2153,11 +2181,14 @@ _load_probe_static() {
 	_PSC_KA_TO=$(uci -q get "network.$iface.awg_keepalive_timeout")
 	_PSC_MAX_HS=$(uci -q get "network.$iface.awg_max_handshake_attempts")
 	_PSC_DCOOKIES=$(uci -q get "network.$iface.awg_disable_cookies")
+	# any awg_* value in UCI makes UCI authoritative: s/h are optional and default on the
+	# wire, so missing ones are not a reason to refuse
+	[ -n "$_PSC_PAD$_PSC_REKEY_AFTER$_PSC_REKEY_TO$_PSC_REJECT_AFTER$_PSC_KA_TO$_PSC_MAX_HS$_PSC_DCOOKIES" ] && uci_any=1
 	_PSC_FWMARK=$(uci -q get "network.$iface.fwmark")
 	[ -z "$_PSC_FWMARK" ] && _PSC_FWMARK="0x200000"
-	# UCI had nothing and the live dump was empty: do not freeze empties for the whole pass,
-	# they would make every probe a false "no handshake"
-	if [ "$need_dump" -eq 1 ] && [ -z "$dump" ]; then
+	# nothing in UCI and an empty live dump: do not freeze empties for the whole pass, they
+	# would make every probe a false "no handshake"
+	if [ "$need_dump" -eq 1 ] && [ -z "$dump" ] && [ "$uci_any" -eq 0 ]; then
 		_PSC_IFACE=""
 		return 1
 	fi
@@ -3219,6 +3250,7 @@ run_awg_autotune() {
 	local keep_cur_ep=0 ep_note=""
 
 	deadline=$(( $(date +%s) + 240 ))
+	_STAGE2_CUT=0
 	backup_initial_awg_once "$iface"
 	write_status "$iface" "autotune" "$cur_ep" "" "" "" "Stage 1: searching working AWG profile"
 	log_warp_healer "$iface: starting Stage 1 (AWG profile search, manual=$manual_mode)"
@@ -3410,6 +3442,7 @@ EOF
 	write_status "$iface" "autotune" "$draft_ep" "" "" "" "Stage 2: optimizing AWG profile"
 
 	log_warp_healer "$iface: starting Stage 2 (optimizing AWG parameters on $PROBE_IFACE)"
+	local s2_deadline=$(( $(date +%s) + 120 ))
 	best_jc="$draft_jc"; best_jmin="$draft_jmin"; best_jmax="$draft_jmax"
 	best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"
 
@@ -3437,7 +3470,7 @@ EOF
 	fi
 	base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"
 
-	if [ "$best_rt" = "1" ] && [ "$(date +%s)" -lt "$deadline" ]; then
+	if [ "$best_rt" = "1" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			_OVR_RT="0"
 			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
 			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
@@ -3448,7 +3481,7 @@ EOF
 			fi
 		fi
 
-		if [ -n "$best_i2" ] && [ "$(date +%s)" -lt "$deadline" ]; then
+		if [ -n "$best_i2" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			_OVR_I2=""
 			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
 			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
@@ -3459,11 +3492,11 @@ EOF
 			fi
 		fi
 
-		if [ -n "$best_i1" ] && [ "$(date +%s)" -lt "$deadline" ]; then
+		if [ -n "$best_i1" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			# Shorten I1 only. Removing it entirely hands DPI a plain-looking init packet, and a
 			# WARP probe handshake passes without I1 even when the real path gets blocked later.
 			for try_i1 in "<b 0xc000000001><r 32>" "<b 0x000100282112a442><r 16>"; do
-				[ "$(date +%s)" -ge "$deadline" ] && break
+				[ "$(date +%s)" -ge "$s2_deadline" ] && break
 				[ "${#try_i1}" -ge "${#best_i1}" ] && continue
 				_OVR_I1="$try_i1"
 				if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
@@ -3477,9 +3510,9 @@ EOF
 		fi
 
 	if setup_probe_iface "$iface" "override" >/dev/null 2>&1; then
-		if [ "$best_jc" -gt 2 ] 2>/dev/null && [ "$(date +%s)" -lt "$deadline" ]; then
+		if [ "$best_jc" -gt 2 ] 2>/dev/null && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			for try_jc in 2 3 4 5 6; do
-				[ "$(date +%s)" -ge "$deadline" ] && break
+				[ "$(date +%s)" -ge "$s2_deadline" ] && break
 				[ "$try_jc" -ge "$best_jc" ] && break
 				_OVR_JC="$try_jc"
 				if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 0 2 && \
@@ -3492,9 +3525,9 @@ EOF
 			_OVR_JC="$best_jc"
 		fi
 
-		if [ "$(date +%s)" -lt "$deadline" ]; then
+		if [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			for try_win in "40:120" "50:220" "80:350"; do
-				[ "$(date +%s)" -ge "$deadline" ] && break
+				[ "$(date +%s)" -ge "$s2_deadline" ] && break
 				try_jmin=${try_win%%:*}
 				try_jmax=${try_win##*:}
 				[ "$try_jmax" -ge "$best_jmax" ] && break
@@ -3509,6 +3542,10 @@ EOF
 		fi
 	fi
 
+	if [ "$(date +%s)" -ge "$s2_deadline" ]; then
+		_STAGE2_CUT=1
+		log_warp_healer "$iface: Stage 2 cut by the deadline, the profile is only partially polished"
+	fi
 	cleanup_probe_iface
 
 	if [ "$improved" -eq 1 ]; then
@@ -3853,7 +3890,11 @@ process_section() {
 				pol_rc=0
 				auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-polish-cooldown.$iface" 1 || pol_rc=$?
 				if [ "$pol_rc" -eq 0 ]; then
-					printf "%s|%s|%s\n" "$(date +%s)" "$cur_ep" "${pol_colo:-?}" > "$pol_last"
+					if [ "${_STAGE2_CUT:-0}" -eq 1 ]; then
+						log_warp_healer "$iface: polish incomplete (Stage 2 cut by the deadline), not recorded"
+					else
+						printf "%s|%s|%s\n" "$(date +%s)" "$cur_ep" "${pol_colo:-?}" > "$pol_last"
+					fi
 					rm -f "$fail_file" "$cd_file" "$bo_file"
 					return 0
 				elif [ "$pol_rc" -eq 2 ]; then
@@ -4123,7 +4164,7 @@ process_section() {
 			tf_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
 			tf_rtt=${tf_pm%%|*}; tf_loss=${tf_pm##*|}
 			[ -z "$tf_pm" ] && { tf_rtt=""; tf_loss="0"; }
-			tf_spd=$(speed_kbps_dev "$dev" || true)
+			tf_spd=$(speed_or_cached "$iface" "$dev" "$cur_ep")
 			write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$tf_rtt" "$tf_spd" "Checks fail on this path; tunnel kept${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$tf_loss"
 			return 0
 		fi
@@ -4499,7 +4540,7 @@ process_section() {
 		fb_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
 		fb_rtt=${fb_pm%%|*}; fb_loss=${fb_pm##*|}
 		[ -z "$fb_pm" ] && { fb_rtt=""; fb_loss="0"; }
-		fb_spd=$(speed_kbps_dev "$dev" || true)
+		fb_spd=$(speed_or_cached "$iface" "$dev" "$cur_ep")
 		if [ "$fb_switched" -eq 1 ]; then
 			fb_msg="Fallback tunnel active (seeking strict match)$fb_rt_msg"
 		else
