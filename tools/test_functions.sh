@@ -429,6 +429,57 @@ cleanup_all
 set +f
 [ -e "$PSKX" ] && { rm -f "$PSKX"; fail "cleanup_all left a PSK file behind under set -f"; }
 
+# --- the AWG sweep must escalate when nothing handshakes, not only when the tunnel is dead ---
+load awg_sweep_needed
+awg_sweep_needed 0 1 1 || fail "dead transport must allow a sweep"
+awg_sweep_needed 1 0 1 || fail "a search where nothing handshook must allow a sweep"
+awg_sweep_needed 1 1 1 && fail "a live path with handshakes must not sweep"
+awg_sweep_needed 1 0 0 && fail "no search means no handshake evidence"
+
+load auto_awg_sweep
+log_warp_healer() { :; }
+check_internet() { return 0; }
+CD="$T/cd.zz"
+rm -f "$CD"
+run_awg_autotune() { return 1; }
+auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" && fail "auto_awg_sweep reported success after a failed tune"
+[ -f "$CD" ] || fail "auto_awg_sweep did not record its cooldown"
+AC=0
+run_awg_autotune() { AC=$((AC + 1)); return 1; }
+auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" && fail "auto_awg_sweep reported success in cooldown"
+[ "$AC" -eq 0 ] || fail "auto_awg_sweep ran the tuner inside its cooldown"
+rm -f "$CD"
+run_awg_autotune() { return 0; }
+auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" || fail "auto_awg_sweep failed a successful tune"
+rm -f "$CD"
+
+load target_recovery
+load budget_window_secs
+load rand_u32
+setup_probe_iface() { return 0; }
+pick_test_endpoints() { echo "1.1.1.1:443 2.2.2.2:443"; }
+endpoint_is_damped() { return 1; }
+cleanup_probe_iface() { :; }
+awg() { return 0; }
+record_probe_result() { :; }
+TBF=/tmp/warp-healer-target-budget-zztarget
+_BUDGET_WAS="$TBF"
+probe_endpoint_handshake() { return 1; }
+rm -f "$TBF"
+_TARGET_NO_HS=0
+target_recovery zztarget zzsect all disabled "" zzwg primary awg "9.9.9.9:443" && fail "target_recovery with no handshake reported success"
+[ "$_TARGET_NO_HS" -eq 1 ] || fail "target_recovery did not record the zero-handshake evidence"
+probe_endpoint_handshake() { return 0; }
+get_trace_colo() { echo HEL; }
+node_status() { return 0; }
+colo_is_damped() { return 1; }
+check_iface_strict() { return 1; }
+rm -f "$TBF"
+_TARGET_NO_HS=0
+target_recovery zztarget zzsect all disabled "" zzwg primary awg "9.9.9.9:443" && fail "target_recovery with failing checks reported success"
+[ "$_TARGET_NO_HS" -eq 0 ] || fail "target_recovery flagged a profile problem although endpoints handshook"
+rm -f "$TBF"
+
 # --- eval_awg_profile: a damped colo must not spin forever (it used to re-handshake forever) --
 load eval_awg_profile
 setup_probe_iface() { return 0; }

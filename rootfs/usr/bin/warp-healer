@@ -384,8 +384,9 @@ log_warp_healer() {
 	if [ -f "$LOG_FILE" ]; then
 		lc=$(wc -l < "$LOG_FILE" 2>/dev/null | tr -d ' \n')
 		case "$lc" in ''|*[!0-9]*) lc=0 ;; esac
-		if [ "$lc" -gt 120 ]; then
-			tail -n 100 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv -f "${LOG_FILE}.tmp" "$LOG_FILE"
+		# 100 lines covered only minutes during an incident; 500 keeps a usable window
+		if [ "$lc" -gt 600 ]; then
+			tail -n 500 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv -f "${LOG_FILE}.tmp" "$LOG_FILE"
 		fi
 	fi
 }
@@ -2760,6 +2761,42 @@ restore_verified() {
 	return 0
 }
 
+# An endpoint search cannot help if not one probe handshook: the profile or the route is the
+# suspect. $1 = fb_basic (0: no basic transport), $2 = _ROUND_ANY_HS, $3 = a search ran.
+awg_sweep_needed() {
+	[ "${1:-0}" -eq 0 ] && return 0
+	[ "${3:-0}" -eq 1 ] && [ "${2:-1}" -eq 0 ]
+}
+
+# One automatic AWG sweep per cooldown window, shared by the dead-path and the target ladder.
+auto_awg_sweep() {
+	local iface="$1" section="$2" check_logic="$3" port_mode="$4" node_mode="$5" nodes="$6" wg_sec="$7" cur_ep="$8" cd_file="$9"
+	local now cd_until=0 cd_fails=0
+	now=$(date +%s)
+	if [ -f "$cd_file" ]; then
+		IFS='|' read -r cd_until cd_fails < "$cd_file" 2>/dev/null || true
+		case "$cd_until" in ''|*[!0-9]*) cd_until=0 ;; esac
+		case "$cd_fails" in ''|*[!0-9]*) cd_fails=0 ;; esac
+	fi
+	if [ "$now" -lt "$cd_until" ]; then
+		log_warp_healer "$iface: AWG autotune in cooldown ($((cd_until - now))s remaining)"
+		return 1
+	fi
+	check_internet || return 1
+	if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 0 "$cur_ep"; then
+		return 0
+	fi
+	cd_fails=$((cd_fails + 1))
+	if [ "$cd_fails" -eq 1 ]; then
+		printf "%s|%s\n" "$((now + 900))" "$cd_fails" > "$cd_file"
+		log_warp_healer "$iface: AWG autotune failed, entering 15m cooldown before next AWG sweep"
+	else
+		printf "%s|%s\n" "$((now + 1800))" "$cd_fails" > "$cd_file"
+		log_warp_healer "$iface: AWG autotune failed (#$cd_fails), entering 30m cooldown"
+	fi
+	return 1
+}
+
 # 5/10/15/30 minutes, then stay at 30: "fails" counts the experiments already spent
 budget_window_secs() {
 	case "${1:-0}" in
@@ -2775,7 +2812,8 @@ budget_window_secs() {
 # site that is down costs a rekey and drops every established connection.
 target_recovery() {
 	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" port_mode="$7" tool="$8" cur_ep="$9"
-	local budget_file ep n=0 eh ep_p colo now until=0 fails=0 b
+	local budget_file ep n=0 hs=0 eh ep_p colo now until=0 fails=0 b
+	_TARGET_NO_HS=0
 	budget_file="/tmp/warp-healer-target-budget-${iface}"
 	now=$(date +%s)
 	if [ -f "$budget_file" ]; then
@@ -2803,6 +2841,7 @@ target_recovery() {
 		endpoint_is_damped "$iface" "$ep" && continue
 		"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
 		probe_endpoint_handshake "$tool" "$eh" "$ep_p" 4 || continue
+		hs=1
 		colo=$(get_trace_colo "$PROBE_IFACE" 1 || true)
 		node_status "$colo" "$node_mode" "$nodes" || continue
 		colo_is_damped "$iface" "$colo" && continue
@@ -2827,6 +2866,11 @@ target_recovery() {
 	done
 	_PROBE_USE_CHECKS=0
 	cleanup_probe_iface
+	# Evidence for the caller: probing is pointless when the profile rejects every handshake.
+	if [ "$n" -gt 0 ] && [ "$hs" -eq 0 ]; then
+		_TARGET_NO_HS=1
+		log_warp_healer "$iface: none of the $n probed endpoints handshook, the profile is the suspect"
+	fi
 	log_warp_healer "$iface: no endpoint satisfies the checks on the probe, keeping the live tunnel"
 	return 1
 }
@@ -3836,6 +3880,14 @@ process_section() {
 			if target_recovery "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$port_mode" "$tool" "$cur_ep"; then
 				return 0
 			fi
+			# The live path answers but no probe could handshake: an AWG sweep can find out
+			# whether the profile is what blocks new sessions, so it outranks "keep the tunnel".
+			if [ "${_TARGET_NO_HS:-0}" -eq 1 ] && [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -ge "$awg_autotune" ]; then
+				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
+					rm -f "$fail_file" "$cd_file" "$bo_file"
+					return 0
+				fi
+			fi
 			# Nothing better exists right now: keep the working tunnel and say so, instead of
 			# switching endpoints on every pass because one site is unreachable.
 			cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
@@ -4197,34 +4249,12 @@ process_section() {
 		fb_basic=1
 	fi
 
-	if [ "$fb_basic" -eq 0 ] && [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -ge "$awg_autotune" ]; then
-	now=$(date +%s)
-	cd_until=0; cd_fails=0
-	if [ -f "$cd_file" ]; then
-		IFS='|' read -r cd_until cd_fails < "$cd_file" 2>/dev/null || true
-		case "$cd_until" in ''|*[!0-9]*) cd_until=0 ;; esac
-		case "$cd_fails" in ''|*[!0-9]*) cd_fails=0 ;; esac
-	fi
-
-	if [ "$now" -ge "$cd_until" ]; then
-		if check_internet; then
-			if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 0 "$cur_ep"; then
-				rm -f "$fail_file" "$cd_file" "$bo_file"
-				return 0
-			fi
-			cd_fails=$((cd_fails + 1))
-			if [ "$cd_fails" -eq 1 ]; then
-				cd_until=$((now + 900))
-				log_warp_healer "$iface: AWG autotune failed, entering 15m cooldown before next AWG sweep"
-			else
-				cd_until=$((now + 1800))
-				log_warp_healer "$iface: AWG autotune failed (#$cd_fails), entering 30m cooldown"
-			fi
-			printf "%s|%s\n" "$cd_until" "$cd_fails" > "$cd_file"
+	if awg_sweep_needed "$fb_basic" "$_ROUND_ANY_HS" "$need_search" && \
+	   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -ge "$awg_autotune" ]; then
+		if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
+			rm -f "$fail_file" "$cd_file" "$bo_file"
+			return 0
 		fi
-	else
-		log_warp_healer "$iface: AWG autotune in cooldown ($((cd_until - now))s remaining)"
-	fi
 	fi
 	if [ "$fb_basic" -eq 1 ]; then
 		# Ladder exhausted for this pass: something works (basic traffic), the rest does not.
