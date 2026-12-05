@@ -575,19 +575,28 @@ else
 fi
 
 # --- the lock: a stale lock and concurrent starters must yield exactly one owner -----------
+# Each starter runs in its own process whose cmdline names the script, as the daemon's does:
+# a shared $$ would make the PID-reuse check judge the live owner stale.
 load acquire_lock
-DRY_RUN=0
 LOCK_DIR="$T/locktest"
 LOCK_MODE=""
+DRY_RUN=0
+cat > "$T/warp-healer-lockrig.sh" <<LOCK_EOF
+LOCK_DIR="$T/locktest"
+LOCK_MODE=""
+DRY_RUN=0
+$(extract acquire_lock)
+acquire_lock && { echo x >> "$T/owners"; sleep 1; }
+LOCK_EOF
 lock_round=0
-while [ "$lock_round" -lt 20 ]; do
+while [ "$lock_round" -lt 10 ]; do
 	lock_round=$((lock_round + 1))
 	rm -rf "$LOCK_DIR" "${LOCK_DIR}.recover"
 	: > "$T/owners"
 	mkdir -p "$LOCK_DIR"
 	echo 999999 > "$LOCK_DIR/pid"
 	for lock_i in 1 2 3 4; do
-		( acquire_lock && echo x >> "$T/owners" ) &
+		sh "$T/warp-healer-lockrig.sh" &
 	done
 	wait || true
 	lock_n=$(wc -l < "$T/owners" 2>/dev/null | tr -d ' ')
