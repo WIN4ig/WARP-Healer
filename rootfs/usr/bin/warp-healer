@@ -2503,7 +2503,7 @@ apply_awg_params_soft() {
 		[ "$STOP_REQ" -eq 1 ] && break
 		hs=$("$tool" show "$iface" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
 		if [ -n "$hs" ] && [ "$hs" -gt "$hs0" ] 2>/dev/null; then
-			if network_has_pending_changes; then
+			if network_has_pending_changes || [ "$_NO_UCI_COMMIT" -eq 1 ]; then
 				_RUNTIME_ONLY=1
 			else
 				for _fld in jc jmin jmax i1 i2 i3 i4 i5; do
