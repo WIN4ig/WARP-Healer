@@ -354,6 +354,9 @@ start_watchdog() {
 		# a marker naming another pass does mean this watchdog is stale
 		wk=$(cat "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true)
 		[ -z "$wk" ] || [ "$wk" = "$me" ] || exit 0
+		# a PASS kill -9 leaves the marker behind: the PID may belong to someone else by now,
+		# and only a shell running this script may receive the signals below
+		tr '\000' ' ' < "/proc/$$/cmdline" 2>/dev/null | grep -q 'warp-healer' || exit 0
 		printf "[%s] watchdog: pass exceeded %ss, terminating\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$secs" >> "$LOG_FILE" 2>/dev/null
 		# a hung awg/uci/ifup ignores TERM until it returns, so take its children first
 		kill_children TERM $$ "$me"

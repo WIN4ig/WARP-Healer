@@ -508,7 +508,7 @@ done
 # The real start_watchdog runs in its own process ($$ must be that process, as in the daemon);
 # needs /proc for kill_children, so it runs on Linux (router, CI) and says so elsewhere.
 if [ -d /proc ]; then
-	cat > "$T/wd_child.sh" <<WATCHDOG_EOF
+	cat > "$T/warp-healer-wd-child.sh" <<WATCHDOG_EOF
 WATCHDOG_SECS=2
 WATCHDOG_MARKER="$T/wd.pid"
 LOG_FILE="$T/wd.log"
@@ -524,7 +524,7 @@ trap 'exit 143' TERM
 start_watchdog
 sh -c 'trap "" TERM; sleep 40'
 WATCHDOG_EOF
-	sh "$T/wd_child.sh" >/dev/null 2>&1 &
+	sh "$T/warp-healer-wd-child.sh" >/dev/null 2>&1 &
 	wd_child=$!
 	i=0
 	while [ "$i" -lt 15 ]; do
@@ -541,7 +541,7 @@ WATCHDOG_EOF
 	grep -q "watchdog: pass exceeded" "$T/wd.log" || fail "the watchdog log line is missing"
 
 	# a marker that cannot be written (full /tmp) must not disable the watchdog
-	cat > "$T/wd_nomarker.sh" <<WATCHDOG_EOF
+	cat > "$T/warp-healer-wd-nomarker.sh" <<WATCHDOG_EOF
 WATCHDOG_SECS=2
 WATCHDOG_MARKER="$T/no-such-dir/marker"
 LOG_FILE="$T/wd2.log"
@@ -554,7 +554,7 @@ trap 'exit 143' TERM
 start_watchdog
 sh -c 'trap "" TERM; sleep 40'
 WATCHDOG_EOF
-	sh "$T/wd_nomarker.sh" >/dev/null 2>&1 &
+	sh "$T/warp-healer-wd-nomarker.sh" >/dev/null 2>&1 &
 	wd_nm=$!
 	i=0
 	while [ "$i" -lt 15 ]; do
@@ -568,6 +568,30 @@ WATCHDOG_EOF
 	fi
 	wait "$wd_nm" 2>/dev/null || true
 	grep -q "watchdog: pass exceeded" "$T/wd2.log" 2>/dev/null || fail "no watchdog line without a marker"
+
+	# a reused PID (kill -9 left the marker behind) must never receive this watchdog's signals;
+	# the path must not contain "warp-healer" - the guard matches the daemon's own name
+	FOREIGN="/tmp/wd-foreign.$$.sh"
+	cat > "$FOREIGN" <<WATCHDOG_EOF
+WATCHDOG_SECS=2
+WATCHDOG_MARKER="$T/wd3.pid"
+LOG_FILE="$T/wd3.log"
+DRY_RUN=0
+STOP_REQ=0
+WATCHDOG_PID=""
+$(extract kill_children)
+$(extract start_watchdog)
+trap 'exit 143' TERM
+start_watchdog
+sh -c 'trap "" TERM; sleep 8'
+WATCHDOG_EOF
+	sh "$FOREIGN" >/dev/null 2>&1 &
+	wd3=$!
+	sleep 5
+	grep -q "watchdog:" "$T/wd3.log" 2>/dev/null && { kill -9 "$wd3" 2>/dev/null; fail "the watchdog acted for a foreign PID"; }
+	kill -0 "$wd3" 2>/dev/null || { fail "the watchdog killed a pass it did not own"; }
+	wait "$wd3" 2>/dev/null || true
+	rm -f "$FOREIGN"
 else
 	echo "WARN: /proc is missing (not Linux), the watchdog check was skipped" >&2
 fi

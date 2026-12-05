@@ -58,12 +58,16 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 # Only a 404 means the release really publishes no checksums; a 403/5xx or a dead connection
 # is a different problem and must not be reported as "no SHA256SUMS".
 sums=""
-sums_http=$(curl -sSL -o "$TMP/SHA256SUMS" -w '%{http_code}' "$sums_url" 2>/dev/null) || sums_http=0
+sums_http=$(curl -sSL -o "$TMP/SHA256SUMS" -w '%{http_code}' "$sums_url" 2>/dev/null) || sums_http=""
 case "$sums_http" in
 	200) sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true) ;;
 	404) ;;
 	*)
-		echo "warp-healer: cannot download $sums_url (HTTP ${sums_http:-none})" >&2
+		if [ -n "$sums_http" ]; then
+			echo "warp-healer: cannot download $sums_url (HTTP $sums_http)" >&2
+		else
+			echo "warp-healer: cannot download $sums_url (no response)" >&2
+		fi
 		echo "warp-healer: refusing to install unverified packages" >&2
 		exit 1
 		;;
