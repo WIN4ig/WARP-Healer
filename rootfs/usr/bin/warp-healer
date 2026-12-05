@@ -2904,13 +2904,18 @@ auto_awg_sweep() {
 	fi
 	if [ "$now" -lt "$cd_until" ]; then
 		log_warp_healer "$iface: AWG autotune in cooldown ($((cd_until - now))s remaining)"
-		return 1
+		return 2
 	fi
-	check_internet || return 1
+	check_internet || return 2
+	[ "$mode" -eq 1 ] && _POLISH_ONLY=1
 	if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$mode" "$cur_ep"; then
+		_POLISH_ONLY=0
 		rm -f "/tmp/warp-healer-polish.$iface"
+		# the caller may hand us its own cooldown file; the success resets it
+		rm -f "$cd_file"
 		return 0
 	fi
+	_POLISH_ONLY=0
 	rm -f "/tmp/warp-healer-polish.$iface"
 	cd_fails=$((cd_fails + 1))
 	if [ "$cd_fails" -eq 1 ]; then
@@ -3350,6 +3355,15 @@ EOF
 	ep_host="$_EP_HOST"
 	ep_port="$_EP_PORT"
 	log_warp_healer "$iface: Stage 1 checked $p_idx/$p_total preset(s) before finding a working one"
+	if [ "${_POLISH_ONLY:-0}" -eq 1 ] && \
+	   { [ "$draft_ep" != "$orig_ep" ] || \
+	     [ "$draft_jc" != "$orig_jc" ] || [ "$draft_jmin" != "$orig_jmin" ] || [ "$draft_jmax" != "$orig_jmax" ] || \
+	     [ "$draft_i1" != "$orig_i1" ] || [ "$draft_i2" != "$orig_i2" ] || [ "$draft_i3" != "$orig_i3" ] || \
+	     [ "$draft_i4" != "$orig_i4" ] || [ "$draft_i5" != "$orig_i5" ] || [ "$draft_rt" != "$orig_rt" ]; }; then
+		log_warp_healer "$iface: polish: the live profile did not pass the probe, keeping it (no rekey)"
+		cleanup_probe_iface
+		return 1
+	fi
 	log_warp_healer "$iface: Stage 1 AWG FOUND ($(format_awg_desc "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_rt" "$draft_i3" "$draft_i4" "$draft_i5")) on $draft_ep; applying to live link"
 
 	cleanup_probe_iface
@@ -3786,22 +3800,36 @@ process_section() {
 		if [ "$proto" = "amneziawg" ] && check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
 			now=$(date +%s)
 			pol_last="/tmp/warp-healer-polish-last.$iface"
+			pol_try="/tmp/warp-healer-polish-attempt.$iface"
 			pol_colo=$(get_trace_colo "$dev" 1 || true)
 			pol_ts=0; pol_ep=""; pol_cc=""
 			if [ -f "$pol_last" ]; then
 				IFS='|' read -r pol_ts pol_ep pol_cc < "$pol_last" 2>/dev/null || true
 			fi
 			case "$pol_ts" in ''|*[!0-9]*) pol_ts=0 ;; esac
+			# a failed attempt is expensive too: it counts against the same window
+			pol_at=0
+			if [ -f "$pol_try" ]; then
+				pol_at=$(cat "$pol_try" 2>/dev/null || true)
+			fi
+			case "$pol_at" in ''|*[!0-9]*) pol_at=0 ;; esac
+			[ "$pol_at" -gt "$pol_ts" ] && pol_ts="$pol_at"
 			if [ -n "$pol_ep" ] && [ "$pol_ep" = "$cur_ep" ] && [ "$pol_cc" = "${pol_colo:-?}" ]; then
 				log_warp_healer "$iface: $cur_ep on ${pol_colo:-?} was already polished, not repeating"
 			elif [ "$pol_ts" -gt 0 ] && [ "$((now - pol_ts))" -lt "$POLISH_MIN_SECS" ]; then
-				log_warp_healer "$iface: polish skipped, the previous one was $((now - pol_ts))s ago"
+				log_warp_healer "$iface: polish skipped, the previous attempt was $((now - pol_ts))s ago"
 			else
 				log_warp_healer "$iface: applying the AWG polish after the switch (no rekey, the next handshake confirms it)"
-				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-polish-cooldown.$iface" 1; then
+				printf "%s\n" "$now" > "$pol_try"
+				pol_rc=0
+				auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-polish-cooldown.$iface" 1 || pol_rc=$?
+				if [ "$pol_rc" -eq 0 ]; then
 					printf "%s|%s|%s\n" "$(date +%s)" "$cur_ep" "${pol_colo:-?}" > "$pol_last"
 					rm -f "$fail_file" "$cd_file" "$bo_file"
 					return 0
+				elif [ "$pol_rc" -eq 2 ]; then
+					# nothing ran (cooldown or no internet): the attempt must not count
+					rm -f "$pol_try"
 				fi
 			fi
 		fi

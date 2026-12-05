@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh 
 Закрепить версию:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh -s v1.0.4
+curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh -s v1.0.5
 ```
 
 Установщик проверяет пакеты по `SHA256SUMS` из релиза и **отказывается** ставить релиз без них.
@@ -55,9 +55,9 @@ curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh 
 Вручную то же самое из файлов релиза:
 
 ```sh
-apk add --allow-untrusted ./warp-healer-1.0.4-r1-all.apk \
-                        ./luci-app-warp-healer-1.0.4-r1-all.apk \
-                        ./luci-i18n-warp-healer-ru-1.0.4-r1-all.apk
+apk add --allow-untrusted ./warp-healer-1.0.5-r1-all.apk \
+                        ./luci-app-warp-healer-1.0.5-r1-all.apk \
+                        ./luci-i18n-warp-healer-ru-1.0.5-r1-all.apk
 ```
 
 Удаление: `apk del luci-i18n-warp-healer-ru luci-app-warp-healer warp-healer`.

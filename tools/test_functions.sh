@@ -464,9 +464,16 @@ AC=0
 run_awg_autotune() { AC=$((AC + 1)); return 1; }
 auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" && fail "auto_awg_sweep reported success in cooldown"
 [ "$AC" -eq 0 ] || fail "auto_awg_sweep ran the tuner inside its cooldown"
+# cooldown is "nothing ran", not "failed": the polish can tell the two apart
+rc=0
+auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" || rc=$?
+[ "$rc" -eq 2 ] || fail "a cooldown sweep returned $rc instead of 2"
+[ "$AC" -eq 0 ] || fail "a cooldown sweep still ran the tuner"
 rm -f "$CD"
 run_awg_autotune() { return 0; }
+printf "%s|1\n" "$(( $(date +%s) - 10 ))" > "$CD"
 auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" || fail "auto_awg_sweep failed a successful tune"
+[ -f "$CD" ] && fail "a successful sweep left its cooldown file"
 rm -f "$CD"
 # the polish must run in manual mode: it tunes the profile, the endpoint stays put
 MODE_SEEN=""
