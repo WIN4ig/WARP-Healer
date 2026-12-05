@@ -3649,6 +3649,8 @@ EOF
 
 		# A changed profile can still be blocked minutes later (tail-drop), so confirm it after a soak
 		if [ "$improved" -eq 1 ] && [ "$STOP_REQ" -eq 0 ]; then
+			# Keep the working Stage 1 baseline right behind Stage 2 in history for fast recovery
+			save_awg_history "$iface" "${draft_jc}|${draft_jmin}|${draft_jmax}|${draft_i1}|${draft_i2}|${draft_i3}|${draft_i4}|${draft_i5}|${draft_rt}"
 			log_warp_healer "$iface: soaking 90s to confirm the changed AWG profile"
 			# keep the UI honest: the profile is applied, but not confirmed for another 90 s
 			write_status "$iface" "autotune" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "Stage 2: confirming the tuned profile" "$live_loss"
