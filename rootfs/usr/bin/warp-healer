@@ -2509,6 +2509,7 @@ verify_live_after_switch() {
 			spd="${_LAST_SPEED_KBPS:-}"
 			[ -z "$spd" ] && spd=$(speed_kbps_dev "$dev" || true)
 			record_switch "$iface" "$_SWITCH_REASON" "$ep_fmt"
+			[ "$polish_on_switch" = "1" ] && : > "/tmp/warp-healer-polish.$iface"
 			save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
 			mark_verified "$iface" "$ep_fmt" "$cur_colo"
 			if [ "$_RUNTIME_ONLY" -eq 1 ]; then
@@ -2531,6 +2532,7 @@ verify_live_after_switch() {
 				spd="${_LAST_SPEED_KBPS:-}"
 				[ -z "$spd" ] && spd=$(speed_kbps_dev "$dev" || true)
 				record_switch "$iface" "$_SWITCH_REASON" "$ep_fmt"
+				[ "$polish_on_switch" = "1" ] && : > "/tmp/warp-healer-polish.$iface"
 				save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
 				mark_verified "$iface" "$ep_fmt" "$cur_colo"
 				if [ "$_RUNTIME_ONLY" -eq 1 ]; then
@@ -2790,7 +2792,7 @@ awg_sweep_needed() {
 
 # One automatic AWG sweep per cooldown window, shared by the dead-path and the target ladder.
 auto_awg_sweep() {
-	local iface="$1" section="$2" check_logic="$3" port_mode="$4" node_mode="$5" nodes="$6" wg_sec="$7" cur_ep="$8" cd_file="$9"
+	local iface="$1" section="$2" check_logic="$3" port_mode="$4" node_mode="$5" nodes="$6" wg_sec="$7" cur_ep="$8" cd_file="$9" mode="${10:-0}"
 	local now cd_until=0 cd_fails=0
 	now=$(date +%s)
 	if [ -f "$cd_file" ]; then
@@ -2803,9 +2805,11 @@ auto_awg_sweep() {
 		return 1
 	fi
 	check_internet || return 1
-	if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 0 "$cur_ep"; then
+	if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$mode" "$cur_ep"; then
+		rm -f "/tmp/warp-healer-polish.$iface"
 		return 0
 	fi
+	rm -f "/tmp/warp-healer-polish.$iface"
 	cd_fails=$((cd_fails + 1))
 	if [ "$cd_fails" -eq 1 ]; then
 		printf "%s|%s\n" "$((now + 900))" "$cd_fails" > "$cd_file"
@@ -3558,7 +3562,7 @@ cleanup_stale_iface_status() {
 
 process_section() {
 	local section="$1"
-	local iface check_logic attempts port_mode node_mode nodes awg_autotune
+	local iface check_logic attempts port_mode node_mode nodes awg_autotune polish_on_switch
 	local wg_sec tool proto dev cur_colo="" cur_ep="" prev_ep="" cur_rtt="" cur_spd="" live_basic_ok=0 need_search=0
 	local round_max attempt ep_host ep_port ep_fmt probe_colo nrc consec_no_hs=0
 	local fb_ep="" fb_colo="" fb_node_ok=0 round=0 max_rounds=1
@@ -3592,6 +3596,7 @@ process_section() {
 	config_get port_mode "$section" port_mode primary
 	config_get node_mode "$section" node_mode disabled
 	config_get awg_autotune "$section" awg_autotune 2
+	config_get polish_on_switch "$section" awg_polish_on_switch 0
 
 	case "$check_logic" in
 		all|any) ;;
@@ -3608,6 +3613,10 @@ process_section() {
 	case "$awg_autotune" in
 		0|1|2) ;;
 		*) [ "${_PASS_NUM:-1}" -eq 1 ] && log_warp_healer "$iface: invalid awg_autotune '$awg_autotune', fallback to 2"; awg_autotune="2" ;;
+	esac
+	case "$polish_on_switch" in
+		0|1) ;;
+		*) [ "${_PASS_NUM:-1}" -eq 1 ] && log_warp_healer "$iface: invalid awg_polish_on_switch '$polish_on_switch', fallback to 0"; polish_on_switch="0" ;;
 	esac
 	_NODES_ACC=""
 	config_list_foreach "$section" nodes _collect_node
@@ -3652,6 +3661,7 @@ process_section() {
 	f_at_iface="/tmp/warp-healer-force-autotune.${iface}"
 	f_at_all="/tmp/warp-healer-force-autotune.__ALL__"
 	f_rst_iface="/tmp/warp-healer-restore-awg.${iface}"
+	f_polish="/tmp/warp-healer-polish.${iface}"
 	f_use_iface="/tmp/warp-healer-use-endpoint.${iface}"
 	f_drop_iface="/tmp/warp-healer-drop-endpoint.${iface}"
 
@@ -3661,6 +3671,20 @@ process_section() {
 	fi
 	if [ -f "$f_sw_iface" ] || [ -f "$f_sw_all" ] || [ -f "$f_swn_iface" ] || [ -f "$f_swn_all" ] || [ -f "$f_at_iface" ] || [ -f "$f_at_all" ] || [ -f "$f_rst_iface" ] || [ -f "$f_use_iface" ] || [ -f "$f_drop_iface" ]; then
 		is_manual_action=1
+	fi
+
+	if [ "$polish_on_switch" = "1" ] && [ "$awg_autotune" != "0" ] && [ "$is_manual_action" -eq 0 ] && [ "$is_manual_trigger" -eq 0 ] && [ -f "$f_polish" ]; then
+		# applying is the disruptive part: the tune probes on the probe iface, then rekeys the
+		# live tunnel once. Kept to a quiet pass with the cooldown and the soak in place.
+		rm -f "$f_polish"
+		if [ "$proto" = "amneziawg" ] && check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
+			log_warp_healer "$iface: applying the AWG polish after the switch (the tunnel is rekeyed)"
+			if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file" 1; then
+				rm -f "$fail_file" "$cd_file" "$bo_file"
+				return 0
+			fi
+			rm -f "$f_polish"
+		fi
 	fi
 
 	# Manual action targeting specific interface(s): skip non-targeted interfaces cleanly regardless of UCI order
@@ -3707,9 +3731,10 @@ process_section() {
 		if [ "$proto" = "amneziawg" ]; then
 			log_warp_healer "$iface: manual AWG autotune triggered"
 			if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 1 "$cur_ep"; then
-				rm -f "$fail_file" "$cd_file" "$bo_file"
+				rm -f "$fail_file" "$cd_file" "$bo_file" "$f_polish"
 				return 0
 			fi
+			rm -f "$f_polish"
 			# The tune must not leave the tunnel worse than the last verified state.
 			recover_verified "$iface" "$wg_sec" "$section" "$check_logic" || true
 			# A failed manual tune arms the automatic cooldown too, so the next pass does not

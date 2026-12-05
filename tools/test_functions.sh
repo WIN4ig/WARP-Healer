@@ -468,6 +468,12 @@ rm -f "$CD"
 run_awg_autotune() { return 0; }
 auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" || fail "auto_awg_sweep failed a successful tune"
 rm -f "$CD"
+# the polish must run in manual mode: it tunes the profile, the endpoint stays put
+MODE_SEEN=""
+run_awg_autotune() { MODE_SEEN="$8"; return 0; }
+auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" 1 || fail "manual-mode sweep failed"
+[ "$MODE_SEEN" = "1" ] || fail "polish did not run in manual mode (got '$MODE_SEEN')"
+rm -f "$CD"
 
 load target_recovery
 load budget_window_secs

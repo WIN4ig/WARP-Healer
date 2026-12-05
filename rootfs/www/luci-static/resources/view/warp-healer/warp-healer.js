@@ -655,6 +655,11 @@ return view.extend({
 		o.rmempty = false;
 		o.textvalue = listTextValue;
 
+		o = s.option(form.Flag, 'awg_polish_on_switch', _('Polish AWG after a switch'),
+			_('Apply a found improvement right after the tunnel switches. Applying it rekeys the tunnel, so the connection is interrupted for a moment.'));
+		o.default = '0';
+		o.rmempty = false;
+
 		var statusBox = this.renderStatusBox(data[2], data[3]);
 		this.lastStatus = data[2];
 		this.lastLog = data[3];
