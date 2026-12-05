@@ -61,6 +61,8 @@ _FAST_CONFIRM_USED=0
 _CLI_DIAG=0
 _CLI_DROP_IFACE=""
 _CLI_DROP_EP=""
+_AWG_HAS_PADDING=""
+_OVR_PAD=""
 _PROBE_ERR=""
 
 DEFAULT_WARP_SUBNETS="8.6.112 8.34.70 8.34.146 8.35.211 8.39.125 8.39.204 8.39.214 8.47.69 162.159.192 162.159.193 162.159.195 162.159.198 162.159.199 188.114.96 188.114.97 188.114.98 188.114.99"
@@ -961,20 +963,24 @@ write_status() {
 						$1 ~ /jc$/ { jc = $2 } $1 ~ /jmin$/ { jmin = $2 } $1 ~ /jmax$/ { jmax = $2 }
 						$1 ~ /i1$/ { i1 = $2 } $1 ~ /i2$/ { i2 = $2 } $1 ~ /i3$/ { i3 = $2 }
 						$1 ~ /i4$/ { i4 = $2 } $1 ~ /i5$/ { i5 = $2 }
-						END { printf "%s|%s|%s|%s|%s|%s|%s|%s", jc, jmin, jmax, i1, i2, i3, i4, i5 }')
+						$1 ~ /content[- ]padding[- ]addition$/ { pad = $2 }
+						END { printf "%s|%s|%s|%s|%s|%s|%s|%s|%s", jc, jmin, jmax, i1, i2, i3, i4, i5, pad }')
 					_ifs=$IFS
 					IFS='|'
 					set -- $awg_fields
 					IFS=$_ifs
-					jc=$1; jmin=$2; jmax=$3; i1=$4; i2=$5; i3=$6; i4=$7; i5=$8
+					local st_pad=""
+					jc=$1; jmin=$2; jmax=$3; i1=$4; i2=$5; i3=$6; i4=$7; i5=$8; st_pad=$9
 					[ -z "$jc" ] && jc=$(uci -q get "network.$iface.awg_jc")
 					[ -z "$jmin" ] && jmin=$(uci -q get "network.$iface.awg_jmin")
 					[ -z "$jmax" ] && jmax=$(uci -q get "network.$iface.awg_jmax")
 					[ -z "$i1" ] && i1=$(uci -q get "network.$iface.awg_i1")
+					[ -z "$st_pad" ] && st_pad=$(uci -q get "network.$iface.awg_content_padding_addition")
 					[ -n "$i2" ] && extra_i="${extra_i} I2=${#i2}b"
 					[ -n "$i3" ] && extra_i="${extra_i} I3=${#i3}b"
 					[ -n "$i4" ] && extra_i="${extra_i} I4=${#i4}b"
 					[ -n "$i5" ] && extra_i="${extra_i} I5=${#i5}b"
+					[ -n "$st_pad" ] && [ "$st_pad" != "0" ] && extra_i="${extra_i} Pad=${st_pad}"
 					awg_str="Jc=${jc:-?} J=${jmin:-?}-${jmax:-?} I1=${#i1}b${extra_i}"
 				fi
 			fi
@@ -2229,36 +2235,57 @@ remove_cached_endpoint() {
 	fi
 }
 
-parse_awg_tuple() {
-	local line="$1" nf f1 f2 f3 f4 f5 f6 f7 f8 f9 extra
-	_T_JC=""; _T_JMIN=""; _T_JMAX=""; _T_I1=""; _T_I2=""
-	_T_I3=""; _T_I4=""; _T_I5=""; _T_RT="0"
-	nf=$(printf "%s\n" "$line" | awk -F'|' '{print NF; exit}')
-	[ "$nf" = "6" ] || [ "$nf" = "9" ] || return 1
+awg_supports_padding() {
+	[ -n "$_AWG_HAS_PADDING" ] && return "$_AWG_HAS_PADDING"
+	if awg set --help 2>&1 | grep -q "content-padding-addition"; then
+		_AWG_HAS_PADDING=0
+		return 0
+	fi
+	_AWG_HAS_PADDING=1
+	return 1
+}
 
-	IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 f8 f9 extra <<EOF
+format_awg_tuple() {
+	local pad="${10:-}"
+	[ "$pad" = "0" ] && pad=""
+	if [ -n "$pad" ]; then
+		printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "${9:-0}" "$pad"
+	else
+		printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "${9:-0}"
+	fi
+}
+
+parse_awg_tuple() {
+	local line="$1" nf f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 extra
+	_T_JC=""; _T_JMIN=""; _T_JMAX=""; _T_I1=""; _T_I2=""
+	_T_I3=""; _T_I4=""; _T_I5=""; _T_RT="0"; _T_PAD=""
+	nf=$(printf "%s\n" "$line" | awk -F'|' '{print NF; exit}')
+	[ "$nf" = "6" ] || [ "$nf" = "9" ] || [ "$nf" = "10" ] || return 1
+
+	IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 extra <<EOF
 $line
 EOF
 	_T_JC="$f1"; _T_JMIN="$f2"; _T_JMAX="$f3"; _T_I1="$f4"; _T_I2="$f5"
-	if [ "$nf" = "9" ]; then
-		_T_I3="$f6"; _T_I4="$f7"; _T_I5="$f8"; _T_RT="${f9:-0}"
+	if [ "$nf" = "9" ] || [ "$nf" = "10" ]; then
+		_T_I3="$f6"; _T_I4="$f7"; _T_I5="$f8"; _T_RT="${f9:-0}"; _T_PAD="${f10:-}"
 	else
 		# Backward compatibility with legacy 6-field backup/history format
-		_T_I3=""; _T_I4=""; _T_I5=""; _T_RT="${f6:-0}"
+		_T_I3=""; _T_I4=""; _T_I5=""; _T_RT="${f6:-0}"; _T_PAD=""
 	fi
 	[ "$_T_RT" = "on" ] && _T_RT="1"
 	[ "$_T_RT" != "1" ] && _T_RT="0"
+	[ "$_T_PAD" = "0" ] && _T_PAD=""
 	return 0
 }
 
 normalize_awg_tuple() {
 	parse_awg_tuple "$1" || return 1
-	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT"
+	format_awg_tuple "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT" "$_T_PAD"
 }
 
-# The profile the live interface actually runs, in the same 9-field shape as the UCI one.
+# The profile the live interface actually runs, in the same 9/10-field shape as UCI.
 read_live_awg_tuple() {
-	local iface="$1" dump jc jmin jmax i1 i2 i3 i4 i5 rt="0"
+	local iface="$1" dump jc jmin jmax i1 i2 i3 i4 i5 rt="0" pad=""
 	[ "$(get_wg_proto "$iface")" = "amneziawg" ] || return 1
 	dump=$(awg show "$iface" 2>/dev/null || true)
 	[ -n "$dump" ] || return 1
@@ -2271,6 +2298,7 @@ read_live_awg_tuple() {
 	i4=$(_awg_dump_field "$dump" "i4")
 	i5=$(_awg_dump_field "$dump" "i5")
 	rt=$(_awg_dump_field "$dump" "random-trailers")
+	pad=$(_awg_dump_field "$dump" "content[- ]padding[- ]addition")
 	if [ "$rt" = "on" ] || [ "$rt" = "1" ]; then
 		rt="1"
 	elif [ -z "$rt" ]; then
@@ -2280,12 +2308,13 @@ read_live_awg_tuple() {
 	else
 		rt="0"
 	fi
+	[ -z "$pad" ] && pad=$(uci -q get "network.$iface.awg_content_padding_addition")
 	[ -n "$jc" ] || return 1
-	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt"
+	format_awg_tuple "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"
 }
 
 read_uci_awg_tuple() {
-	local iface="$1" jc jmin jmax i1 i2 i3 i4 i5 rt_raw rt="0"
+	local iface="$1" jc jmin jmax i1 i2 i3 i4 i5 rt_raw rt="0" pad=""
 	jc=$(uci -q get "network.$iface.awg_jc")
 	jmin=$(uci -q get "network.$iface.awg_jmin")
 	jmax=$(uci -q get "network.$iface.awg_jmax")
@@ -2295,10 +2324,11 @@ read_uci_awg_tuple() {
 	i4=$(uci -q get "network.$iface.awg_i4")
 	i5=$(uci -q get "network.$iface.awg_i5")
 	rt_raw=$(uci -q get "network.$iface.awg_random_trailers")
+	pad=$(uci -q get "network.$iface.awg_content_padding_addition")
 	if [ "$rt_raw" = "1" ] || [ "$rt_raw" = "on" ]; then
 		rt="1"
 	fi
-	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt"
+	format_awg_tuple "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"
 }
 
 backup_initial_awg_once() {
@@ -2593,6 +2623,7 @@ _load_probe_static() {
 	_PSC_H2=$(uci -q get "network.$iface.awg_h2"); [ -z "$_PSC_H2" ] && { need_dump=1; _PSC_H2=$(_awg_dump_field "$dump" "h2"); }
 	_PSC_H3=$(uci -q get "network.$iface.awg_h3"); [ -z "$_PSC_H3" ] && { need_dump=1; _PSC_H3=$(_awg_dump_field "$dump" "h3"); }
 	_PSC_H4=$(uci -q get "network.$iface.awg_h4"); [ -z "$_PSC_H4" ] && { need_dump=1; _PSC_H4=$(_awg_dump_field "$dump" "h4"); }
+	_PSC_HPK=$(uci -q get "network.$iface.awg_header_protection_key")
 	_PSC_PAD=$(uci -q get "network.$iface.awg_content_padding_addition")
 	_PSC_REKEY_AFTER=$(uci -q get "network.$iface.awg_rekey_after_time")
 	_PSC_REKEY_TO=$(uci -q get "network.$iface.awg_rekey_timeout")
@@ -2602,7 +2633,7 @@ _load_probe_static() {
 	_PSC_DCOOKIES=$(uci -q get "network.$iface.awg_disable_cookies")
 	# any awg_* value in UCI makes UCI authoritative: s/h are optional and default on the
 	# wire, so missing ones are not a reason to refuse
-	[ -n "$_PSC_PAD$_PSC_REKEY_AFTER$_PSC_REKEY_TO$_PSC_REJECT_AFTER$_PSC_KA_TO$_PSC_MAX_HS$_PSC_DCOOKIES" ] && uci_any=1
+	[ -n "$_PSC_HPK$_PSC_PAD$_PSC_REKEY_AFTER$_PSC_REKEY_TO$_PSC_REJECT_AFTER$_PSC_KA_TO$_PSC_MAX_HS$_PSC_DCOOKIES" ] && uci_any=1
 	_PSC_FWMARK=$(uci -q get "network.$iface.fwmark")
 	[ -z "$_PSC_FWMARK" ] && _PSC_FWMARK="0x200000"
 	# nothing in UCI and an empty live dump: do not freeze empties for the whole pass, they
@@ -2618,7 +2649,7 @@ setup_probe_iface() {
 	local src_iface="$1" mode="${2:-from_uci}"
 	local proto tool fwmark mtu err_msg live_dump="" live_dev=""
 	local jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5
-	local pad rekey_after rekey_to reject_after ka_to max_hs rtrailers dcookies
+	local pad hpkey rekey_after rekey_to reject_after ka_to max_hs rtrailers dcookies
 
 	proto=$(get_wg_proto "$src_iface")
 	tool=$(get_wg_tool "$src_iface") || return 1
@@ -2660,6 +2691,7 @@ setup_probe_iface() {
 		s1="$_PSC_S1"; s2="$_PSC_S2"; s3="$_PSC_S3"; s4="$_PSC_S4"
 		h1="$_PSC_H1"; h2="$_PSC_H2"; h3="$_PSC_H3"; h4="$_PSC_H4"
 		pad="$_PSC_PAD"
+		hpkey="$_PSC_HPK"
 		rekey_after="$_PSC_REKEY_AFTER"
 		rekey_to="$_PSC_REKEY_TO"
 		reject_after="$_PSC_REJECT_AFTER"
@@ -2671,6 +2703,8 @@ setup_probe_iface() {
 			jc="$_OVR_JC"; jmin="$_OVR_JMIN"; jmax="$_OVR_JMAX"
 			i1="$_OVR_I1"; i2="$_OVR_I2"; i3="$_OVR_I3"; i4="$_OVR_I4"; i5="$_OVR_I5"
 			if [ "$_OVR_RT" = "1" ]; then rtrailers="on"; else rtrailers=""; fi
+			pad="${_OVR_PAD:-}"
+			[ "$pad" = "0" ] && pad=""
 		else
 			jc=$(uci -q get "network.$src_iface.awg_jc"); [ -z "$jc" ] && jc=$(_awg_dump_field "$live_dump" "jc")
 			jmin=$(uci -q get "network.$src_iface.awg_jmin"); [ -z "$jmin" ] && jmin=$(_awg_dump_field "$live_dump" "jmin")
@@ -2696,6 +2730,7 @@ setup_probe_iface() {
 			${s1:+s1 "$s1"} ${s2:+s2 "$s2"} ${s3:+s3 "$s3"} ${s4:+s4 "$s4"} \
 			${h1:+h1 "$h1"} ${h2:+h2 "$h2"} ${h3:+h3 "$h3"} ${h4:+h4 "$h4"} \
 			${i1:+i1 "$i1"} ${i2:+i2 "$i2"} ${i3:+i3 "$i3"} ${i4:+i4 "$i4"} ${i5:+i5 "$i5"} \
+			${hpkey:+header-protection-key "$hpkey"} \
 			${pad:+content-padding-addition "$pad"} \
 			${rekey_after:+rekey-after-time "$rekey_after"} \
 			${rekey_to:+rekey-timeout "$rekey_to"} \
@@ -2873,11 +2908,15 @@ apply_endpoint_runtime() {
 
 apply_awg_params() {
 	local iface="$1" wg_sec="$2" ep_host="$3" ep_port="$4"
-	local jc="$5" jmin="$6" jmax="$7" i1="$8" i2="$9" i3="${10}" i4="${11}" i5="${12}" rt="${13}"
-	local live_ep rt_flag="off" can_commit=1 live_ok=0 err_msg="" afile rekey_h="" rekey_p=""
+	local jc="$5" jmin="$6" jmax="$7" i1="$8" i2="$9" i3="${10}" i4="${11}" i5="${12}" rt="${13}" pad="${14:-}"
+	local live_ep rt_flag="off" pad_arg="" can_commit=1 live_ok=0 err_msg="" afile rekey_h="" rekey_p=""
 
 	_RUNTIME_ONLY=0
 	[ "$rt" = "1" ] && rt_flag="on"
+	[ "$pad" = "0" ] && pad=""
+	if awg_supports_padding; then
+		pad_arg="${pad:-0}"
+	fi
 
 	if network_has_pending_changes; then
 		log_warp_healer "$iface: pending uncommitted network UCI changes detected; applying AWG runtime-only"
@@ -2904,6 +2943,11 @@ apply_awg_params() {
 		else
 			uci -q delete "network.$iface.awg_random_trailers"
 		fi
+		if [ -n "$pad" ]; then
+			uci -q set "network.$iface.awg_content_padding_addition=$pad"
+		else
+			uci -q delete "network.$iface.awg_content_padding_addition"
+		fi
 
 		if [ -n "$ep_host" ] && [ -n "$ep_port" ] && [ -n "$wg_sec" ]; then
 			uci -q set "$wg_sec.endpoint_host=$ep_host"
@@ -2912,7 +2956,7 @@ apply_awg_params() {
 		uci commit network
 
 		afile=$(awg_applied_file "$iface")
-		printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" > "$afile"
+		printf "%s\n" "$(format_awg_tuple "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad")" > "$afile"
 		chmod 600 "$afile" 2>/dev/null || true
 	fi
 
@@ -2920,6 +2964,7 @@ apply_awg_params() {
 		if err_msg=$(awg set "$iface" \
 			${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
 			i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5" \
+			${pad_arg:+content-padding-addition "$pad_arg"} \
 			random-trailers "$rt_flag" 2>&1); then
 			live_ok=1
 			# Force a fresh handshake so Jc/Jmin/Jmax/I1-I5 are exercised on initiation, not an old session
@@ -2940,7 +2985,7 @@ apply_awg_params() {
 	fi
 
 	if [ "$live_ok" -eq 1 ]; then
-		log_warp_healer "$iface: updated AWG params seamlessly ($(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5")) with fresh handshake"
+		log_warp_healer "$iface: updated AWG params seamlessly ($(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5" "$pad")) with fresh handshake"
 		return 0
 	fi
 
@@ -2976,9 +3021,10 @@ soft_wait_window() {
 # proves it. A failure puts the old params back before the session can expire, so the tunnel is
 # never taken down on purpose.
 apply_awg_params_soft() {
-	local iface="$1" wg_sec="$2" jc="$3" jmin="$4" jmax="$5" i1="$6" i2="$7" i3="$8" i4="$9" i5="${10}" rt="${11}"
-	local rt_flag="off" hs0 hs now left afile pend pend_line oj="" ojmin="" ojmax="" oi1="" oi2="" oi3="" oi4="" oi5="" ort="" err deadline tool _fld _v soft_pid=""
+	local iface="$1" wg_sec="$2" jc="$3" jmin="$4" jmax="$5" i1="$6" i2="$7" i3="$8" i4="$9" i5="${10}" rt="${11}" pad="${12:-}"
+	local rt_flag="off" pad_arg="" opad_arg="" hs0 hs now left afile pend pend_line oj="" ojmin="" ojmax="" oi1="" oi2="" oi3="" oi4="" oi5="" ort="" opad="" err deadline tool _fld _v soft_pid=""
 	[ "$rt" = "1" ] && rt_flag="on"
+	[ "$pad" = "0" ] && pad=""
 	[ -d "/sys/class/net/$iface" ] || return 1
 	tool=$(get_wg_tool "$iface") || return 1
 	hs0=$("$tool" show "$iface" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
@@ -2988,10 +3034,15 @@ apply_awg_params_soft() {
 	left=$(soft_wait_window $((now - hs0))) || return 1
 	afile=$(awg_applied_file "$iface")
 	[ -f "$afile" ] || return 1
-	IFS='|' read -r oj ojmin ojmax oi1 oi2 oi3 oi4 oi5 ort < "$afile" 2>/dev/null || true
+	IFS='|' read -r oj ojmin ojmax oi1 oi2 oi3 oi4 oi5 ort opad < "$afile" 2>/dev/null || true
 	[ -n "$oj" ] || return 1
+	[ "$opad" = "0" ] && opad=""
+	if awg_supports_padding; then
+		pad_arg="${pad:-0}"
+		opad_arg="${opad:-0}"
+	fi
 	pend="/tmp/warp-healer-soft-pending.$iface"
-	pend_line=$(printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort")
+	pend_line=$(format_awg_tuple "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort" "$opad")
 	printf "%s\n" "$pend_line" > "$pend" 2>/dev/null || true
 	# the daemon's traps cannot run after kill -9; a detached helper reverts the old profile
 	# when the pending line is still the one written here (a later apply overwrites it).
@@ -3004,12 +3055,12 @@ apply_awg_params_soft() {
 		wait "$spid" 2>/dev/null || exit 0
 		[ -f "$pend" ] || exit 0
 		[ "$(cat "$pend" 2>/dev/null)" = "$pend_line" ] || exit 0
-		"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
+		"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" ${opad_arg:+content-padding-addition "$opad_arg"} random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
 		rm -f "$pend"
 	) &
 	soft_pid=$!
 	if ! err=$("$tool" set "$iface" ${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
-			i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5" random-trailers "$rt_flag" 2>&1); then
+			i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5" ${pad_arg:+content-padding-addition "$pad_arg"} random-trailers "$rt_flag" 2>&1); then
 		rm -f "$pend"
 		[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
 		log_warp_healer "$iface: soft awg set failed ($err)"
@@ -3032,18 +3083,19 @@ apply_awg_params_soft() {
 					fi
 				done
 				if [ "$rt" = "1" ]; then uci -q set "network.$iface.awg_random_trailers=1"; else uci -q delete "network.$iface.awg_random_trailers"; fi
+				if [ -n "$pad" ]; then uci -q set "network.$iface.awg_content_padding_addition=$pad"; else uci -q delete "network.$iface.awg_content_padding_addition"; fi
 				uci commit network
-				printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" > "$afile"
+				printf "%s\n" "$(format_awg_tuple "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad")" > "$afile"
 				chmod 600 "$afile" 2>/dev/null || true
 			fi
 			rm -f "$pend"
 			[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
-			log_warp_healer "$iface: polish applied without a rekey ($(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5")), the next handshake confirmed it"
+			log_warp_healer "$iface: polish applied without a rekey ($(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5" "$pad")), the next handshake confirmed it"
 			return 0
 		fi
 		sleep 3
 	done
-	"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
+	"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" ${opad_arg:+content-padding-addition "$opad_arg"} random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
 	rm -f "$pend"
 	[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
 	log_warp_healer "$iface: polish did not handshake in ${left}s, the old profile is back"
@@ -3397,7 +3449,7 @@ goodstate_file_for() {
 
 mark_verified() {
 	local iface="$1" ep="${2:-}" colo="${3:-}" tool="" tuple="" f
-	local jc jmin jmax i1 i2 i3 i4 i5 rt
+	local jc jmin jmax i1 i2 i3 i4 i5 rt pad=""
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	[ -n "$iface" ] || return 0
 	if [ -z "$ep" ]; then
@@ -3410,13 +3462,14 @@ mark_verified() {
 	tuple=$(read_live_awg_tuple "$iface" 2>/dev/null || true)
 	[ -n "$tuple" ] || tuple=$(read_uci_awg_tuple "$iface" 2>/dev/null || true)
 	if [ -n "$tuple" ]; then
-		IFS='|' read -r jc jmin jmax i1 i2 i3 i4 i5 rt <<EOF
+		IFS='|' read -r jc jmin jmax i1 i2 i3 i4 i5 rt pad <<EOF
 $tuple
 EOF
 	fi
+	[ "$pad" = "0" ] && pad=""
 	f=$(goodstate_file_for "$iface")
-	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n" \
-		"$(date +%s)" "$ep" "$colo" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" > "${f}.tmp" 2>/dev/null \
+	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s%s\n" \
+		"$(date +%s)" "$ep" "$colo" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "${pad:+|$pad}" > "${f}.tmp" 2>/dev/null \
 		&& chmod 600 "${f}.tmp" 2>/dev/null && mv -f "${f}.tmp" "$f" 2>/dev/null
 	return 0
 }
@@ -3424,17 +3477,17 @@ EOF
 # endpoint-only comparison: the profile only changes through a verified apply, so a match
 # on the endpoint means there is nothing to put back
 current_state_matches() {
-	local iface="$1" f ep="" jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt="" tool="" cur_ep="" cur="" applied=""
+	local iface="$1" f ep="" jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt="" pad="" tool="" cur_ep="" cur="" applied=""
 	f=$(goodstate_file_for "$iface")
 	[ -f "$f" ] || return 1
-	IFS='|' read -r _ ep _ jc jmin jmax i1 i2 i3 i4 i5 rt < "$f" 2>/dev/null || true
+	IFS='|' read -r _ ep _ jc jmin jmax i1 i2 i3 i4 i5 rt pad < "$f" 2>/dev/null || true
 	[ -n "$ep" ] || return 1
 	tool=$(get_wg_tool "$iface" 2>/dev/null || true)
 	[ -n "$tool" ] || return 1
 	cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 	[ "$cur_ep" = "$ep" ] || return 1
 	cur=$(read_uci_awg_tuple "$iface" 2>/dev/null || true)
-	[ "$cur" = "$jc|$jmin|$jmax|$i1|$i2|$i3|$i4|$i5|$rt" ] && return 0
+	[ "$cur" = "$(format_awg_tuple "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad")" ] && return 0
 	# A profile the daemon itself wrote and then failed is drift worth undoing. A value the
 	# admin typed in UCI is not ours to revert: adopt it instead (the next healthy pass marks
 	# it as the verified state).
@@ -3445,8 +3498,9 @@ current_state_matches() {
 
 # One flash write for a state that is already applied and verified: endpoint and profile.
 commit_live_state() {
-	local iface="$1" wg_sec="$2" ep="$3" jc="$4" jmin="$5" jmax="$6" i1="$7" i2="$8" i3="$9" i4="${10}" i5="${11}" rt="${12}"
+	local iface="$1" wg_sec="$2" ep="$3" jc="$4" jmin="$5" jmax="$6" i1="$7" i2="$8" i3="$9" i4="${10}" i5="${11}" rt="${12}" pad="${13:-}"
 	local _fld _v
+	[ "$pad" = "0" ] && pad=""
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	if network_has_pending_changes; then
 		log_warp_healer "$iface: pending uncommitted network UCI changes detected; keeping the state runtime-only"
@@ -3474,10 +3528,15 @@ commit_live_state() {
 		else
 			uci -q delete "network.$iface.awg_random_trailers"
 		fi
+		if [ -n "$pad" ]; then
+			uci -q set "network.$iface.awg_content_padding_addition=$pad"
+		else
+			uci -q delete "network.$iface.awg_content_padding_addition"
+		fi
 	fi
 	uci commit network
 	if [ -n "$jc" ]; then
-		printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" > "$(awg_applied_file "$iface")"
+		printf "%s\n" "$(format_awg_tuple "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad")" > "$(awg_applied_file "$iface")"
 		chmod 600 "$(awg_applied_file "$iface")" 2>/dev/null || true
 	fi
 	return 0
@@ -3486,26 +3545,26 @@ commit_live_state() {
 # Put the verified state back and prove it. Returns 0 only when the checks pass after it.
 restore_verified() {
 	local iface="$1" wg_sec="$2" section="$3" check_logic="$4"
-	local f ep="" colo="" jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt=""
+	local f ep="" colo="" jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt="" pad=""
 	[ "$DRY_RUN" -eq 1 ] && return 1
 	f=$(goodstate_file_for "$iface")
 	[ -f "$f" ] || return 1
-	IFS='|' read -r _ ep colo jc jmin jmax i1 i2 i3 i4 i5 rt < "$f" 2>/dev/null || true
+	IFS='|' read -r _ ep colo jc jmin jmax i1 i2 i3 i4 i5 rt pad < "$f" 2>/dev/null || true
 	[ -n "$ep" ] || return 1
 	current_state_matches "$iface" && return 1
 	# never override edits the admin has not committed yet
 	network_has_pending_changes && return 1
 	split_endpoint "$ep" || return 1
-	log_warp_healer "$iface: returning to the last verified state ($ep, $(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5"))"
+	log_warp_healer "$iface: returning to the last verified state ($ep, $(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5" "$pad"))"
 	_NO_UCI_COMMIT=1
 	if [ -n "$jc" ]; then
-		apply_awg_params "$iface" "$wg_sec" "$_EP_HOST" "$_EP_PORT" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" || { _NO_UCI_COMMIT=0; return 1; }
+		apply_awg_params "$iface" "$wg_sec" "$_EP_HOST" "$_EP_PORT" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad" || { _NO_UCI_COMMIT=0; return 1; }
 	else
 		apply_endpoint_runtime "$iface" "$wg_sec" "$_EP_HOST" "$_EP_PORT" || { _NO_UCI_COMMIT=0; return 1; }
 	fi
 	_NO_UCI_COMMIT=0
 	check_iface_strict "$iface" "$section" "$check_logic" 1 0 || return 1
-	commit_live_state "$iface" "$wg_sec" "$ep" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt"
+	commit_live_state "$iface" "$wg_sec" "$ep" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"
 	mark_verified "$iface" "$ep" "$colo"
 	return 0
 }
@@ -3653,12 +3712,12 @@ recover_verified() {
 		n=$((n + 1))
 		parse_awg_tuple "$line" || continue
 		[ -n "$_T_JC" ] || continue
-		log_warp_healer "$iface: trying history profile #$n ($(format_awg_desc "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_RT" "$_T_I3" "$_T_I4" "$_T_I5"))"
+		log_warp_healer "$iface: trying history profile #$n ($(format_awg_desc "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_RT" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_PAD"))"
 		_NO_UCI_COMMIT=1
-		apply_awg_params "$iface" "$wg_sec" "" "" "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT" || { _NO_UCI_COMMIT=0; continue; }
+		apply_awg_params "$iface" "$wg_sec" "" "" "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT" "$_T_PAD" || { _NO_UCI_COMMIT=0; continue; }
 		_NO_UCI_COMMIT=0
 		if check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
-			commit_live_state "$iface" "$wg_sec" "" "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT"
+			commit_live_state "$iface" "$wg_sec" "" "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT" "$_T_PAD"
 			save_awg_history "$iface" "$line"
 			mark_verified "$iface"
 			return 0
@@ -3671,13 +3730,13 @@ recover_verified() {
 }
 
 rollback_live_awg_and_ep() {
-	local iface="$1" wg_sec="$2" ep="$3" jc="$4" jmin="$5" jmax="$6" i1="$7" i2="$8" i3="$9" i4="${10}" i5="${11}" rt="${12}"
+	local iface="$1" wg_sec="$2" ep="$3" jc="$4" jmin="$5" jmax="$6" i1="$7" i2="$8" i3="$9" i4="${10}" i5="${11}" rt="${12}" pad="${13:-}"
 	local h="" p=""
 	[ -n "$ep" ] && split_endpoint "$ep" && { h="$_EP_HOST"; p="$_EP_PORT"; }
 	log_warp_healer "$iface: rolling back AWG and endpoint to pre-autotune state"
 	# empty arguments mean "delete the key", so this also restores a profile that had no
 	# explicit Jc/Jmin/Jmax in UCI at all
-	apply_awg_params "$iface" "$wg_sec" "$h" "$p" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt"
+	apply_awg_params "$iface" "$wg_sec" "$h" "$p" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"
 }
 
 eval_awg_profile() {
@@ -3792,6 +3851,7 @@ format_awg_desc() {
 	[ -n "$7" ] && extra="${extra} I3=${#7}b"
 	[ -n "$8" ] && extra="${extra} I4=${#8}b"
 	[ -n "$9" ] && extra="${extra} I5=${#9}b"
+	[ -n "${10}" ] && [ "${10}" != "0" ] && extra="${extra} Pad=${10}"
 	printf "Jc=%s J=%s-%s I1=%sb I2=%sb%s RT=%s" "$1" "$2" "$3" "${#4}" "${#5}" "$extra" "$6"
 }
 
@@ -3808,11 +3868,11 @@ run_awg_autotune() {
 	local iface="$1" section="$2" check_logic="$3" port_mode="$4" node_mode="$5" nodes="$6" wg_sec="$7" manual_mode="${8:-0}" cur_ep="${9:-}"
 	local ep_pool ep ep_host ep_port tool="awg" hfile deadline
 	local draft_found=0 draft_ep=""
-	local draft_jc="" draft_jmin="" draft_jmax="" draft_i1="" draft_i2="" draft_i3="" draft_i4="" draft_i5="" draft_rt=""
+	local draft_jc="" draft_jmin="" draft_jmax="" draft_i1="" draft_i2="" draft_i3="" draft_i4="" draft_i5="" draft_rt="" draft_pad=""
 	local cand_file="/tmp/warp-healer-awg-cands" p_idx=0 cand_line
-	local orig_ep orig_jc orig_jmin orig_jmax orig_i1 orig_i2 orig_i3 orig_i4 orig_i5 orig_rt
+	local orig_ep orig_jc orig_jmin orig_jmax orig_i1 orig_i2 orig_i3 orig_i4 orig_i5 orig_rt orig_pad=""
 	local rand_jc rand_jmin rand_jmax rand_i1 rand_rt
-	local best_jc best_jmin best_jmax best_i1 best_i2 best_i3 best_i4 best_i5 best_rt base_rtt base_spd live_rtt live_spd
+	local best_jc best_jmin best_jmax best_i1 best_i2 best_i3 best_i4 best_i5 best_rt best_pad="" base_rtt base_spd live_rtt live_spd
 	local try_jc try_win try_jmin try_jmax try_i1 improved=0 final_colo="" live_dev nrc rt_suffix=""
 	local keep_cur_ep=0 ep_note=""
 
@@ -3833,6 +3893,8 @@ run_awg_autotune() {
 	orig_i4=$(uci -q get "network.$iface.awg_i4")
 	orig_i5=$(uci -q get "network.$iface.awg_i5")
 	orig_rt=$(uci -q get "network.$iface.awg_random_trailers")
+	orig_pad=$(uci -q get "network.$iface.awg_content_padding_addition")
+	[ "$orig_pad" = "0" ] && orig_pad=""
 	if [ "$orig_rt" = "1" ] || [ "$orig_rt" = "on" ]; then
 		orig_rt="1"
 	else
@@ -3840,7 +3902,7 @@ run_awg_autotune() {
 	fi
 
 	if [ "$manual_mode" -eq 1 ] && [ -n "$orig_jc" ] && [ -n "$orig_jmin" ] && [ -n "$orig_jmax" ]; then
-		printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" >> "$cand_file"
+		printf "%s\n" "$(format_awg_tuple "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad")" >> "$cand_file"
 	fi
 
 	if [ -n "$orig_i1" ]; then
@@ -3888,6 +3950,15 @@ EOF
 		printf "%s|%s|%s|%s||%s\n" "$rand_jc" "$rand_jmin" "$rand_jmax" "$rand_i1" "$rand_rt" >> "$cand_file"
 	done
 
+	if awg_supports_padding; then
+		[ -n "$i1_quic" ] && printf "4|40|70|%s|||||1|16-128\n" "$i1_quic" >> "$cand_file"
+		[ -n "$i1_dns" ] && printf "4|40|70|%s|||||1|16-128\n" "$i1_dns" >> "$cand_file"
+		[ -n "$i1_sip" ] && printf "4|40|70|%s|||||1|16-128\n" "$i1_sip" >> "$cand_file"
+		printf "5|60|220|<b 0x16feff00000000000000000040><r 64>|||||1|16-128\n" >> "$cand_file"
+		printf "4|40|70||||||1|16-128\n" >> "$cand_file"
+	fi
+	printf "4|40|70||||||0\n" >> "$cand_file"
+
 	# A manual tune is about the AWG profile, not the endpoint. If the live tunnel already
 	# passes the strict checks, tune on its own endpoint: rekeying onto a random one can land
 	# on a Cloudflare egress that cannot reach the checked hosts (ntc.party and friends).
@@ -3913,7 +3984,7 @@ EOF
 		[ -z "$cand_line" ] && continue
 		parse_awg_tuple "$cand_line" || continue
 		_OVR_JC="$_T_JC"; _OVR_JMIN="$_T_JMIN"; _OVR_JMAX="$_T_JMAX"
-		_OVR_I1="$_T_I1"; _OVR_I2="$_T_I2"; _OVR_I3="$_T_I3"; _OVR_I4="$_T_I4"; _OVR_I5="$_T_I5"; _OVR_RT="$_T_RT"
+		_OVR_I1="$_T_I1"; _OVR_I2="$_T_I2"; _OVR_I3="$_T_I3"; _OVR_I4="$_T_I4"; _OVR_I5="$_T_I5"; _OVR_RT="$_T_RT"; _OVR_PAD="$_T_PAD"
 		[ -z "$_OVR_JC" ] && continue
 		p_idx=$((p_idx + 1))
 
@@ -3940,7 +4011,7 @@ EOF
 			nrc=$?
 			if [ "$nrc" -eq 0 ] && check_iface_strict "$PROBE_IFACE" "$section" "$check_logic" 1 0; then
 				draft_jc="$_OVR_JC"; draft_jmin="$_OVR_JMIN"; draft_jmax="$_OVR_JMAX"
-				draft_i1="$_OVR_I1"; draft_i2="$_OVR_I2"; draft_i3="$_OVR_I3"; draft_i4="$_OVR_I4"; draft_i5="$_OVR_I5"; draft_rt="$_OVR_RT"
+				draft_i1="$_OVR_I1"; draft_i2="$_OVR_I2"; draft_i3="$_OVR_I3"; draft_i4="$_OVR_I4"; draft_i5="$_OVR_I5"; draft_rt="$_OVR_RT"; draft_pad="$_OVR_PAD"
 				draft_ep="$ep"
 				draft_found=1
 				break
@@ -3964,7 +4035,7 @@ EOF
 				node_status "$ex_colo" "$node_mode" "$nodes"
 				if [ "$?" -eq 0 ] && check_iface_strict "$PROBE_IFACE" "$section" "$check_logic" 1 0; then
 					draft_jc="$_OVR_JC"; draft_jmin="$_OVR_JMIN"; draft_jmax="$_OVR_JMAX"
-					draft_i1="$_OVR_I1"; draft_i2="$_OVR_I2"; draft_i3="$_OVR_I3"; draft_i4="$_OVR_I4"; draft_i5="$_OVR_I5"; draft_rt="$_OVR_RT"
+					draft_i1="$_OVR_I1"; draft_i2="$_OVR_I2"; draft_i3="$_OVR_I3"; draft_i4="$_OVR_I4"; draft_i5="$_OVR_I5"; draft_rt="$_OVR_RT"; draft_pad="$_OVR_PAD"
 					draft_ep=$(format_endpoint "$ex_h" "$ex_p")
 					draft_found=1
 					break
@@ -3973,7 +4044,7 @@ EOF
 		fi
 
 		[ "$draft_found" -eq 1 ] && break
-		log_warp_healer "$iface: AWG preset #$p_idx ($(format_awg_desc "$_OVR_JC" "$_OVR_JMIN" "$_OVR_JMAX" "$_OVR_I1" "$_OVR_I2" "$_OVR_RT" "$_OVR_I3" "$_OVR_I4" "$_OVR_I5")) did not pass strict check${_CHK_LAST_FAIL:+ on '$_CHK_LAST_FAIL'}"
+		log_warp_healer "$iface: AWG preset #$p_idx ($(format_awg_desc "$_OVR_JC" "$_OVR_JMIN" "$_OVR_JMAX" "$_OVR_I1" "$_OVR_I2" "$_OVR_RT" "$_OVR_I3" "$_OVR_I4" "$_OVR_I5" "$_OVR_PAD")) did not pass strict check${_CHK_LAST_FAIL:+ on '$_CHK_LAST_FAIL'}"
 	done
 	exec 3<&-
 	rm -f "$cand_file"
@@ -3992,19 +4063,19 @@ EOF
 	   { [ "$draft_ep" != "$orig_ep" ] || \
 	     [ "$draft_jc" != "$orig_jc" ] || [ "$draft_jmin" != "$orig_jmin" ] || [ "$draft_jmax" != "$orig_jmax" ] || \
 	     [ "$draft_i1" != "$orig_i1" ] || [ "$draft_i2" != "$orig_i2" ] || [ "$draft_i3" != "$orig_i3" ] || \
-	     [ "$draft_i4" != "$orig_i4" ] || [ "$draft_i5" != "$orig_i5" ] || [ "$draft_rt" != "$orig_rt" ]; }; then
+	     [ "$draft_i4" != "$orig_i4" ] || [ "$draft_i5" != "$orig_i5" ] || [ "$draft_rt" != "$orig_rt" ] || [ "$draft_pad" != "$orig_pad" ]; }; then
 		log_warp_healer "$iface: polish: the live profile did not pass the probe, keeping it (no rekey)"
 		cleanup_probe_iface
 		return 1
 	fi
-	log_warp_healer "$iface: Stage 1 AWG FOUND ($(format_awg_desc "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_rt" "$draft_i3" "$draft_i4" "$draft_i5")) on $draft_ep; applying to live link"
+	log_warp_healer "$iface: Stage 1 AWG FOUND ($(format_awg_desc "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_rt" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_pad")) on $draft_ep; applying to live link"
 
 	cleanup_probe_iface
 	if [ "$draft_ep" != "$orig_ep" ] || \
 	   [ "$draft_jc" != "$orig_jc" ] || [ "$draft_jmin" != "$orig_jmin" ] || [ "$draft_jmax" != "$orig_jmax" ] || \
-	   [ "$draft_i1" != "$orig_i1" ] || [ "$draft_i2" != "$orig_i2" ] || [ "$draft_i3" != "$orig_i3" ] || [ "$draft_i4" != "$orig_i4" ] || [ "$draft_i5" != "$orig_i5" ] || [ "$draft_rt" != "$orig_rt" ]; then
-		if ! apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt"; then
-			rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" || true
+	   [ "$draft_i1" != "$orig_i1" ] || [ "$draft_i2" != "$orig_i2" ] || [ "$draft_i3" != "$orig_i3" ] || [ "$draft_i4" != "$orig_i4" ] || [ "$draft_i5" != "$orig_i5" ] || [ "$draft_rt" != "$orig_rt" ] || [ "$draft_pad" != "$orig_pad" ]; then
+		if ! apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad"; then
+			rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad" || true
 			return 1
 		fi
 	else
@@ -4016,17 +4087,17 @@ EOF
 	log_warp_healer "$iface: starting Stage 2 (optimizing AWG parameters on $PROBE_IFACE)"
 	local s2_deadline=$(( $(date +%s) + 120 ))
 	best_jc="$draft_jc"; best_jmin="$draft_jmin"; best_jmax="$draft_jmax"
-	best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"
+	best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"; best_pad="$draft_pad"
 
 	_OVR_JC="$best_jc"; _OVR_JMIN="$best_jmin"; _OVR_JMAX="$best_jmax"
-	_OVR_I1="$best_i1"; _OVR_I2="$best_i2"; _OVR_I3="$best_i3"; _OVR_I4="$best_i4"; _OVR_I5="$best_i5"; _OVR_RT="$best_rt"
+	_OVR_I1="$best_i1"; _OVR_I2="$best_i2"; _OVR_I3="$best_i3"; _OVR_I4="$best_i4"; _OVR_I5="$best_i5"; _OVR_RT="$best_rt"; _OVR_PAD="$best_pad"
 
 	live_dev=$(resolve_dev "$iface")
 	if ! eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2; then
 		log_warp_healer "$iface: AWG baseline failed repeatability check on probe${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}, verifying live interface"
 		cleanup_probe_iface
 		if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
-			save_awg_history "$iface" "${best_jc}|${best_jmin}|${best_jmax}|${best_i1}|${best_i2}|${best_i3}|${best_i4}|${best_i5}|${best_rt}"
+			save_awg_history "$iface" "$(format_awg_tuple "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad")"
 			final_colo=$(get_trace_colo "$live_dev" 1 || true)
 			local live_pm="" live_loss="0"
 			live_pm=$(ping_metrics_dev "$live_dev" "1.1.1.1" || true)
@@ -4037,10 +4108,21 @@ EOF
 			return 0
 		fi
 		log_warp_healer "$iface: Stage 1 AWG failed live verification, rolling back to pre-autotune profile"
-		rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" || true
+		rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad" || true
 		return 1
 	fi
 	base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"
+
+	if [ -n "$best_pad" ] && [ "$best_pad" != "0" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
+			_OVR_PAD=""
+			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
+			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
+				best_pad=""; base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"; improved=1
+				log_warp_healer "$iface: polish - disabled unnecessary content-padding-addition (RTT=${base_rtt}ms, ${base_spd}kbps)"
+			else
+				_OVR_PAD="$best_pad"
+			fi
+	fi
 
 	if [ "$best_rt" = "1" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			_OVR_RT="0"
@@ -4121,11 +4203,11 @@ EOF
 	cleanup_probe_iface
 
 	if [ "$improved" -eq 1 ]; then
-		log_warp_healer "$iface: Stage 2 ideal AWG ready ($(format_awg_desc "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_rt" "$best_i3" "$best_i4" "$best_i5"), RTT=${base_rtt}ms, ${base_spd}kbps), applying to $iface"
-		if ! apply_awg_params_soft "$iface" "$wg_sec" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt"; then
+		log_warp_healer "$iface: Stage 2 ideal AWG ready ($(format_awg_desc "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_rt" "$best_i3" "$best_i4" "$best_i5" "$best_pad"), RTT=${base_rtt}ms, ${base_spd}kbps), applying to $iface"
+		if ! apply_awg_params_soft "$iface" "$wg_sec" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad"; then
 			improved=0
 			best_jc="$draft_jc"; best_jmin="$draft_jmin"; best_jmax="$draft_jmax"
-			best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"
+			best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"; best_pad="$draft_pad"
 		fi
 		[ "$_RUNTIME_ONLY" -eq 1 ] && rt_suffix=" (runtime only)"
 	else
@@ -4145,16 +4227,16 @@ EOF
 		# A changed profile can still be blocked minutes later (tail-drop), so confirm it after a soak
 		if [ "$improved" -eq 1 ] && [ "$STOP_REQ" -eq 0 ]; then
 			# Keep the working Stage 1 baseline right behind Stage 2 in history for fast recovery
-			save_awg_history "$iface" "${draft_jc}|${draft_jmin}|${draft_jmax}|${draft_i1}|${draft_i2}|${draft_i3}|${draft_i4}|${draft_i5}|${draft_rt}"
+			save_awg_history "$iface" "$(format_awg_tuple "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad")"
 			log_warp_healer "$iface: soaking 90s to confirm the changed AWG profile"
 			# keep the UI honest: the profile is applied, but not confirmed for another 90 s
 			write_status "$iface" "autotune" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "Stage 2: confirming the tuned profile" "$live_loss"
 			sleep_interruptible 90 || return 1
 			if ! soak_confirmed "$iface" "$section" "$check_logic"; then
 				log_warp_healer "$iface: changed AWG profile failed the 90s soak, reverting to the Stage 1 profile"
-				apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" || true
+				apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad" || true
 				if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
-					save_awg_history "$iface" "${draft_jc}|${draft_jmin}|${draft_jmax}|${draft_i1}|${draft_i2}|${draft_i3}|${draft_i4}|${draft_i5}|${draft_rt}"
+					save_awg_history "$iface" "$(format_awg_tuple "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad")"
 					# the numbers above were measured on the profile that just failed the soak
 					final_colo=$(get_trace_colo "$live_dev" 1 || true)
 					local rv_pm=""
@@ -4165,21 +4247,21 @@ EOF
 					write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active (polish reverted)${rt_suffix}" "$live_loss"
 					return 0
 				fi
-				rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" || true
+				rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad" || true
 				return 1
 			fi
 		fi
 
-		save_awg_history "$iface" "${best_jc}|${best_jmin}|${best_jmax}|${best_i1}|${best_i2}|${best_i3}|${best_i4}|${best_i5}|${best_rt}"
+		save_awg_history "$iface" "$(format_awg_tuple "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad")"
 		write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "Ideal AWG active${rt_suffix}" "$live_loss"
 		return 0
 	fi
 
 	if [ "$improved" -eq 1 ]; then
 		log_warp_healer "$iface: optimized AWG failed live verification, rolling back to Stage 1 AWG profile"
-		apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" || true
+		apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad" || true
 		if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
-			save_awg_history "$iface" "${draft_jc}|${draft_jmin}|${draft_jmax}|${draft_i1}|${draft_i2}|${draft_i3}|${draft_i4}|${draft_i5}|${draft_rt}"
+			save_awg_history "$iface" "$(format_awg_tuple "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad")"
 			final_colo=$(get_trace_colo "$live_dev" 1 || true)
 			local live_pm="" live_loss="0"
 			live_pm=$(ping_metrics_dev "$live_dev" "1.1.1.1" || true)
@@ -4192,7 +4274,7 @@ EOF
 	fi
 
 	log_warp_healer "$iface: autotuned profile failed live verification${_CHK_LAST_FAIL:+ on '$_CHK_LAST_FAIL'}, rolling back to pre-autotune profile"
-	rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" || true
+	rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad" || true
 	return 1
 }
 
@@ -4269,8 +4351,8 @@ restore_initial_awg() {
 
 	IFS= read -r line < "$bfile" || return 1
 	parse_awg_tuple "$line" || return 1
-	log_warp_healer "$iface: restoring initial AWG profile ($(format_awg_desc "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_RT" "$_T_I3" "$_T_I4" "$_T_I5"))"
-	apply_awg_params "$iface" "$wg_sec" "" "" "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT"
+	log_warp_healer "$iface: restoring initial AWG profile ($(format_awg_desc "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_RT" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_PAD"))"
+	apply_awg_params "$iface" "$wg_sec" "" "" "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT" "$_T_PAD"
 }
 
 _collect_node() {

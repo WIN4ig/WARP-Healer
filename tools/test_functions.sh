@@ -193,6 +193,7 @@ done
 case "$_SUBNETS_MSG" in *"ignored"*) ;; *) fail "invalid entries not reported: $_SUBNETS_MSG" ;; esac
 
 # --- AWG profile tuples ------------------------------------------------------
+load format_awg_tuple
 load parse_awg_tuple
 load normalize_awg_tuple
 
@@ -557,6 +558,8 @@ soft_wait_window 121 && fail "a session past 120 s must not be polished"
 if [ -d /sys/class/net/lo ]; then
 	load apply_awg_params_soft
 	load format_awg_desc
+	load format_awg_tuple
+	awg_supports_padding() { return 1; }
 	STOP_REQ=0
 	get_wg_tool() { echo awg; }
 	awg_applied_file() { echo "$T/applied"; }
@@ -699,11 +702,13 @@ rm -f "$UPDATE_CACHE_FILE"
 # --- polish mode: a different draft profile must not rekey the healthy tunnel --------------
 load run_awg_autotune
 load format_awg_desc
+load format_awg_tuple
 load parse_awg_tuple
 load split_endpoint
 load rand_u32
 load pick_word
 load rand_hex_bytes
+awg_supports_padding() { return 1; }
 backup_initial_awg_once() { :; }
 write_status() { :; }
 log_warp_healer() { :; }
@@ -965,16 +970,23 @@ load budget_window_secs
 
 # --- the running profile is what gets remembered (RT from UCI when the dump hides it) ---
 load _awg_dump_field
+load format_awg_tuple
+load parse_awg_tuple
+load normalize_awg_tuple
 load read_live_awg_tuple
 get_wg_proto() { echo amneziawg; }
 awg() { printf 'interface: wan6\n  jc: 4\n  jmin: 50\n  jmax: 100\n  i1: <b 0x01>\n'; }
 RT_UCI=""
-uci() { printf "%s" "$RT_UCI"; }
+uci() { case "$*" in *awg_random_trailers*) printf "%s" "$RT_UCI" ;; esac; }
 [ "$(read_live_awg_tuple wan6)" = "4|50|100|<b 0x01>|||||0" ] || fail "live tuple without random-trailers: $(read_live_awg_tuple wan6)"
 RT_UCI="1"
 [ "$(read_live_awg_tuple wan6)" = "4|50|100|<b 0x01>|||||1" ] || fail "random-trailers from UCI ignored: $(read_live_awg_tuple wan6)"
 awg() { printf 'interface: wan6\n  jc: 4\n  jmin: 50\n  jmax: 100\n  i1: <b 0x01>\n  random-trailers: on\n'; }
 [ "$(read_live_awg_tuple wan6)" = "4|50|100|<b 0x01>|||||1" ] || fail "random-trailers from the dump ignored"
+awg() { printf 'interface: wan6\n  jc: 4\n  jmin: 50\n  jmax: 100\n  i1: <b 0x01>\n  content padding addition: 16-128\n  random-trailers: on\n'; }
+[ "$(read_live_awg_tuple wan6)" = "4|50|100|<b 0x01>|||||1|16-128" ] || fail "AWG 3.1 padding from dump ignored: $(read_live_awg_tuple wan6)"
+[ "$(normalize_awg_tuple "4|50|100|<b 0x01>|||||1|16-128")" = "4|50|100|<b 0x01>|||||1|16-128" ] || fail "10-field AWG tuple normalize failed"
+[ "$(normalize_awg_tuple "4|50|100|<b 0x01>|||||1|0")" = "4|50|100|<b 0x01>|||||1" ] || fail "zero padding must normalize to 9 fields"
 
 # --- RFC 9001 QUIC I1 mask (Appendix A vectors) ------------------------------
 # The mask builder emits raw bytes through printf "\xHH". dash prints the escape literally
