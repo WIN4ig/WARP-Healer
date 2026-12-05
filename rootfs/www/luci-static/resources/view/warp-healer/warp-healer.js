@@ -10,6 +10,7 @@
 var pinginfo = _('Used only to verify if Internet access is available (simple ping)');
 
 return view.extend({
+	appVersion: '1.0.7',
 	pendingOp: null,
 	lastStatus: undefined,
 	lastLog: undefined,
@@ -22,6 +23,23 @@ return view.extend({
 			fs.read('/tmp/warp-healer-status.json').catch(function () { return null; }),
 			fs.read('/tmp/warp-healer-log.txt').catch(function () { return ''; })
 		]);
+	},
+
+	isNewerVersion: function (latest, current) {
+		if (!latest || !current)
+			return false;
+		var a = String(latest).replace(/^v/i, '').split(/[-+]/)[0].split('.').map(function (n) { return parseInt(n, 10) || 0; });
+		var b = String(current).replace(/^v/i, '').split(/[-+]/)[0].split('.').map(function (n) { return parseInt(n, 10) || 0; });
+		var len = Math.max(a.length, b.length);
+		for (var i = 0; i < len; i++) {
+			var av = i < a.length ? a[i] : 0;
+			var bv = i < b.length ? b[i] : 0;
+			if (av > bv)
+				return true;
+			if (av < bv)
+				return false;
+		}
+		return false;
 	},
 
 	// one human age format for every "N ago" in the card; 0 is a real age ("0s ago"), not "no data"
@@ -500,8 +518,26 @@ return view.extend({
 			E('pre', { 'style': 'margin-top:6px;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:11px;line-height:1.35;padding:8px;background:var(--background-color-medium,#eee);border-radius:4px;' }, rawLog || _('Log is empty yet.'))
 		]);
 
+		var curVer = (data && data.version) ? String(data.version) : this.appVersion;
+		var latestVer = (data && data.latest_version) ? String(data.latest_version) : '';
+		var headerNodes = [
+			E('h3', { 'style': 'margin:0;' }, _('Current WARP Status')),
+			E('span', {
+				'style': 'font-size:11px;font-weight:600;padding:2px 7px;border-radius:999px;background:var(--background-color-medium,#e5e7eb);color:var(--text-color-high,#374151);'
+			}, 'v' + curVer.replace(/^v/i, ''))
+		];
+		if (self.isNewerVersion(latestVer, curVer)) {
+			headerNodes.push(E('a', {
+				'href': 'https://github.com/WIN4ig/warp-healer/releases/latest',
+				'target': '_blank',
+				'rel': 'noopener noreferrer',
+				'title': _('Open latest release on GitHub'),
+				'style': 'font-size:11px;font-weight:600;padding:2px 9px;border-radius:999px;background:#dcfce7;color:#166534;border:1px solid #86efac;text-decoration:none;'
+			}, _('Update available: v%s').format(latestVer.replace(/^v/i, '')) + ' ↗'));
+		}
+
 		return E('div', { 'class': 'cbi-section', 'id': 'warp-healer-status-box', 'style': 'margin-bottom:16px;' }, [
-			E('h3', {}, _('Current WARP Status')),
+			E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;' }, headerNodes),
 			E('div', {}, cards),
 			logBlock
 		]);

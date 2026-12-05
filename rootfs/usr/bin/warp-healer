@@ -6,6 +6,10 @@ umask 077
 
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
+APP_VERSION="1.0.7"
+GH_LATEST_URL="https://github.com/WIN4ig/warp-healer/releases/latest"
+UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
+UPDATE_TTL_S=21600
 STATUS_FILE="/tmp/warp-healer-status.json"
 LOG_FILE="/tmp/warp-healer-log.txt"
 SUBNETS_FILE="/etc/warp-healer.subnets"
@@ -113,11 +117,15 @@ spawn_bg_run() {
 }
 
 case "$1" in
+	--version|-v)
+		printf "%s\n" "$APP_VERSION"
+		exit 0
+		;;
 	--status)
 		if [ -f "$STATUS_FILE" ]; then
 			cat "$STATUS_FILE"
 		else
-			printf '{"updated":"","updated_epoch":0,"interfaces":[]}\n'
+			printf '{"version":"%s","latest_version":"","updated":"","updated_epoch":0,"interfaces":[]}\n' "$APP_VERSION"
 		fi
 		exit 0
 		;;
@@ -778,14 +786,69 @@ get_speed_age_for_iface() {
 	printf "%s" "$(( $(date +%s) - ts ))"
 }
 
+parse_release_tag_url() {
+	local url="$1" tag=""
+	case "$url" in
+		*/releases/tag/*)
+			tag="${url##*/releases/tag/}"
+			tag="${tag%%\?*}"
+			tag="${tag%%/*}"
+			tag="${tag#v}"
+			printf "%s" "$tag" | grep -qE '^[0-9]+(\.[0-9]+)+([A-Za-z0-9._-]*)?$' && printf "%s" "$tag"
+			;;
+	esac
+}
+
+get_cached_latest_version() {
+	local ts="" ver=""
+	[ -f "$UPDATE_CACHE_FILE" ] || return 0
+	IFS='|' read -r ts ver < "$UPDATE_CACHE_FILE" 2>/dev/null || true
+	[ -n "$ver" ] && printf "%s" "$ver"
+}
+
+refresh_latest_version() {
+	local now ts="" prev_ver="" ttl eff_url tag="" dev="" iface=""
+	[ "$DRY_RUN" -eq 1 ] && return 0
+	now=$(date +%s)
+	if [ -f "$UPDATE_CACHE_FILE" ]; then
+		IFS='|' read -r ts prev_ver < "$UPDATE_CACHE_FILE" 2>/dev/null || true
+		case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+		ttl=3600
+		[ -n "$prev_ver" ] && ttl="${UPDATE_TTL_S:-21600}"
+		[ "$ts" -gt 0 ] && [ "$((now - ts))" -lt "$ttl" ] && return 0
+	fi
+	eff_url=$(curl -sIL -o /dev/null -w '%{url_effective}' --connect-timeout 3 --max-time 5 "$GH_LATEST_URL" 2>/dev/null || true)
+	tag=$(parse_release_tag_url "$eff_url")
+	if [ -z "$tag" ]; then
+		for iface in $_ACTIVE_IFACES; do
+			dev=$(resolve_dev "$iface")
+			[ -n "$dev" ] || continue
+			eff_url=$(curl -sIL -o /dev/null -w '%{url_effective}' --interface "$dev" --connect-timeout 3 --max-time 5 "$GH_LATEST_URL" 2>/dev/null || true)
+			tag=$(parse_release_tag_url "$eff_url")
+			[ -n "$tag" ] && break
+		done
+	fi
+	if [ -n "$tag" ]; then
+		printf "%s|%s\n" "$now" "$tag" > "$UPDATE_CACHE_FILE" 2>/dev/null && chmod 600 "$UPDATE_CACHE_FILE" 2>/dev/null || true
+		[ "$tag" != "$prev_ver" ] && rebuild_status_json
+	elif [ -n "$prev_ver" ]; then
+		# Keep previous known tag on transient failure and retry after 1h
+		printf "%s|%s\n" "$((now - (${UPDATE_TTL_S:-21600} - 3600)))" "$prev_ver" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+	else
+		printf "%s|\n" "$now" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+	fi
+}
+
 rebuild_status_json() {
-	local now ts first=1 f
+	local now ts first=1 f latest_ver=""
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	now=$(date +%s)
 	ts=$(date '+%Y-%m-%d %H:%M:%S')
+	latest_ver=$(get_cached_latest_version)
 
 	{
-		printf '{"updated":"%s","updated_epoch":%s,"interfaces":[' "$(json_esc "$ts")" "$now"
+		printf '{"version":"%s","latest_version":"%s","updated":"%s","updated_epoch":%s,"interfaces":[' \
+			"$(json_esc "$APP_VERSION")" "$(json_esc "$latest_ver")" "$(json_esc "$ts")" "$now"
 		for f in $(find /tmp -maxdepth 1 -type f -name 'warp-healer-iface.*.json' 2>/dev/null | sort); do
 			[ -f "$f" ] || continue
 			[ "$first" -eq 0 ] && printf ','
@@ -4917,4 +4980,5 @@ if [ "$DRY_RUN" -eq 0 ] && [ -n "$_PASS_ACTION_LIST" ]; then
 fi
 
 log_warp_healer "All interfaces processed."
+[ "$DRY_RUN" -eq 0 ] && refresh_latest_version || true
 exit 0

@@ -677,6 +677,25 @@ _MOCK_RX=10; _MOCK_DL=3500; _LAST_SPEED_KBPS=""
 speed_test_dev zzdev zzs 1.1.1.1:443 1 || fail "3500 kbps (>= 2000) should pass without flapping"
 rm -f /tmp/warp-healer-speedbase.zzs /tmp/warp-healer-speedcheck.zzs
 
+# --- version sync & GitHub latest tag parsing ------------------------------------------------
+MAKEFILE_PATH="$(dirname "$0")/../Makefile"
+JS_VIEW_PATH="$(dirname "$0")/../rootfs/www/luci-static/resources/view/warp-healer/warp-healer.js"
+if [ -f "$MAKEFILE_PATH" ] && [ -f "$JS_VIEW_PATH" ]; then
+	mk_ver=$(sed -n 's/^PKG_VERSION:=//p' "$MAKEFILE_PATH" | head -n 1)
+	sh_ver=$(sed -n 's/^APP_VERSION="\([^"]*\)"/\1/p' "$SRC" | head -n 1)
+	js_ver=$(sed -n "s/^[[:space:]]*appVersion:[[:space:]]*'\([^']*\)'.*/\1/p" "$JS_VIEW_PATH" | head -n 1)
+	[ -n "$mk_ver" ] && [ "$mk_ver" = "$sh_ver" ] && [ "$mk_ver" = "$js_ver" ] || fail "version mismatch: Makefile=$mk_ver script=$sh_ver js=$js_ver"
+fi
+load parse_release_tag_url
+load get_cached_latest_version
+[ "$(parse_release_tag_url 'https://github.com/WIN4ig/warp-healer/releases/tag/v1.0.8')" = "1.0.8" ] || fail "tag URL parse failed"
+[ "$(parse_release_tag_url 'https://github.com/WIN4ig/warp-healer/releases/tag/v1.2.0?foo=1')" = "1.2.0" ] || fail "tag URL with query failed"
+[ -z "$(parse_release_tag_url 'https://github.com/WIN4ig/warp-healer/releases')" ] || fail "non-tag URL returned tag"
+UPDATE_CACHE_FILE="$T/latest.ver"
+printf "1700000000|1.0.9\n" > "$UPDATE_CACHE_FILE"
+[ "$(get_cached_latest_version)" = "1.0.9" ] || fail "get_cached_latest_version failed"
+rm -f "$UPDATE_CACHE_FILE"
+
 # --- polish mode: a different draft profile must not rekey the healthy tunnel --------------
 load run_awg_autotune
 load format_awg_desc

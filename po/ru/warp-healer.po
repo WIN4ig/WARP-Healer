@@ -235,6 +235,12 @@ msgstr "Журнал пока пуст."
 msgid "Current WARP Status"
 msgstr "Текущее состояние WARP"
 
+msgid "Open latest release on GitHub"
+msgstr "Открыть последний релиз на GitHub"
+
+msgid "Update available: v%s"
+msgstr "Доступна новая версия: v%s"
+
 msgid "WARP-Healer"
 msgstr "WARP-Healer"
 
