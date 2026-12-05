@@ -427,6 +427,7 @@ printf "%s|endpoint\n" "$(date +%s)" > "$SWF"
 rm -f "$SWF"
 
 # --- cleanup: a leftover PSK file must go even though the daemon runs with set -f -----------
+load stop_watchdog
 load cleanup_all
 ifup() { :; }
 cleanup_probe_iface() { :; }

@@ -324,16 +324,19 @@ kill_children() {
 	return 0
 }
 
+stop_watchdog() {
+	[ -n "$WATCHDOG_PID" ] || return 0
+	# the marker goes first: killing the watchdog's sleep makes its subshell continue, and
+	# without this it would report a timeout and TERM the pass that just finished
+	rm -f "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true
+	kill_children TERM "$WATCHDOG_PID"
+	kill "$WATCHDOG_PID" 2>/dev/null || true
+	WATCHDOG_PID=""
+}
+
 cleanup_all() {
 	local had_f=0
-	[ -n "$WATCHDOG_PID" ] && {
-		# the marker goes first: killing the watchdog's sleep makes its subshell continue, and
-		# without this it would report a timeout and TERM the pass that just finished
-		rm -f "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true
-		kill_children TERM "$WATCHDOG_PID"
-		kill "$WATCHDOG_PID" 2>/dev/null || true
-		WATCHDOG_PID=""
-	}
+	stop_watchdog
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	if [ "$_CLI_DIAG" -eq 1 ]; then
 		return 0
@@ -756,16 +759,19 @@ write_status() {
 					[ "$hs_age" -lt 0 ] && hs_age=0
 				fi
 				if [ "$tool" = "awg" ]; then
-					local awg_dump i2 i3 i4 i5 extra_i=""
+					local awg_dump i2 i3 i4 i5 extra_i="" awg_fields _ifs
 					awg_dump=$("$tool" show "$iface" 2>/dev/null || true)
-					jc=$(printf "%s\n" "$awg_dump" | awk -F': ' '$1 ~ /jc$/ {print $2; exit}')
-					jmin=$(printf "%s\n" "$awg_dump" | awk -F': ' '$1 ~ /jmin$/ {print $2; exit}')
-					jmax=$(printf "%s\n" "$awg_dump" | awk -F': ' '$1 ~ /jmax$/ {print $2; exit}')
-					i1=$(printf "%s\n" "$awg_dump" | awk -F': ' '$1 ~ /i1$/ {print $2; exit}')
-					i2=$(printf "%s\n" "$awg_dump" | awk -F': ' '$1 ~ /i2$/ {print $2; exit}')
-					i3=$(printf "%s\n" "$awg_dump" | awk -F': ' '$1 ~ /i3$/ {print $2; exit}')
-					i4=$(printf "%s\n" "$awg_dump" | awk -F': ' '$1 ~ /i4$/ {print $2; exit}')
-					i5=$(printf "%s\n" "$awg_dump" | awk -F': ' '$1 ~ /i5$/ {print $2; exit}')
+					# one pass over the dump instead of eight: the fields cannot collide on '|'
+					awg_fields=$(printf "%s\n" "$awg_dump" | awk -F': ' '
+						$1 ~ /jc$/ { jc = $2 } $1 ~ /jmin$/ { jmin = $2 } $1 ~ /jmax$/ { jmax = $2 }
+						$1 ~ /i1$/ { i1 = $2 } $1 ~ /i2$/ { i2 = $2 } $1 ~ /i3$/ { i3 = $2 }
+						$1 ~ /i4$/ { i4 = $2 } $1 ~ /i5$/ { i5 = $2 }
+						END { printf "%s|%s|%s|%s|%s|%s|%s|%s", jc, jmin, jmax, i1, i2, i3, i4, i5 }')
+					_ifs=$IFS
+					IFS='|'
+					set -- $awg_fields
+					IFS=$_ifs
+					jc=$1; jmin=$2; jmax=$3; i1=$4; i2=$5; i3=$6; i4=$7; i5=$8
 					[ -z "$jc" ] && jc=$(uci -q get "network.$iface.awg_jc")
 					[ -z "$jmin" ] && jmin=$(uci -q get "network.$iface.awg_jmin")
 					[ -z "$jmax" ] && jmax=$(uci -q get "network.$iface.awg_jmax")
@@ -1193,15 +1199,17 @@ dns_cache_get() {
 	local f="/tmp/warp-healer-dns.$1" now path val
 	[ -f "$f" ] || return 1
 	now=$(date +%s)
-	# a real answer is path-independent, so the path is not needed to serve it
-	val=$(awk -F'|' -v h="$2" -v t="$3" -v now="$now" -v ttl="$DNS_TTL_S" \
+	# a real answer is path-independent, so the path is not needed to serve it; a negative
+	# marker is, and computing the path is worth it only when such a marker exists at all
+	val=$(awk -F'|' -v h="$2" -v t="$3" -v now="$now" -v ttl="$DNS_TTL_S" -v nttl="$DNS_NEG_TTL_S" \
 		'$1 == h && $2 == t && $2 != "NEG" && (now - $4) < ttl { print $3; found = 1; exit }
-		 END { exit(found ? 0 : 1) }' "$f")
-	if [ -n "$val" ]; then
+		 $1 == h && $2 == "NEG" && (now - $4) < nttl { neg = 1 }
+		 END { if (!found && neg) print "__NEG__" }' "$f")
+	[ -n "$val" ] || return 1
+	if [ "$val" != "__NEG__" ]; then
 		printf "%s" "$val"
 		return 0
 	fi
-	# only the negative marker is path-bound
 	path=$(dns_path_id "$1")
 	# shellcheck disable=SC2016
 	awk -F'|' -v h="$2" -v now="$now" -v nttl="$DNS_NEG_TTL_S" -v p="$path" \
@@ -2583,7 +2591,17 @@ apply_awg_params_soft() {
 	IFS='|' read -r oj ojmin ojmax oi1 oi2 oi3 oi4 oi5 ort < "$afile" 2>/dev/null || true
 	[ -n "$oj" ] || return 1
 	pend="/tmp/warp-healer-soft-pending.$iface"
-	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort" > "$pend" 2>/dev/null || true
+	pend_line=$(printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort")
+	printf "%s\n" "$pend_line" > "$pend" 2>/dev/null || true
+	# the daemon\'s traps cannot run after kill -9; a detached helper reverts the old profile
+	# when the pending line is still the one written here (a later apply overwrites it)
+	(
+		sleep "$left" || exit 0
+		[ -f "$pend" ] || exit 0
+		[ "$(cat "$pend" 2>/dev/null)" = "$pend_line" ] || exit 0
+		"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
+		rm -f "$pend"
+	) &
 	if ! err=$("$tool" set "$iface" ${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
 			i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5" random-trailers "$rt_flag" 2>&1); then
 		log_warp_healer "$iface: soft awg set failed ($err)"
@@ -3769,6 +3787,13 @@ process_section() {
 	_RUNTIME_ONLY=0
 	_MANUAL_REPAIR=0
 	[ "$STOP_REQ" -eq 1 ] && return 0
+
+	# the watchdog guards one pass, but a section with a tune (Stage 1 + Stage 2 + soft apply +
+	# soak) can need most of its budget; each section gets a fresh window
+	if [ "$DRY_RUN" -eq 0 ]; then
+		stop_watchdog
+		start_watchdog
+	fi
 
 	config_get iface "$section" iface
 	[ -z "$iface" ] && return 0
