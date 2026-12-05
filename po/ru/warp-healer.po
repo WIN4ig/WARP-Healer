@@ -51,10 +51,6 @@ msgstr "Переключений за 24 ч"
 msgid "Endpoint switches in the last 24 hours and when the last one happened"
 msgstr "Переключения endpoint за последние 24 часа и время последнего"
 
-
-msgid "Degraded"
-msgstr "Ухудшено"
-
 msgid "Autotune failed; only basic traffic works"
 msgstr "Автоподбор не удался; идёт только базовый трафик"
 

@@ -231,7 +231,6 @@ return view.extend({
 		var stateMap = {
 			'ok': { text: _('Working'), color: '#2b8a3e' },
 			'fallback': { text: _('Reserve WARP'), color: '#0284c7' },
-			'degraded': { text: _('Degraded'), color: '#b45309' },
 			'searching': { text: _('Searching endpoint...'), color: '#d97706' },
 			'autotune': { text: _('Tuning AWG...'), color: '#1d4ed8' },
 			'no_inet': { text: _('No base Internet'), color: '#dc2626' },

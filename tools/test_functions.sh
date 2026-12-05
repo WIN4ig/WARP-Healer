@@ -428,12 +428,16 @@ rm -f "$SWF"
 
 # --- cleanup: a leftover PSK file must go even though the daemon runs with set -f -----------
 load stop_watchdog
+load revert_soft_pendings
 load cleanup_all
 ifup() { :; }
 cleanup_probe_iface() { :; }
 release_lock() { :; }
+get_wg_tool() { return 1; }
+log_warp_healer() { :; }
 DRY_RUN=0
 _CLI_DIAG=0
+_CLI_DROP_IFACE=""
 WATCHDOG_PID=""
 _PENDING_IFUP=""
 LOG_FILE="$T/zz.log"
@@ -577,10 +581,50 @@ if [ -d /sys/class/net/lo ]; then
 	: > "$T/sets"
 	apply_awg_params_soft lo dummy 4 40 70 "<b 0x03>" "" "" "" "" 0 && fail "soft apply ran on an expiring session"
 	[ ! -s "$T/sets" ] || fail "soft apply touched the device on an expiring session"
+	# failed soft set must clean up its pending marker immediately
+	echo "$(( $(date +%s) - 5 ))" > "$T/hs"
+	awg() {
+		case "$1" in
+			show) echo "peer $(cat "$T/hs" 2>/dev/null || echo 0)" ;;
+			set) return 1 ;;
+		esac
+	}
+	apply_awg_params_soft lo dummy 4 40 70 "<b 0x04>" "" "" "" "" 0 && fail "soft apply succeeded although awg set failed"
+	[ ! -f /tmp/warp-healer-soft-pending.lo ] || { rm -f /tmp/warp-healer-soft-pending.lo; fail "failed soft apply left pending file behind"; }
 	rm -f "$T/applied" "$T/hs" "$T/sets"
 else
 	echo "WARN: /sys/class/net is missing, the soft-apply checks were skipped" >&2
 fi
+
+# --- drop queue & RAM-only registration cooldown --------------------------------------------
+load is_safe_name
+load is_valid_endpoint
+load enqueue_drop_endpoint
+load drain_drop_queue
+LOCK_DIR="$T/droplock"
+DRY_RUN=0
+cache_tmp_file_for() { echo "$T/drop.pool.$1"; }
+printf '%s\n' '1.1.1.1:2408|HEL|10|0|0' '2.2.2.2:500|ARN|20|0|0' '3.3.3.3:4500|FRA|30|0|0' > "$T/drop.pool.zzq"
+rm -f /tmp/warp-healer-drop-queue.zzq*
+enqueue_drop_endpoint zzq "1.1.1.1:2408" || fail "enqueue_drop_endpoint failed for first endpoint"
+enqueue_drop_endpoint zzq "3.3.3.3:4500" || fail "enqueue_drop_endpoint failed for second endpoint"
+[ "$(wc -l < /tmp/warp-healer-drop-queue.zzq | tr -d ' ')" = "2" ] || fail "drop queue lost an entry"
+drain_drop_queue zzq || fail "drain_drop_queue failed"
+[ ! -f /tmp/warp-healer-drop-queue.zzq ] || fail "drain_drop_queue left queue file behind"
+[ "$(wc -l < "$T/drop.pool.zzq" | tr -d ' ')" = "1" ] || fail "drop queue did not prune both endpoints"
+[ "$(cut -d'|' -f1 "$T/drop.pool.zzq")" = "2.2.2.2:500" ] || fail "drop queue removed wrong endpoint"
+
+load read_reg_cooldown
+load record_reg_failure
+REG_COOLDOWN_FILE="$T/reg.cd"
+rm -f "$REG_COOLDOWN_FILE"
+record_reg_failure
+record_reg_failure
+record_reg_failure
+[ -f "$REG_COOLDOWN_FILE" ] || fail "record_reg_failure did not write RAM cooldown"
+read_reg_cooldown
+[ "$_RC_FAILS" -eq 3 ] || fail "read_reg_cooldown expected 3 fails, got $_RC_FAILS"
+rm -f "$REG_COOLDOWN_FILE"
 
 # --- polish mode: a different draft profile must not rekey the healthy tunnel --------------
 load run_awg_autotune

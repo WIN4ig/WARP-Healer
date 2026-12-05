@@ -26,9 +26,8 @@ CF_REG_URL="https://api.devices.cloudflare.com/v0a4005/reg"
 CF_REG_UA="okhttp/3.12.1"
 CF_REG_VERSION="a-6.11-2223"
 REG_COOLDOWN_FILE="/tmp/warp-healer-reg-cooldown"
-# Only the long (>=3rd) failure stage is mirrored to flash: 1 write per outage episode
-# instead of one per failed attempt, so a reboot loop cannot hammer the API nor the NAND
-REG_COOLDOWN_PERSIST="/etc/warp-healer-reg-cooldown"
+# Legacy flash path cleaned up on startup/success so registration backoff stays in RAM only
+REG_COOLDOWN_LEGACY="/etc/warp-healer-reg-cooldown"
 STOP_REQ=0
 DRY_RUN=0
 DNS_TTL_S=300
@@ -46,6 +45,8 @@ _RAND_SEQ=0
 _SUBNETS_MSG=""
 _ROUND_ANY_HS=0
 _CLI_DIAG=0
+_CLI_DROP_IFACE=""
+_CLI_DROP_EP=""
 _PROBE_ERR=""
 
 DEFAULT_WARP_SUBNETS="8.6.112 8.34.70 8.34.146 8.35.211 8.39.125 8.39.204 8.39.214 8.47.69 162.159.192 162.159.193 162.159.195 162.159.198 162.159.199 188.114.96 188.114.97 188.114.98 188.114.99"
@@ -177,9 +178,8 @@ case "$1" in
 	--drop-endpoint)
 		is_safe_name "$2" || exit 1
 		is_valid_endpoint "$3" || exit 1
-		printf "%s\n" "$3" > "/tmp/warp-healer-drop-endpoint.$2"
-		spawn_bg_run
-		exit 0
+		_CLI_DROP_IFACE="$2"
+		_CLI_DROP_EP="$3"
 		;;
 	--diag)
 		_CLI_DIAG=1
@@ -205,7 +205,7 @@ clear_pending_action_flags() {
 		-name 'warp-healer-force-autotune.*' -o \
 		-name 'warp-healer-restore-awg.*' -o \
 		-name 'warp-healer-use-endpoint.*' -o \
-		-name 'warp-healer-drop-endpoint.*' -o \
+		-name 'warp-healer-drop-queue.*' -o \
 		-name 'warp-healer-recheck' \
 	\) -exec rm -f {} + 2>/dev/null || true
 }
@@ -218,7 +218,7 @@ has_pending_action_flags() {
 		-name 'warp-healer-force-autotune.*' -o \
 		-name 'warp-healer-restore-awg.*' -o \
 		-name 'warp-healer-use-endpoint.*' -o \
-		-name 'warp-healer-drop-endpoint.*' -o \
+		-name 'warp-healer-drop-queue.*' -o \
 		-name 'warp-healer-recheck' \
 	\) 2>/dev/null | grep -q .
 }
@@ -231,6 +231,22 @@ sleep_interruptible() {
 		i=$((i + 1))
 	done
 	return 0
+}
+
+# Queue a pool removal safely when the main lock is busy so rapid UI clicks never overwrite each other.
+enqueue_drop_endpoint() {
+	local iface="$1" ep="$2" qfile qlock tries=0
+	is_safe_name "$iface" && is_valid_endpoint "$ep" || return 1
+	qfile="/tmp/warp-healer-drop-queue.${iface}"
+	qlock="${LOCK_DIR}.dropq.${iface}"
+	while ! mkdir "$qlock" 2>/dev/null; do
+		tries=$((tries + 1))
+		[ "$tries" -ge 40 ] && break
+		[ -n "$(find "$qlock" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rm -rf "$qlock" 2>/dev/null || true
+		sleep 0.05 2>/dev/null || sleep 1
+	done
+	printf "%s\n" "$ep" >> "$qfile" 2>/dev/null && chmod 600 "$qfile" 2>/dev/null || true
+	rmdir "$qlock" 2>/dev/null || rm -rf "$qlock" 2>/dev/null || true
 }
 
 acquire_lock() {
@@ -286,6 +302,9 @@ release_lock() {
 
 if [ "$_CLI_DIAG" -eq 0 ]; then
 	if ! acquire_lock; then
+		if [ -n "$_CLI_DROP_IFACE" ]; then
+			enqueue_drop_endpoint "$_CLI_DROP_IFACE" "$_CLI_DROP_EP"
+		fi
 		exit 0
 	fi
 fi
@@ -334,11 +353,34 @@ stop_watchdog() {
 	WATCHDOG_PID=""
 }
 
+# Defined before cleanup_all() because trap EXIT can fire on any early exit.
+# Reverts unconfirmed soft-apply params left by an interrupted pass.
+revert_soft_pendings() {
+	local f iface tool p pmin pmax pi1 pi2 pi3 pi4 pi5 prt
+	for f in $(find /tmp -maxdepth 1 -type f -name 'warp-healer-soft-pending.*' 2>/dev/null); do
+		iface=${f##*.}
+		[ -d "/sys/class/net/$iface" ] || { rm -f "$f"; continue; }
+		tool=$(get_wg_tool "$iface") || { rm -f "$f"; continue; }
+		IFS='|' read -r p pmin pmax pi1 pi2 pi3 pi4 pi5 prt < "$f" 2>/dev/null || true
+		[ -n "$p" ] || { rm -f "$f"; continue; }
+		"$tool" set "$iface" jc "$p" jmin "$pmin" jmax "$pmax" i1 "$pi1" i2 "$pi2" i3 "$pi3" i4 "$pi4" i5 "$pi5" random-trailers "$([ "$prt" = "1" ] && echo on || echo off)" 2>/dev/null || true
+		rm -f "$f"
+		log_warp_healer "$iface: rolled back an unconfirmed profile left by an interrupted pass"
+	done
+}
+
 cleanup_all() {
 	local had_f=0
 	stop_watchdog
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	if [ "$_CLI_DIAG" -eq 1 ]; then
+		return 0
+	fi
+	if [ -n "$_CLI_DROP_IFACE" ]; then
+		if [ "$LOCK_MODE" = "dir" ]; then
+			rm -f /tmp/warp-healer.good.tmp /tmp/warp-healer.good.tmp.sorted /tmp/warp-healer.good.sort "${STATUS_FILE}.tmp"
+			release_lock
+		fi
 		return 0
 	fi
 	if [ -n "$_PENDING_IFUP" ]; then
@@ -569,6 +611,36 @@ sort_good_pool_file() {
 	}' "$in_f" > "$out_f"
 }
 
+drain_drop_queue() {
+	local iface="$1" qfile qlock batch cfile tmpf tries=0
+	[ "$DRY_RUN" -eq 1 ] && return 0
+	qfile="/tmp/warp-healer-drop-queue.${iface}"
+	[ -f "$qfile" ] || return 0
+	qlock="${LOCK_DIR}.dropq.${iface}"
+	while ! mkdir "$qlock" 2>/dev/null; do
+		tries=$((tries + 1))
+		[ "$tries" -ge 40 ] && break
+		[ -n "$(find "$qlock" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rm -rf "$qlock" 2>/dev/null || true
+		sleep 0.05 2>/dev/null || sleep 1
+	done
+	batch="${qfile}.proc.$$"
+	mv -f "$qfile" "$batch" 2>/dev/null || batch=""
+	rmdir "$qlock" 2>/dev/null || rm -rf "$qlock" 2>/dev/null || true
+	[ -n "$batch" ] && [ -f "$batch" ] || return 0
+	cfile=$(cache_tmp_file_for "$iface")
+	if [ -s "$batch" ] && [ -f "$cfile" ]; then
+		tmpf="/tmp/warp-healer.good.tmp"
+		awk -F'|' 'NR==FNR{ if ($1 != "") drop[$1]=1; next } $1 != "" && !($1 in drop)' "$batch" "$cfile" > "$tmpf"
+		if ! cmp -s "$tmpf" "$cfile"; then
+			mv -f "$tmpf" "$cfile"
+			chmod 600 "$cfile" 2>/dev/null || true
+		else
+			rm -f "$tmpf"
+		fi
+	fi
+	rm -f "$batch"
+}
+
 init_iface_cache() {
 	local iface="$1" tfile legacy_ffile tmp_sort="/tmp/warp-healer.good.sort"
 	tfile=$(cache_tmp_file_for "$iface")
@@ -580,6 +652,7 @@ init_iface_cache() {
 			rm -f "$legacy_ffile"
 		fi
 	fi
+	drain_drop_queue "$iface"
 	if [ -s "$tfile" ] && sort_good_pool_file "$tfile" "$tmp_sort" 8; then
 		if ! cmp -s "$tmp_sort" "$tfile"; then
 			mv -f "$tmp_sort" "$tfile"
@@ -2007,22 +2080,16 @@ read_probe_acct_file() {
 	return 0
 }
 
-# Cooldown deadline across both stores (RAM wins only if it is later)
+# Registration backoff lives strictly in RAM so fixing upstream issues + reboot recovers immediately.
 read_reg_cooldown() {
-	local f u n
+	local u n
 	_RC_UNTIL=0; _RC_FAILS=0
-	for f in "$REG_COOLDOWN_FILE" "$REG_COOLDOWN_PERSIST"; do
-		[ -f "$f" ] || continue
-		# a router without an RTC starts at the epoch; the flash cooldown would look like forever
-		if [ "$f" = "$REG_COOLDOWN_PERSIST" ] && [ "$(date +%s)" -lt 1577836800 ]; then
-			continue
-		fi
-		IFS='|' read -r u n < "$f" 2>/dev/null || true
-		case "$u" in ''|*[!0-9]*) u=0 ;; esac
-		case "$n" in ''|*[!0-9]*) n=0 ;; esac
-		[ "$u" -gt "$_RC_UNTIL" ] && _RC_UNTIL="$u"
-		[ "$n" -gt "$_RC_FAILS" ] && _RC_FAILS="$n"
-	done
+	[ -f "$REG_COOLDOWN_FILE" ] || return 0
+	IFS='|' read -r u n < "$REG_COOLDOWN_FILE" 2>/dev/null || true
+	case "$u" in ''|*[!0-9]*) u=0 ;; esac
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	_RC_UNTIL="$u"
+	_RC_FAILS="$n"
 }
 
 record_reg_failure() {
@@ -2038,7 +2105,6 @@ record_reg_failure() {
 		cd_until=$((now + 1800))
 	fi
 	printf "%s|%s\n" "$cd_until" "$_RC_FAILS" > "$REG_COOLDOWN_FILE"
-	[ "$_RC_FAILS" -eq 3 ] && printf "%s|%s\n" "$cd_until" "$_RC_FAILS" > "$REG_COOLDOWN_PERSIST"
 }
 
 ensure_probe_account() {
@@ -2157,7 +2223,7 @@ PROBE_V6=$v6
 EOF
 	chmod 600 "${PROBE_ACCT}.tmp"
 	mv -f "${PROBE_ACCT}.tmp" "$PROBE_ACCT"
-	rm -f "$REG_COOLDOWN_FILE" "$REG_COOLDOWN_PERSIST"
+	rm -f "$REG_COOLDOWN_FILE" "$REG_COOLDOWN_LEGACY"
 	log_warp_healer "WARP probe account registered (via $reg_path)"
 
 	read_probe_acct_file "$PROBE_ACCT"
@@ -2544,23 +2610,6 @@ apply_awg_params() {
 	return 0
 }
 
-# A pass killed inside the soft-apply window leaves the live interface with unconfirmed
-# params while the config still has the old ones. The old params are parked in a file and put
-# back by cleanup_all (TERM, watchdog) or at the start of the next run (kill -9).
-revert_soft_pendings() {
-	local f iface tool p pmin pmax pi1 pi2 pi3 pi4 pi5 prt
-	for f in $(find /tmp -maxdepth 1 -type f -name 'warp-healer-soft-pending.*' 2>/dev/null); do
-		iface=${f##*.}
-		[ -d "/sys/class/net/$iface" ] || { rm -f "$f"; continue; }
-		tool=$(get_wg_tool "$iface") || { rm -f "$f"; continue; }
-		IFS='|' read -r p pmin pmax pi1 pi2 pi3 pi4 pi5 prt < "$f" 2>/dev/null || true
-		[ -n "$p" ] || { rm -f "$f"; continue; }
-		"$tool" set "$iface" jc "$p" jmin "$pmin" jmax "$pmax" i1 "$pi1" i2 "$pi2" i3 "$pi3" i4 "$pi4" i5 "$pi5" random-trailers "$([ "$prt" = "1" ] && echo on || echo off)" 2>/dev/null || true
-		rm -f "$f"
-		log_warp_healer "$iface: rolled back an unconfirmed profile left by an interrupted pass"
-	done
-}
-
 # How long a soft apply may wait for the natural rekey: the session dies 180 s after its last
 # handshake, so anything past 175 s is unsafe. $1 = seconds since that handshake.
 soft_wait_window() {
@@ -2577,7 +2626,7 @@ soft_wait_window() {
 # never taken down on purpose.
 apply_awg_params_soft() {
 	local iface="$1" wg_sec="$2" jc="$3" jmin="$4" jmax="$5" i1="$6" i2="$7" i3="$8" i4="$9" i5="${10}" rt="${11}"
-	local rt_flag="off" hs0 hs now left afile pend oj="" ojmin="" ojmax="" oi1="" oi2="" oi3="" oi4="" oi5="" ort="" err deadline tool _fld _v
+	local rt_flag="off" hs0 hs now left afile pend pend_line oj="" ojmin="" ojmax="" oi1="" oi2="" oi3="" oi4="" oi5="" ort="" err deadline tool _fld _v soft_pid=""
 	[ "$rt" = "1" ] && rt_flag="on"
 	[ -d "/sys/class/net/$iface" ] || return 1
 	tool=$(get_wg_tool "$iface") || return 1
@@ -2593,17 +2642,25 @@ apply_awg_params_soft() {
 	pend="/tmp/warp-healer-soft-pending.$iface"
 	pend_line=$(printf "%s|%s|%s|%s|%s|%s|%s|%s|%s" "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort")
 	printf "%s\n" "$pend_line" > "$pend" 2>/dev/null || true
-	# the daemon\'s traps cannot run after kill -9; a detached helper reverts the old profile
-	# when the pending line is still the one written here (a later apply overwrites it)
+	# the daemon's traps cannot run after kill -9; a detached helper reverts the old profile
+	# when the pending line is still the one written here (a later apply overwrites it).
+	# Normal exit kills the helper + its sleep immediately so nothing lingers up to 150 s.
 	(
-		sleep "$left" || exit 0
+		spid=""
+		trap 'kill "$spid" 2>/dev/null || true; exit 0' TERM
+		sleep "$left" &
+		spid=$!
+		wait "$spid" 2>/dev/null || exit 0
 		[ -f "$pend" ] || exit 0
 		[ "$(cat "$pend" 2>/dev/null)" = "$pend_line" ] || exit 0
 		"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
 		rm -f "$pend"
 	) &
+	soft_pid=$!
 	if ! err=$("$tool" set "$iface" ${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
 			i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5" random-trailers "$rt_flag" 2>&1); then
+		rm -f "$pend"
+		[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
 		log_warp_healer "$iface: soft awg set failed ($err)"
 		return 1
 	fi
@@ -2629,6 +2686,7 @@ apply_awg_params_soft() {
 				chmod 600 "$afile" 2>/dev/null || true
 			fi
 			rm -f "$pend"
+			[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
 			log_warp_healer "$iface: polish applied without a rekey ($(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5")), the next handshake confirmed it"
 			return 0
 		fi
@@ -2636,6 +2694,7 @@ apply_awg_params_soft() {
 	done
 	"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
 	rm -f "$pend"
+	[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
 	log_warp_healer "$iface: polish did not handshake in ${left}s, the old profile is back"
 	return 1
 }
@@ -3778,7 +3837,7 @@ process_section() {
 	local fail_file fail_count=0 cd_file cd_until=0 cd_fails=0 bo_file bo_until=0 bo_fails=0 now sleep_sec
 	local best_cand_ep="" best_cand_colo="" best_cand_rtt=9999 best_cand_spd=0 best_score=99999 bonus_left=0
 	local f_tr_iface f_sw_iface f_sw_all f_swn_iface f_swn_all f_at_iface f_at_all f_rst_iface
-	local f_use_iface="" f_drop_iface="" use_ep="" use_h="" use_p="" drop_ep="" dry_res="" dry_colo="" dry_rtt=""
+	local f_use_iface="" use_ep="" use_h="" use_p="" dry_res="" dry_colo="" dry_rtt=""
 	local is_manual_trigger=0 is_manual_action=0 switch_node_only=0 excluded_colo=""
 	local fb_basic=0 fb_switched=0 fb_rt_msg=""
 	local _SWITCH_REASON=""
@@ -3874,13 +3933,17 @@ process_section() {
 	f_rst_iface="/tmp/warp-healer-restore-awg.${iface}"
 	f_polish="/tmp/warp-healer-polish.${iface}"
 	f_use_iface="/tmp/warp-healer-use-endpoint.${iface}"
-	f_drop_iface="/tmp/warp-healer-drop-endpoint.${iface}"
+
+	if [ -f "/tmp/warp-healer-drop-queue.${iface}" ]; then
+		drain_drop_queue "$iface"
+		refresh_status_pool_json "$iface"
+	fi
 
 	if [ "$_PASS_HAS_ALL_TR" -eq 1 ] || [ -f "$f_tr_iface" ]; then
 		is_manual_trigger=1
 		rm -f "$f_tr_iface"
 	fi
-	if [ -f "$f_sw_iface" ] || [ -f "$f_sw_all" ] || [ -f "$f_swn_iface" ] || [ -f "$f_swn_all" ] || [ -f "$f_at_iface" ] || [ -f "$f_at_all" ] || [ -f "$f_rst_iface" ] || [ -f "$f_use_iface" ] || [ -f "$f_drop_iface" ]; then
+	if [ -f "$f_sw_iface" ] || [ -f "$f_sw_all" ] || [ -f "$f_swn_iface" ] || [ -f "$f_swn_all" ] || [ -f "$f_at_iface" ] || [ -f "$f_at_all" ] || [ -f "$f_rst_iface" ] || [ -f "$f_use_iface" ]; then
 		is_manual_action=1
 	fi
 
@@ -3997,7 +4060,7 @@ process_section() {
 				write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Last verified state restored" "$at_loss"
 				return 0
 			elif [ -n "$cur_colo" ]; then
-				write_status "$iface" "degraded" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Autotune failed; only basic traffic works${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$at_loss"
+				write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Autotune failed; only basic traffic works${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$at_loss"
 				return 0
 			fi
 			write_status "$iface" "error" "$cur_ep" "" "" "" "AWG autotune failed"
@@ -4005,17 +4068,6 @@ process_section() {
 		else
 			log_warp_healer "$iface: AWG tuning is only available for AmneziaWG"
 		fi
-	fi
-
-	if [ -f "$f_drop_iface" ]; then
-		IFS= read -r drop_ep < "$f_drop_iface" 2>/dev/null || true
-		rm -f "$f_drop_iface"
-		if [ -n "$drop_ep" ]; then
-			remove_cached_endpoint "$iface" "$drop_ep"
-			refresh_status_pool_json "$iface"
-			log_warp_healer "$iface: dropped endpoint $drop_ep from RAM pool"
-		fi
-		return 0
 	fi
 
 	if [ -f "$f_use_iface" ]; then
@@ -4046,7 +4098,7 @@ process_section() {
 				write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Manual endpoint switch failed; kept current${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$ue_loss"
 				return 0
 			elif [ -n "$cur_colo" ]; then
-				write_status "$iface" "degraded" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Manual endpoint switch failed; kept current${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$ue_loss"
+				write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Manual endpoint switch failed; kept current${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$ue_loss"
 				return 0
 			fi
 			write_status "$iface" "error" "$cur_ep" "" "" "" "Manual endpoint switch failed"
@@ -4663,6 +4715,16 @@ if [ "$_CLI_DIAG" -eq 1 ]; then
 	exit 0
 fi
 
+if [ -n "$_CLI_DROP_IFACE" ]; then
+	enqueue_drop_endpoint "$_CLI_DROP_IFACE" "$_CLI_DROP_EP"
+	init_iface_cache "$_CLI_DROP_IFACE"
+	refresh_status_pool_json "$_CLI_DROP_IFACE"
+	log_warp_healer "$_CLI_DROP_IFACE: dropped endpoint $_CLI_DROP_EP from RAM pool"
+	exit 0
+fi
+
+rm -f "$REG_COOLDOWN_LEGACY" 2>/dev/null || true
+
 config_foreach _collect_iface interface
 if [ "$DRY_RUN" -eq 0 ]; then
 	revert_soft_pendings
@@ -4694,8 +4756,7 @@ while [ "$pass" -lt 2 ] || { [ "$pass" -eq 2 ] && [ -f /tmp/warp-healer-recheck 
 			-name 'warp-healer-force-switch-node.*' -o \
 			-name 'warp-healer-force-autotune.*' -o \
 			-name 'warp-healer-restore-awg.*' -o \
-			-name 'warp-healer-use-endpoint.*' -o \
-			-name 'warp-healer-drop-endpoint.*' \
+			-name 'warp-healer-use-endpoint.*' \
 		\) 2>/dev/null || true)
 		_PASS_HAS_ALL_ACT=0
 		if [ -f "/tmp/warp-healer-trigger.__ALL__" ] || [ -f "/tmp/warp-healer-force-switch.__ALL__" ] || [ -f "/tmp/warp-healer-force-switch-node.__ALL__" ] || [ -f "/tmp/warp-healer-force-autotune.__ALL__" ]; then
