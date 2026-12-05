@@ -535,6 +535,45 @@ fi
 wait "$ep_pid" 2>/dev/null || true
 [ -f "$T/eval.done" ] || fail "eval_awg_profile died without returning on a damped colo"
 
+# --- the soft polish: no rekey, the next natural handshake proves the profile ---------------
+load soft_wait_window
+[ "$(soft_wait_window 0)" = "150" ] || fail "fresh session: wrong wait window"
+[ "$(soft_wait_window 60)" = "115" ] || fail "60 s into the session: wrong wait window"
+[ "$(soft_wait_window 120)" = "55" ] || fail "120 s into the session: wrong wait window"
+soft_wait_window 121 && fail "a session past 120 s must not be polished"
+
+if [ -d /sys/class/net/lo ]; then
+	load apply_awg_params_soft
+	load format_awg_desc
+	STOP_REQ=0
+	get_wg_tool() { echo awg; }
+	awg_applied_file() { echo "$T/applied"; }
+	network_has_pending_changes() { return 1; }
+	uci() { :; }
+	log_warp_healer() { :; }
+	# the mock state lives in files: a $(...) subshell would lose shell variables
+	awg() {
+		case "$1" in
+			show) echo "peer $(cat "$T/hs" 2>/dev/null || echo 0)" ;;
+			set) echo "$*" >> "$T/sets"; echo "$(( $(cat "$T/hs" 2>/dev/null || echo 0) + 1 ))" > "$T/hs" ;;
+		esac
+	}
+	printf "8|300|900|<b 0x01>|||||0\n" > "$T/applied"
+	echo "$(( $(date +%s) - 5 ))" > "$T/hs"
+	: > "$T/sets"
+	apply_awg_params_soft lo dummy 6 40 120 "<b 0x02>" "" "" "" "" 0 || fail "soft apply failed on a fresh session"
+	grep -q '^6|40|120|<b 0x02>' "$T/applied" || fail "soft apply did not record the polished profile"
+	[ "$(wc -l < "$T/sets" | tr -d ' ')" -eq 1 ] || fail "soft apply touched the device more than once"
+	# a session that is already too old must be left alone
+	echo "$(( $(date +%s) - 130 ))" > "$T/hs"
+	: > "$T/sets"
+	apply_awg_params_soft lo dummy 4 40 70 "<b 0x03>" "" "" "" "" 0 && fail "soft apply ran on an expiring session"
+	[ ! -s "$T/sets" ] || fail "soft apply touched the device on an expiring session"
+	rm -f "$T/applied" "$T/hs" "$T/sets"
+else
+	echo "WARN: /sys/class/net is missing, the soft-apply checks were skipped" >&2
+fi
+
 # --- kill_children: the daemon runs with set -f, so a plain /proc glob would kill nobody ----
 load kill_children
 if [ -d /proc ]; then

@@ -2464,6 +2464,71 @@ apply_awg_params() {
 	return 0
 }
 
+# How long a soft apply may wait for the natural rekey: the session dies 180 s after its last
+# handshake, so anything past 175 s is unsafe. $1 = seconds since that handshake.
+soft_wait_window() {
+	local age="${1:-0}"
+	[ "$age" -le 120 ] || return 1
+	local left=$((175 - age))
+	[ "$left" -gt 150 ] && left=150
+	echo "$left"
+}
+
+# Apply a polished profile without touching the peer: the established session keeps its keys,
+# the device takes the new handshake obfuscation at once, and the next natural rekey (<= 2 min)
+# proves it. A failure puts the old params back before the session can expire, so the tunnel is
+# never taken down on purpose.
+apply_awg_params_soft() {
+	local iface="$1" wg_sec="$2" jc="$3" jmin="$4" jmax="$5" i1="$6" i2="$7" i3="$8" i4="$9" i5="${10}" rt="${11}"
+	local rt_flag="off" hs0 hs now left afile oj="" ojmin="" ojmax="" oi1="" oi2="" oi3="" oi4="" oi5="" ort="" err deadline tool _fld _v
+	[ "$rt" = "1" ] && rt_flag="on"
+	[ -d "/sys/class/net/$iface" ] || return 1
+	tool=$(get_wg_tool "$iface") || return 1
+	hs0=$("$tool" show "$iface" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+	case "$hs0" in ''|*[!0-9]*) hs0=0 ;; esac
+	[ "$hs0" -gt 0 ] || return 1
+	now=$(date +%s)
+	left=$(soft_wait_window $((now - hs0))) || return 1
+	afile=$(awg_applied_file "$iface")
+	[ -f "$afile" ] || return 1
+	IFS='|' read -r oj ojmin ojmax oi1 oi2 oi3 oi4 oi5 ort < "$afile" 2>/dev/null || true
+	[ -n "$oj" ] || return 1
+	if ! err=$("$tool" set "$iface" ${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
+			i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5" random-trailers "$rt_flag" 2>&1); then
+		log_warp_healer "$iface: soft awg set failed ($err)"
+		return 1
+	fi
+	deadline=$(( $(date +%s) + left ))
+	while [ "$(date +%s)" -lt "$deadline" ]; do
+		[ "$STOP_REQ" -eq 1 ] && break
+		hs=$("$tool" show "$iface" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+		if [ -n "$hs" ] && [ "$hs" -gt "$hs0" ] 2>/dev/null; then
+			if network_has_pending_changes; then
+				_RUNTIME_ONLY=1
+			else
+				for _fld in jc jmin jmax i1 i2 i3 i4 i5; do
+					eval "_v=\${$_fld}"
+					if [ -n "$_v" ]; then
+						uci -q set "network.$iface.awg_$_fld=$_v"
+					else
+						uci -q delete "network.$iface.awg_$_fld"
+					fi
+				done
+				if [ "$rt" = "1" ]; then uci -q set "network.$iface.awg_random_trailers=1"; else uci -q delete "network.$iface.awg_random_trailers"; fi
+				uci commit network
+				printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" > "$afile"
+				chmod 600 "$afile" 2>/dev/null || true
+			fi
+			log_warp_healer "$iface: polish applied without a rekey ($(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5")), the next handshake confirmed it"
+			return 0
+		fi
+		sleep 3
+	done
+	"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
+	log_warp_healer "$iface: polish did not handshake in ${left}s, the old profile is back"
+	return 1
+}
+
 verify_live_after_switch() {
 	local iface="$1" section="$2" check_logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" ep_host="$7" ep_port="$8"
 	local dev try_rehash=0 cur_colo rtt spd nrc ep_fmt st="ok" msg="Switched & verified OK"
@@ -2509,7 +2574,7 @@ verify_live_after_switch() {
 			spd="${_LAST_SPEED_KBPS:-}"
 			[ -z "$spd" ] && spd=$(speed_kbps_dev "$dev" || true)
 			record_switch "$iface" "$_SWITCH_REASON" "$ep_fmt"
-			[ "$polish_on_switch" = "1" ] && : > "/tmp/warp-healer-polish.$iface"
+			: > "/tmp/warp-healer-polish.$iface"
 			save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
 			mark_verified "$iface" "$ep_fmt" "$cur_colo"
 			if [ "$_RUNTIME_ONLY" -eq 1 ]; then
@@ -2532,7 +2597,7 @@ verify_live_after_switch() {
 				spd="${_LAST_SPEED_KBPS:-}"
 				[ -z "$spd" ] && spd=$(speed_kbps_dev "$dev" || true)
 				record_switch "$iface" "$_SWITCH_REASON" "$ep_fmt"
-				[ "$polish_on_switch" = "1" ] && : > "/tmp/warp-healer-polish.$iface"
+				: > "/tmp/warp-healer-polish.$iface"
 				save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
 				mark_verified "$iface" "$ep_fmt" "$cur_colo"
 				if [ "$_RUNTIME_ONLY" -eq 1 ]; then
@@ -3368,7 +3433,11 @@ EOF
 
 	if [ "$improved" -eq 1 ]; then
 		log_warp_healer "$iface: Stage 2 ideal AWG ready ($(format_awg_desc "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_rt" "$best_i3" "$best_i4" "$best_i5"), RTT=${base_rtt}ms, ${base_spd}kbps), applying to $iface"
-		apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" || improved=0
+		if ! apply_awg_params_soft "$iface" "$wg_sec" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt"; then
+			improved=0
+			best_jc="$draft_jc"; best_jmin="$draft_jmin"; best_jmax="$draft_jmax"
+			best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"
+		fi
 		[ "$_RUNTIME_ONLY" -eq 1 ] && rt_suffix=" (runtime only)"
 	else
 		log_warp_healer "$iface: Stage 2 confirmed AWG profile is already minimal/optimal (RTT=${base_rtt}ms, ${base_spd}kbps)"
@@ -3567,7 +3636,7 @@ cleanup_stale_iface_status() {
 
 process_section() {
 	local section="$1"
-	local iface check_logic attempts port_mode node_mode nodes awg_autotune polish_on_switch
+	local iface check_logic attempts port_mode node_mode nodes awg_autotune
 	local wg_sec tool proto dev cur_colo="" cur_ep="" prev_ep="" cur_rtt="" cur_spd="" live_basic_ok=0 need_search=0
 	local round_max attempt ep_host ep_port ep_fmt probe_colo nrc consec_no_hs=0
 	local fb_ep="" fb_colo="" fb_node_ok=0 round=0 max_rounds=1
@@ -3601,7 +3670,6 @@ process_section() {
 	config_get port_mode "$section" port_mode primary
 	config_get node_mode "$section" node_mode disabled
 	config_get awg_autotune "$section" awg_autotune 2
-	config_get polish_on_switch "$section" awg_polish_on_switch 0
 
 	case "$check_logic" in
 		all|any) ;;
@@ -3618,10 +3686,6 @@ process_section() {
 	case "$awg_autotune" in
 		0|1|2) ;;
 		*) [ "${_PASS_NUM:-1}" -eq 1 ] && log_warp_healer "$iface: invalid awg_autotune '$awg_autotune', fallback to 2"; awg_autotune="2" ;;
-	esac
-	case "$polish_on_switch" in
-		0|1) ;;
-		*) [ "${_PASS_NUM:-1}" -eq 1 ] && log_warp_healer "$iface: invalid awg_polish_on_switch '$polish_on_switch', fallback to 0"; polish_on_switch="0" ;;
 	esac
 	_NODES_ACC=""
 	config_list_foreach "$section" nodes _collect_node
@@ -3678,12 +3742,12 @@ process_section() {
 		is_manual_action=1
 	fi
 
-	if [ "$polish_on_switch" = "1" ] && [ "$awg_autotune" != "0" ] && [ "$is_manual_action" -eq 0 ] && [ "$is_manual_trigger" -eq 0 ] && [ -f "$f_polish" ]; then
+	if [ "$awg_autotune" != "0" ] && [ "$is_manual_action" -eq 0 ] && [ "$is_manual_trigger" -eq 0 ] && [ -f "$f_polish" ]; then
 		# applying is the disruptive part: the tune probes on the probe iface, then rekeys the
 		# live tunnel once. Kept to a quiet pass with the cooldown and the soak in place.
 		rm -f "$f_polish"
 		if [ "$proto" = "amneziawg" ] && check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
-			log_warp_healer "$iface: applying the AWG polish after the switch (the tunnel is rekeyed)"
+			log_warp_healer "$iface: applying the AWG polish after the switch (no rekey, the next handshake confirms it)"
 			if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file" 1; then
 				rm -f "$fail_file" "$cd_file" "$bo_file"
 				return 0

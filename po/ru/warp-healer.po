@@ -445,9 +445,3 @@ msgstr "Расширенные настройки"
 
 msgid "Rarely needed: base Internet check, latency thresholds, logging. Everything else is editable in UCI only."
 msgstr "Нужно редко: проверка базового Интернета, пороги задержки, журнал. Остальное настраивается только через UCI."
-
-msgid "Polish AWG after a switch"
-msgstr "Полировать AWG после переключения"
-
-msgid "Apply a found improvement right after the tunnel switches. Applying it rekeys the tunnel, so the connection is interrupted for a moment."
-msgstr "Применять найденное улучшение сразу после переключения. Применение перекеивает туннель, соединение на мгновение прервётся."
