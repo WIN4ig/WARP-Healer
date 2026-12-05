@@ -629,6 +629,25 @@ run_awg_autotune zz zzsect all primary disabled "" zzwg 1 "9.9.9.9:443" || RC=$?
 _POLISH_ONLY=0
 rm -f /tmp/warp-healer-awg-cands "$T/hist"
 
+# --- the probe config cache must not freeze an empty profile --------------------------------
+load _load_probe_static
+load _awg_dump_field
+uci() { return 1; }
+_PSC_IFACE=""
+_load_probe_static zz "" && fail "the cache accepted a profile with no source at all"
+[ -z "$_PSC_IFACE" ] || fail "the cache froze an empty profile for the whole pass"
+D1="  s1: 5
+  h1: 7"
+_load_probe_static zz "$D1" || fail "the cache failed although the live dump has values"
+[ "$_PSC_S1" = "5" ] || fail "s1 was not read from the dump (got '$_PSC_S1')"
+[ "$_PSC_H1" = "7" ] || fail "h1 was not read from the dump (got '$_PSC_H1')"
+[ "$_PSC_IFACE" = "zz" ] || fail "a complete profile was not cached"
+# a second interface in the same pass must not inherit the first one's values
+D2="  s1: 6"
+_load_probe_static zz2 "$D2" || fail "the cache failed for a second interface"
+[ "$_PSC_S1" = "6" ] || fail "the second interface reused the first cache"
+_PSC_IFACE=""
+
 # --- the lock: a stale lock and concurrent starters must yield exactly one owner -----------
 # Each starter runs in its own process whose cmdline names the script, as the daemon's does:
 # a shared $$ would make the PID-reuse check judge the live owner stale.

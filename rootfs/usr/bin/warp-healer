@@ -2136,16 +2136,16 @@ _awg_dump_field() {
 
 _PSC_IFACE=""
 _load_probe_static() {
-	local iface="$1" dump="$2"
+	local iface="$1" dump="$2" need_dump=0
 	[ "$_PSC_IFACE" = "$iface" ] && return 0
-	_PSC_S1=$(uci -q get "network.$iface.awg_s1"); [ -z "$_PSC_S1" ] && _PSC_S1=$(_awg_dump_field "$dump" "s1")
-	_PSC_S2=$(uci -q get "network.$iface.awg_s2"); [ -z "$_PSC_S2" ] && _PSC_S2=$(_awg_dump_field "$dump" "s2")
-	_PSC_S3=$(uci -q get "network.$iface.awg_s3"); [ -z "$_PSC_S3" ] && _PSC_S3=$(_awg_dump_field "$dump" "s3")
-	_PSC_S4=$(uci -q get "network.$iface.awg_s4"); [ -z "$_PSC_S4" ] && _PSC_S4=$(_awg_dump_field "$dump" "s4")
-	_PSC_H1=$(uci -q get "network.$iface.awg_h1"); [ -z "$_PSC_H1" ] && _PSC_H1=$(_awg_dump_field "$dump" "h1")
-	_PSC_H2=$(uci -q get "network.$iface.awg_h2"); [ -z "$_PSC_H2" ] && _PSC_H2=$(_awg_dump_field "$dump" "h2")
-	_PSC_H3=$(uci -q get "network.$iface.awg_h3"); [ -z "$_PSC_H3" ] && _PSC_H3=$(_awg_dump_field "$dump" "h3")
-	_PSC_H4=$(uci -q get "network.$iface.awg_h4"); [ -z "$_PSC_H4" ] && _PSC_H4=$(_awg_dump_field "$dump" "h4")
+	_PSC_S1=$(uci -q get "network.$iface.awg_s1"); [ -z "$_PSC_S1" ] && { need_dump=1; _PSC_S1=$(_awg_dump_field "$dump" "s1"); }
+	_PSC_S2=$(uci -q get "network.$iface.awg_s2"); [ -z "$_PSC_S2" ] && { need_dump=1; _PSC_S2=$(_awg_dump_field "$dump" "s2"); }
+	_PSC_S3=$(uci -q get "network.$iface.awg_s3"); [ -z "$_PSC_S3" ] && { need_dump=1; _PSC_S3=$(_awg_dump_field "$dump" "s3"); }
+	_PSC_S4=$(uci -q get "network.$iface.awg_s4"); [ -z "$_PSC_S4" ] && { need_dump=1; _PSC_S4=$(_awg_dump_field "$dump" "s4"); }
+	_PSC_H1=$(uci -q get "network.$iface.awg_h1"); [ -z "$_PSC_H1" ] && { need_dump=1; _PSC_H1=$(_awg_dump_field "$dump" "h1"); }
+	_PSC_H2=$(uci -q get "network.$iface.awg_h2"); [ -z "$_PSC_H2" ] && { need_dump=1; _PSC_H2=$(_awg_dump_field "$dump" "h2"); }
+	_PSC_H3=$(uci -q get "network.$iface.awg_h3"); [ -z "$_PSC_H3" ] && { need_dump=1; _PSC_H3=$(_awg_dump_field "$dump" "h3"); }
+	_PSC_H4=$(uci -q get "network.$iface.awg_h4"); [ -z "$_PSC_H4" ] && { need_dump=1; _PSC_H4=$(_awg_dump_field "$dump" "h4"); }
 	_PSC_PAD=$(uci -q get "network.$iface.awg_content_padding_addition")
 	_PSC_REKEY_AFTER=$(uci -q get "network.$iface.awg_rekey_after_time")
 	_PSC_REKEY_TO=$(uci -q get "network.$iface.awg_rekey_timeout")
@@ -2153,6 +2153,14 @@ _load_probe_static() {
 	_PSC_KA_TO=$(uci -q get "network.$iface.awg_keepalive_timeout")
 	_PSC_MAX_HS=$(uci -q get "network.$iface.awg_max_handshake_attempts")
 	_PSC_DCOOKIES=$(uci -q get "network.$iface.awg_disable_cookies")
+	_PSC_FWMARK=$(uci -q get "network.$iface.fwmark")
+	[ -z "$_PSC_FWMARK" ] && _PSC_FWMARK="0x200000"
+	# UCI had nothing and the live dump was empty: do not freeze empties for the whole pass,
+	# they would make every probe a false "no handshake"
+	if [ "$need_dump" -eq 1 ] && [ -z "$dump" ]; then
+		_PSC_IFACE=""
+		return 1
+	fi
 	_PSC_IFACE="$iface"
 }
 
@@ -2183,14 +2191,16 @@ setup_probe_iface() {
 		return 1
 	fi
 
-	fwmark=$(uci -q get "network.$src_iface.fwmark")
-	[ -z "$fwmark" ] && fwmark="0x200000"
-
 	if [ "$proto" = "amneziawg" ]; then
 		live_dev=$(resolve_dev "$src_iface")
 		live_dump=$("$tool" show "$live_dev" 2>/dev/null || "$tool" show "$src_iface" 2>/dev/null || true)
+		if ! _load_probe_static "$src_iface" "$live_dump"; then
+			log_warp_healer "$src_iface: probe obfuscation parameters are unavailable (no UCI values, empty live dump)"
+			cleanup_probe_iface
+			return 1
+		fi
+		fwmark="$_PSC_FWMARK"
 
-		_load_probe_static "$src_iface" "$live_dump"
 		s1="$_PSC_S1"; s2="$_PSC_S2"; s3="$_PSC_S3"; s4="$_PSC_S4"
 		h1="$_PSC_H1"; h2="$_PSC_H2"; h3="$_PSC_H3"; h4="$_PSC_H4"
 		pad="$_PSC_PAD"
@@ -2243,6 +2253,8 @@ setup_probe_iface() {
 			return 1
 		fi
 	else
+		fwmark=$(uci -q get "network.$src_iface.fwmark")
+		[ -z "$fwmark" ] && fwmark="0x200000"
 		if ! err_msg=$("$tool" set "$PROBE_IFACE" private-key "$PROBE_KEY_FILE" fwmark "$fwmark" 2>&1); then
 			log_warp_healer "$src_iface: probe $tool set failed: $err_msg"
 			cleanup_probe_iface
@@ -4588,7 +4600,9 @@ fi
 config_foreach _collect_iface interface
 if [ "$DRY_RUN" -eq 0 ]; then
 	revert_soft_pendings
-	cleanup_probe_iface
+	if [ -e "/sys/class/net/$PROBE_IFACE" ] || [ -e "$PROBE_KEY_FILE" ]; then
+		cleanup_probe_iface
+	fi
 	log_rotate
 	cleanup_stale_iface_status
 fi
