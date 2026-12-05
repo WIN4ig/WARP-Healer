@@ -1108,4 +1108,26 @@ ip() {
 t_alloc=$(find_free_probe_table) || fail "find_free_probe_table failed"
 [ "$t_alloc" = "55603" ] || fail "expected first free probe table 55603, got $t_alloc"
 unset -f ip
-echo "OK: switch cap, manual grace, tail-drop burst, and dynamic probe table passed"
+
+load run_parsed_check
+load tcp_test_dev
+load is_valid_ipv6
+load url_host_is_ip
+load url_host_of
+log_warp_healer() { :; }
+dns_forget_host() { :; }
+CHECK_DELAY=1
+MAX_HTTP_MS=3000
+PROBE_IFACE=wh_probe
+MOCK_TC="0.028"
+curl() { printf "%s" "$MOCK_TC"; }
+run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" || fail "tcp: open port must pass"
+MOCK_TC="0.000000"
+run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" && fail "tcp: closed port must fail"
+MOCK_TC="3.500"
+run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" && fail "tcp: slow connect must fail > MAX_HTTP_MS"
+resolve_targets_for_url() { echo "example.com:443:1.2.3.4"; }
+MOCK_TC="0.030"
+run_parsed_check "$PROBE_IFACE" "tcp:example.com:443" || fail "tcp: domain target must pass"
+unset -f curl resolve_targets_for_url log_warp_healer dns_forget_host
+echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"

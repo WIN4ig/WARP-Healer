@@ -1716,6 +1716,60 @@ curl_test_dev() {
 	return 0
 }
 
+# Generic TCP connect check via curl (--interface / DoH --resolve), succeeds whenever TCP handshake completes.
+tcp_test_dev() {
+	local dev="$1" spec="$2"
+	local url="" tc="" tc_ms=0 try=1 max_tries=1 c_to=3 m_to=3 t="" p=""
+
+	spec=${spec#//}
+	spec=${spec%%/*}
+	[ -n "$spec" ] || return 1
+	if is_valid_ipv6 "$spec"; then
+		spec="[${spec}]:443"
+	elif ! printf "%s" "$spec" | grep -q ':'; then
+		spec="${spec}:443"
+	fi
+	p=${spec##*:}
+	case "$p" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$p" -ge 1 ] && [ "$p" -le 65535 ] || return 1
+	url="http://${spec}/"
+
+	[ "$dev" != "$PROBE_IFACE" ] && max_tries=2
+	while [ "$try" -le "$max_tries" ]; do
+		if [ "$try" -gt 1 ]; then
+			c_to=2
+			m_to=2
+		fi
+		tc_ms=0
+		if url_host_is_ip "$url"; then
+			tc=$(curl -s -o /dev/null --interface "$dev" --connect-timeout "$c_to" --max-time "$m_to" -w "%{time_connect}" "$url" 2>/dev/null || true)
+			tc_ms=$(awk -v t="$tc" 'BEGIN{ if (t + 0 > 0) printf "%d", t * 1000; else print 0 }')
+		else
+			for t in $(resolve_targets_for_url "$dev" "$url"); do
+				tc=$(curl -s -o /dev/null --interface "$dev" --resolve "$t" --connect-timeout "$c_to" --max-time "$m_to" -w "%{time_connect}" "$url" 2>/dev/null || true)
+				tc_ms=$(awk -v t="$tc" 'BEGIN{ if (t + 0 > 0) printf "%d", t * 1000; else print 0 }')
+				[ "$tc_ms" -gt 0 ] && break
+			done
+			[ "$tc_ms" -gt 0 ] || dns_forget_host "$dev" "$(url_host_of "$url")"
+		fi
+		[ "$tc_ms" -gt 0 ] && break
+		if [ "$try" -lt "$max_tries" ]; then
+			sleep 1
+			try=$((try + 1))
+			continue
+		fi
+		return 1
+	done
+
+	if [ "$CHECK_DELAY" = "1" ] && [ -n "$MAX_HTTP_MS" ] && [ "$MAX_HTTP_MS" -gt 0 ] 2>/dev/null; then
+		if [ "$tc_ms" -gt "$MAX_HTTP_MS" ] 2>/dev/null; then
+			log_warp_healer "$dev: tcp:$spec too slow (${tc_ms}ms > ${MAX_HTTP_MS}ms)"
+			return 1
+		fi
+	fi
+	return 0
+}
+
 # A pass in the "tunnel kept" state runs every timeout (120 s); a fresh 1 MB download each
 # time cost tens of MB per hour. Reuse the cached reading while it is recent.
 speed_or_cached() {
@@ -1930,6 +1984,10 @@ run_parsed_check() {
 	case "$item" in
 		ping:*)
 			ping_test_dev "$dev" "${item#ping:}"
+			return $?
+			;;
+		tcp:*)
+			tcp_test_dev "$dev" "${item#tcp:}"
 			return $?
 			;;
 		curl:*)
