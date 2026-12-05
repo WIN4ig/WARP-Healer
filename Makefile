@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=warp-healer
-PKG_VERSION:=1.0.3
+PKG_VERSION:=1.0.4
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=WARP-Healer contributors
@@ -49,8 +49,13 @@ endef
 define Package/warp-healer/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
-	/etc/init.d/warp-healer enable
-	/etc/init.d/warp-healer restart
+	# an upgrade must not switch a service the user disabled back on
+	was="$$(cat /tmp/warp-healer-was-enabled 2>/dev/null || echo 1)"
+	rm -f /tmp/warp-healer-was-enabled
+	if [ "$$was" = "1" ]; then
+		/etc/init.d/warp-healer enable
+		/etc/init.d/warp-healer restart
+	fi
 }
 exit 0
 endef
@@ -58,6 +63,11 @@ endef
 define Package/warp-healer/prerm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
+	if [ -x /etc/rc.d/S99warp-healer ]; then
+		echo 1 > /tmp/warp-healer-was-enabled
+	else
+		echo 0 > /tmp/warp-healer-was-enabled
+	fi
 	/etc/init.d/warp-healer stop
 	/etc/init.d/warp-healer disable
 }

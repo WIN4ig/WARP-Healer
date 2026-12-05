@@ -57,7 +57,9 @@ mkdir -p /tmp/lock
 
 is_safe_name() {
 	[ -n "$1" ] || return 1
-	printf "%s" "$1" | grep -qE '^[A-Za-z0-9_.-]+$'
+	# a string, not lines: grep would accept "a<newline>b" because one line matched
+	case "$1" in *[!A-Za-z0-9_.-]*) return 1 ;; esac
+	return 0
 }
 
 # Numeric endpoint validation: octets <=255, port 1..65535 (a shape-only regex accepts 999.1.1.1:99999)
@@ -185,6 +187,13 @@ case "$1" in
 		: > "$LOG_FILE"
 		exit 0
 		;;
+	"")
+		# no arguments: the daemon pass itself
+		;;
+	*)
+		printf '%s\n' "usage: warp-healer [--status|--diag|--dry-run|--trigger [IFACE]|--force-switch [IFACE]|--force-switch-node [IFACE]|--force-autotune [IFACE]|--restore-awg IFACE|--use-endpoint IFACE HOST:PORT|--drop-endpoint IFACE HOST:PORT|--clear-log]" >&2
+		exit 2
+		;;
 esac
 
 clear_pending_action_flags() {
@@ -246,8 +255,11 @@ acquire_lock() {
 			stale=1
 		fi
 		if [ "$stale" -eq 1 ]; then
-			rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
-			rmdir "$LOCK_DIR" 2>/dev/null || true
+			# rename is atomic: of two starters only one wins the stale lock, the other just
+			# fails to acquire it instead of deleting the fresh one
+			if mv "$LOCK_DIR" "${LOCK_DIR}.stale.$$" 2>/dev/null; then
+				rm -rf "${LOCK_DIR}.stale.$$" 2>/dev/null || true
+			fi
 			if mkdir "$LOCK_DIR" 2>/dev/null; then
 				LOCK_MODE="dir"
 				echo "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
@@ -296,7 +308,10 @@ kill_children() {
 		p=${p##*/}
 		[ "$p" = "$skip" ] && continue
 		# PPid from /proc/$p/status: parsing stat breaks on process names with spaces
-		pp=$(awk '/^PPid:/ { print $2; exit }' "/proc/$p/status" 2>/dev/null)
+		pp=""
+		while read -r _k _v _rest; do
+			[ "$_k" = "PPid:" ] && { pp=$_v; break; }
+		done < "/proc/$p/status" 2>/dev/null
 		[ "$pp" = "$parent" ] && kill -"$sig" "$p" 2>/dev/null
 	done
 	[ "$had_f" -eq 1 ] && set -f
@@ -2701,6 +2716,7 @@ current_state_matches() {
 # One flash write for a state that is already applied and verified: endpoint and profile.
 commit_live_state() {
 	local iface="$1" wg_sec="$2" ep="$3" jc="$4" jmin="$5" jmax="$6" i1="$7" i2="$8" i3="$9" i4="${10}" i5="${11}" rt="${12}"
+	local _fld _v
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	if network_has_pending_changes; then
 		log_warp_healer "$iface: pending uncommitted network UCI changes detected; keeping the state runtime-only"
@@ -2715,11 +2731,14 @@ commit_live_state() {
 		uci -q set "network.$iface.awg_jc=$jc"
 		uci -q set "network.$iface.awg_jmin=$jmin"
 		uci -q set "network.$iface.awg_jmax=$jmax"
-		[ -n "$i1" ] && uci -q set "network.$iface.awg_i1=$i1" || uci -q delete "network.$iface.awg_i1"
-		[ -n "$i2" ] && uci -q set "network.$iface.awg_i2=$i2" || uci -q delete "network.$iface.awg_i2"
-		[ -n "$i3" ] && uci -q set "network.$iface.awg_i3=$i3" || uci -q delete "network.$iface.awg_i3"
-		[ -n "$i4" ] && uci -q set "network.$iface.awg_i4=$i4" || uci -q delete "network.$iface.awg_i4"
-		[ -n "$i5" ] && uci -q set "network.$iface.awg_i5=$i5" || uci -q delete "network.$iface.awg_i5"
+		for _fld in i1 i2 i3 i4 i5; do
+			eval "_v=\${$_fld}"
+			if [ -n "$_v" ]; then
+				uci -q set "network.$iface.awg_$_fld=$_v"
+			else
+				uci -q delete "network.$iface.awg_$_fld"
+			fi
+		done
 		if [ "$rt" = "1" ]; then
 			uci -q set "network.$iface.awg_random_trailers=1"
 		else
@@ -2765,7 +2784,8 @@ restore_verified() {
 # suspect. $1 = fb_basic (0: no basic transport), $2 = _ROUND_ANY_HS, $3 = a search ran.
 awg_sweep_needed() {
 	[ "${1:-0}" -eq 0 ] && return 0
-	[ "${3:-0}" -eq 1 ] && [ "${2:-1}" -eq 0 ]
+	# a search that probed fewer than 4 endpoints without a handshake is not evidence
+	[ "${3:-0}" -eq 1 ] && [ "${2:-1}" -eq 0 ] && [ "${4:-0}" -ge 4 ]
 }
 
 # One automatic AWG sweep per cooldown window, shared by the dead-path and the target ladder.
@@ -2812,7 +2832,7 @@ budget_window_secs() {
 # site that is down costs a rekey and drops every established connection.
 target_recovery() {
 	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" port_mode="$7" tool="$8" cur_ep="$9"
-	local budget_file ep n=0 hs=0 eh ep_p colo now until=0 fails=0 b
+	local budget_file ep n=0 hs=0 probed=0 eh ep_p colo now until=0 fails=0 b
 	_TARGET_NO_HS=0
 	budget_file="/tmp/warp-healer-target-budget-${iface}"
 	now=$(date +%s)
@@ -2840,6 +2860,7 @@ target_recovery() {
 		ep_p="$_EP_PORT"
 		endpoint_is_damped "$iface" "$ep" && continue
 		"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+		probed=$((probed + 1))
 		probe_endpoint_handshake "$tool" "$eh" "$ep_p" 4 || continue
 		hs=1
 		colo=$(get_trace_colo "$PROBE_IFACE" 1 || true)
@@ -2867,9 +2888,9 @@ target_recovery() {
 	_PROBE_USE_CHECKS=0
 	cleanup_probe_iface
 	# Evidence for the caller: probing is pointless when the profile rejects every handshake.
-	if [ "$n" -gt 0 ] && [ "$hs" -eq 0 ]; then
+	if [ "$probed" -ge 3 ] && [ "$hs" -eq 0 ]; then
 		_TARGET_NO_HS=1
-		log_warp_healer "$iface: none of the $n probed endpoints handshook, the profile is the suspect"
+		log_warp_healer "$iface: none of the $probed probed endpoints handshook, the profile is the suspect"
 	fi
 	log_warp_healer "$iface: no endpoint satisfies the checks on the probe, keeping the live tunnel"
 	return 1
@@ -3435,6 +3456,7 @@ try_cached_endpoints() {
 		if ! probe_endpoint_handshake "$tool" "$c_h" "$c_p" 4; then
 			log_warp_healer "Cache probe ($iface): $c_ep no handshake, pruning from pool"
 			record_probe_result "$iface" "$c_ep" "$c_colo" "no_hs" "" ""
+			_NO_HS_PROBES=$((_NO_HS_PROBES + 1))
 			remove_cached_endpoint "$iface" "$c_ep"
 			continue
 		fi
@@ -3547,6 +3569,7 @@ process_section() {
 	local is_manual_trigger=0 is_manual_action=0 switch_node_only=0 excluded_colo=""
 	local fb_basic=0 fb_switched=0 fb_rt_msg=""
 	local _SWITCH_REASON=""
+	local _NO_HS_PROBES=0
 
 	_RUNTIME_ONLY=0
 	_MANUAL_REPAIR=0
@@ -4035,6 +4058,7 @@ process_section() {
 						ep_fmt=$(format_endpoint "$ep_host" "$ep_port")
 						log_warp_healer "Probe $((attempt+1))/$round_max ($iface): ${ep_fmt} no handshake"
 						record_probe_result "$iface" "$ep_fmt" "" "no_hs" ""
+						_NO_HS_PROBES=$((_NO_HS_PROBES + 1))
 						"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
 						attempt=$((attempt + 1))
 						consec_no_hs=$((consec_no_hs + 1))
@@ -4049,6 +4073,7 @@ process_section() {
 					ep_fmt=$(format_endpoint "$ep_host" "$ep_port")
 					log_warp_healer "Probe $((attempt+1))/$round_max ($iface): ${ep_fmt} no handshake"
 					record_probe_result "$iface" "$ep_fmt" "" "no_hs" ""
+					_NO_HS_PROBES=$((_NO_HS_PROBES + 1))
 					"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
 					attempt=$((attempt + 1))
 					consec_no_hs=$((consec_no_hs + 1))
@@ -4236,6 +4261,12 @@ process_section() {
 		elif get_trace_colo "$dev" 1 >/dev/null 2>&1; then
 			[ -z "$cur_colo" ] && cur_colo=$(get_trace_colo "$dev" 1 || true)
 			log_warp_healer "$iface: no other node found besides '${excluded_colo:-?}', kept reserve tunnel ($cur_ep)"
+			if [ "$_NO_HS_PROBES" -ge 4 ] && [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ]; then
+				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
+					rm -f "$fail_file" "$cd_file" "$bo_file"
+					return 0
+				fi
+			fi
 			write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "No other node found; kept current" "$cur_loss"
 			return 0
 		fi
@@ -4249,7 +4280,7 @@ process_section() {
 		fb_basic=1
 	fi
 
-	if awg_sweep_needed "$fb_basic" "$_ROUND_ANY_HS" "$need_search" && \
+	if awg_sweep_needed "$fb_basic" "$_ROUND_ANY_HS" "$need_search" "$_NO_HS_PROBES" && \
 	   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -ge "$awg_autotune" ]; then
 		if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
 			rm -f "$fail_file" "$cd_file" "$bo_file"

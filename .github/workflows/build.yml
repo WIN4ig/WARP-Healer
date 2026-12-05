@@ -35,6 +35,15 @@ jobs:
             rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer \
             rootfs/usr/bin/warp-healer
 
+      # a tag that disagrees with the Makefile would publish packages under the wrong version
+      - name: Tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/v}"
+          ver=$(sed -n 's/^PKG_VERSION:=//p' Makefile)
+          [ "$tag" = "$ver" ] || { echo "tag v$tag but Makefile says $ver" >&2; exit 1; }
+
       # bump SDK_URL together with the OpenWrt release you target; the packages themselves
       # are noarch (PKGARCH:=all), so the SDK target only affects the package format
       - name: Fetch OpenWrt SDK

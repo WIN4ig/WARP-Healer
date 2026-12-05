@@ -2,6 +2,8 @@
 # Assert-based self-check for the pure helpers of rootfs/usr/bin/warp-healer.
 # Runs on the router too: sh tools/test_functions.sh
 set -e
+# the daemon runs with set -f; a helper that relies on globbing must fail here, not on a router
+set -f
 
 _NO_UCI_COMMIT=0
 SRC="$(dirname "$0")/../rootfs/usr/bin/warp-healer"
@@ -14,6 +16,19 @@ extract() {
 load() { eval "$(extract "$1")"; }
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# --- interface names: a newline must not slip through a per-line match ---------------------
+load is_safe_name
+ok_name() { is_safe_name "$1" || fail "expected valid name: $1"; }
+bad_name() { is_safe_name "$1" && fail "expected invalid name"; return 0; }
+ok_name "wan6"
+ok_name "wan.6_x-1"
+bad_name ""
+bad_name "wan6
+x"
+bad_name "wan 6"
+bad_name "wan/6"
+bad_name "../wan6"
 
 T=/tmp/warp-healer-test.$$
 mkdir -p "$T"
@@ -431,10 +446,11 @@ set +f
 
 # --- the AWG sweep must escalate when nothing handshakes, not only when the tunnel is dead ---
 load awg_sweep_needed
-awg_sweep_needed 0 1 1 || fail "dead transport must allow a sweep"
-awg_sweep_needed 1 0 1 || fail "a search where nothing handshook must allow a sweep"
-awg_sweep_needed 1 1 1 && fail "a live path with handshakes must not sweep"
-awg_sweep_needed 1 0 0 && fail "no search means no handshake evidence"
+awg_sweep_needed 0 1 1 0 || fail "dead transport must allow a sweep"
+awg_sweep_needed 1 0 1 4 || fail "a search where nothing handshook must allow a sweep"
+awg_sweep_needed 1 1 1 8 && fail "a live path with handshakes must not sweep"
+awg_sweep_needed 1 0 0 8 && fail "no search means no handshake evidence"
+awg_sweep_needed 1 0 1 3 && fail "three handshake-less probes are not evidence"
 
 load auto_awg_sweep
 log_warp_healer() { :; }
@@ -457,7 +473,7 @@ load target_recovery
 load budget_window_secs
 load rand_u32
 setup_probe_iface() { return 0; }
-pick_test_endpoints() { echo "1.1.1.1:443 2.2.2.2:443"; }
+pick_test_endpoints() { echo "1.1.1.1:443 2.2.2.2:443 3.3.3.3:443"; }
 endpoint_is_damped() { return 1; }
 cleanup_probe_iface() { :; }
 awg() { return 0; }
