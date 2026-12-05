@@ -581,6 +581,54 @@ else
 	echo "WARN: /sys/class/net is missing, the soft-apply checks were skipped" >&2
 fi
 
+# --- polish mode: a different draft profile must not rekey the healthy tunnel --------------
+load run_awg_autotune
+load format_awg_desc
+load parse_awg_tuple
+load split_endpoint
+load rand_u32
+load rand_hex_bytes
+backup_initial_awg_once() { :; }
+write_status() { :; }
+log_warp_healer() { :; }
+init_awg_history() { :; }
+awg_history_file() { echo "$T/hist"; }
+gen_i1_quic() { return 1; }
+gen_i1_dns() { return 1; }
+gen_i1_stun() { return 1; }
+pick_test_endpoints() { echo "9.9.9.9:443"; }
+setup_probe_iface() { return 0; }
+cleanup_probe_iface() { :; }
+get_trace_colo() { echo HEL; }
+node_status() { return 0; }
+check_iface_strict() { return 0; }
+record_probe_result() { :; }
+rollback_live_awg_and_ep() { :; }
+eval_awg_profile() { return 1; }
+verify_live_after_switch() { return 0; }
+APPLY_CALLS=0
+apply_awg_params() { APPLY_CALLS=$((APPLY_CALLS + 1)); return 0; }
+# the first candidate is the live profile and fails the probe; the next preset passes
+HS_N=0
+probe_endpoint_handshake() { HS_N=$((HS_N + 1)); [ "$HS_N" -ge 2 ]; }
+uci() {
+	case "$*" in
+		*network.zz.awg_jc*) echo 8 ;;
+		*network.zz.awg_jmin*) echo 300 ;;
+		*network.zz.awg_jmax*) echo 900 ;;
+		*network.zz.awg_i1*) echo "<b 0x01>" ;;
+		*network.zz.awg_random_trailers*) echo 0 ;;
+		*) : ;;
+	esac
+}
+_POLISH_ONLY=1
+RC=0
+run_awg_autotune zz zzsect all primary disabled "" zzwg 1 "9.9.9.9:443" || RC=$?
+[ "$RC" -eq 1 ] || fail "polish with a different draft returned $RC instead of 1"
+[ "$APPLY_CALLS" -eq 0 ] || fail "polish rekeyed the tunnel with a different profile"
+_POLISH_ONLY=0
+rm -f /tmp/warp-healer-awg-cands "$T/hist"
+
 # --- the lock: a stale lock and concurrent starters must yield exactly one owner -----------
 # Each starter runs in its own process whose cmdline names the script, as the daemon's does:
 # a shared $$ would make the PID-reuse check judge the live owner stale.

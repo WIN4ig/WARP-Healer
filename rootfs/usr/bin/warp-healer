@@ -2134,6 +2134,28 @@ _awg_dump_field() {
 	printf "%s\n" "$1" | awk -F': ' -v k="$2" '$1 ~ "^[ \t]*" k "$" {print $2; exit}'
 }
 
+_PSC_IFACE=""
+_load_probe_static() {
+	local iface="$1" dump="$2"
+	[ "$_PSC_IFACE" = "$iface" ] && return 0
+	_PSC_S1=$(uci -q get "network.$iface.awg_s1"); [ -z "$_PSC_S1" ] && _PSC_S1=$(_awg_dump_field "$dump" "s1")
+	_PSC_S2=$(uci -q get "network.$iface.awg_s2"); [ -z "$_PSC_S2" ] && _PSC_S2=$(_awg_dump_field "$dump" "s2")
+	_PSC_S3=$(uci -q get "network.$iface.awg_s3"); [ -z "$_PSC_S3" ] && _PSC_S3=$(_awg_dump_field "$dump" "s3")
+	_PSC_S4=$(uci -q get "network.$iface.awg_s4"); [ -z "$_PSC_S4" ] && _PSC_S4=$(_awg_dump_field "$dump" "s4")
+	_PSC_H1=$(uci -q get "network.$iface.awg_h1"); [ -z "$_PSC_H1" ] && _PSC_H1=$(_awg_dump_field "$dump" "h1")
+	_PSC_H2=$(uci -q get "network.$iface.awg_h2"); [ -z "$_PSC_H2" ] && _PSC_H2=$(_awg_dump_field "$dump" "h2")
+	_PSC_H3=$(uci -q get "network.$iface.awg_h3"); [ -z "$_PSC_H3" ] && _PSC_H3=$(_awg_dump_field "$dump" "h3")
+	_PSC_H4=$(uci -q get "network.$iface.awg_h4"); [ -z "$_PSC_H4" ] && _PSC_H4=$(_awg_dump_field "$dump" "h4")
+	_PSC_PAD=$(uci -q get "network.$iface.awg_content_padding_addition")
+	_PSC_REKEY_AFTER=$(uci -q get "network.$iface.awg_rekey_after_time")
+	_PSC_REKEY_TO=$(uci -q get "network.$iface.awg_rekey_timeout")
+	_PSC_REJECT_AFTER=$(uci -q get "network.$iface.awg_reject_after_time")
+	_PSC_KA_TO=$(uci -q get "network.$iface.awg_keepalive_timeout")
+	_PSC_MAX_HS=$(uci -q get "network.$iface.awg_max_handshake_attempts")
+	_PSC_DCOOKIES=$(uci -q get "network.$iface.awg_disable_cookies")
+	_PSC_IFACE="$iface"
+}
+
 setup_probe_iface() {
 	local src_iface="$1" mode="${2:-from_uci}"
 	local proto tool fwmark mtu err_msg live_dump="" live_dev=""
@@ -2168,21 +2190,16 @@ setup_probe_iface() {
 		live_dev=$(resolve_dev "$src_iface")
 		live_dump=$("$tool" show "$live_dev" 2>/dev/null || "$tool" show "$src_iface" 2>/dev/null || true)
 
-		s1=$(uci -q get "network.$src_iface.awg_s1"); [ -z "$s1" ] && s1=$(_awg_dump_field "$live_dump" "s1")
-		s2=$(uci -q get "network.$src_iface.awg_s2"); [ -z "$s2" ] && s2=$(_awg_dump_field "$live_dump" "s2")
-		s3=$(uci -q get "network.$src_iface.awg_s3"); [ -z "$s3" ] && s3=$(_awg_dump_field "$live_dump" "s3")
-		s4=$(uci -q get "network.$src_iface.awg_s4"); [ -z "$s4" ] && s4=$(_awg_dump_field "$live_dump" "s4")
-		h1=$(uci -q get "network.$src_iface.awg_h1"); [ -z "$h1" ] && h1=$(_awg_dump_field "$live_dump" "h1")
-		h2=$(uci -q get "network.$src_iface.awg_h2"); [ -z "$h2" ] && h2=$(_awg_dump_field "$live_dump" "h2")
-		h3=$(uci -q get "network.$src_iface.awg_h3"); [ -z "$h3" ] && h3=$(_awg_dump_field "$live_dump" "h3")
-		h4=$(uci -q get "network.$src_iface.awg_h4"); [ -z "$h4" ] && h4=$(_awg_dump_field "$live_dump" "h4")
-		pad=$(uci -q get "network.$src_iface.awg_content_padding_addition")
-		rekey_after=$(uci -q get "network.$src_iface.awg_rekey_after_time")
-		rekey_to=$(uci -q get "network.$src_iface.awg_rekey_timeout")
-		reject_after=$(uci -q get "network.$src_iface.awg_reject_after_time")
-		ka_to=$(uci -q get "network.$src_iface.awg_keepalive_timeout")
-		max_hs=$(uci -q get "network.$src_iface.awg_max_handshake_attempts")
-		dcookies=$(uci -q get "network.$src_iface.awg_disable_cookies")
+		_load_probe_static "$src_iface" "$live_dump"
+		s1="$_PSC_S1"; s2="$_PSC_S2"; s3="$_PSC_S3"; s4="$_PSC_S4"
+		h1="$_PSC_H1"; h2="$_PSC_H2"; h3="$_PSC_H3"; h4="$_PSC_H4"
+		pad="$_PSC_PAD"
+		rekey_after="$_PSC_REKEY_AFTER"
+		rekey_to="$_PSC_REKEY_TO"
+		reject_after="$_PSC_REJECT_AFTER"
+		ka_to="$_PSC_KA_TO"
+		max_hs="$_PSC_MAX_HS"
+		dcookies="$_PSC_DCOOKIES"
 
 		if [ "$mode" = "override" ]; then
 			jc="$_OVR_JC"; jmin="$_OVR_JMIN"; jmax="$_OVR_JMAX"
@@ -4571,6 +4588,7 @@ fi
 config_foreach _collect_iface interface
 if [ "$DRY_RUN" -eq 0 ]; then
 	revert_soft_pendings
+	cleanup_probe_iface
 	log_rotate
 	cleanup_stale_iface_status
 fi
