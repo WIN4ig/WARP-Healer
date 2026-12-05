@@ -544,6 +544,7 @@ config_get CHECK_DELAY "$MAIN_SEC" check_delay 0
 config_get DELAY_AVG "$MAIN_SEC" delay_avg 150
 config_get MAX_HTTP_MS "$MAIN_SEC" max_http_ms 3000
 config_get MIN_SPEED_KBPS "$MAIN_SEC" min_speed_kbps 500
+config_get SPEED_INTERVAL "$MAIN_SEC" speed_interval 900
 
 [ -n "$_SUBNETS_MSG" ] && log_warp_healer "$_SUBNETS_MSG"
 
@@ -1586,6 +1587,20 @@ speed_test_dev() {
 	[ -n "$_LAST_SPEED_KBPS" ]
 }
 
+# Run speed test on manual trigger, or periodically once cached speed is missing or >= SPEED_INTERVAL s old.
+should_run_periodic_speed() {
+	local iface="$1" ep="$2" manual="${3:-0}" ttl="${SPEED_INTERVAL:-900}" spd age
+	[ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null || return 1
+	[ "$manual" -eq 1 ] && return 0
+	case "$ttl" in ''|*[!0-9]*) ttl=900 ;; esac
+	[ "$ttl" -eq 0 ] && return 1
+	spd=$(get_cached_speed_for_iface "$iface" "$ep")
+	[ -z "$spd" ] && return 0
+	age=$(get_speed_age_for_iface "$iface" "$ep")
+	case "$age" in ''|*[!0-9]*) return 0 ;; esac
+	[ "$age" -ge "$ttl" ]
+}
+
 run_parsed_check() {
 	local dev="$1" item="$2"
 
@@ -1725,6 +1740,7 @@ check_iface_strict() {
 			if [ "$run_speed" -eq 1 ] && [ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null; then
 				if ! speed_test_dev "$dev"; then
 					_SPEED_FAILED=1
+					_CHK_LAST_FAIL="speed"
 					return 1
 				fi
 			fi
@@ -1738,6 +1754,7 @@ check_iface_strict() {
 			if [ "$run_speed" -eq 1 ] && [ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null; then
 				if ! speed_test_dev "$dev"; then
 					_SPEED_FAILED=1
+					_CHK_LAST_FAIL="speed"
 					return 1
 				fi
 			fi
@@ -3079,7 +3096,7 @@ budget_window_secs() {
 # pre-screen it on the probe and allow one live experiment per backoff window: switching for a
 # site that is down costs a rekey and drops every established connection.
 target_recovery() {
-	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" port_mode="$7" tool="$8" cur_ep="$9"
+	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" port_mode="$7" tool="$8" cur_ep="$9" speed_req="${10:-0}"
 	local budget_file ep n=0 hs=0 probed=0 eh ep_p colo now until=0 fails=0 b
 	_TARGET_NO_HS=0
 	_TARGET_NO_WORK=0
@@ -3102,6 +3119,7 @@ target_recovery() {
 	_PROBE_USE_CHECKS=1
 	for ep in $(pick_test_endpoints "$iface" "$port_mode" "$node_mode" "$nodes" "$cur_ep"); do
 		[ "$STOP_REQ" -eq 1 ] && break
+		[ -n "$cur_ep" ] && [ "$ep" = "$cur_ep" ] && continue
 		n=$((n + 1))
 		[ "$n" -gt 3 ] && break
 		split_endpoint "$ep" || continue
@@ -3115,7 +3133,7 @@ target_recovery() {
 		colo=$(get_trace_colo "$PROBE_IFACE" 1 || true)
 		node_status "$colo" "$node_mode" "$nodes" || continue
 		colo_is_damped "$iface" "$colo" && continue
-		if ! check_iface_strict "$PROBE_IFACE" "$section" "$logic" 1 0; then
+		if ! check_iface_strict "$PROBE_IFACE" "$section" "$logic" 1 "$speed_req"; then
 			record_probe_result "$iface" "$ep" "$colo" "check_fail" "" ""
 			continue
 		fi
@@ -4108,6 +4126,9 @@ process_section() {
 		fi
 	fi
 
+	local run_spd=0 need_speed_recover=0 low_spd=""
+	should_run_periodic_speed "$iface" "$cur_ep" "$is_manual_trigger" && run_spd=1
+
 	if [ -f "$f_swn_iface" ] || [ -f "$f_swn_all" ]; then
 		rm -f "$f_swn_iface" "$bo_file"
 		excluded_colo=$(get_trace_colo "$dev" 1 || true)
@@ -4156,7 +4177,7 @@ process_section() {
 		if get_trace_colo "$dev" 1 >/dev/null 2>&1; then
 			live_basic_ok=1
 		fi
-	elif check_iface_strict "$iface" "$section" "$check_logic" 0 "$is_manual_trigger"; then
+	elif check_iface_strict "$iface" "$section" "$check_logic" 0 "$run_spd"; then
 		rm -f "$fail_file" "$cd_file" "$bo_file"
 		cur_colo=$(get_trace_colo "$dev" 2 || true)
 		node_status "$cur_colo" "$node_mode" "$nodes"
@@ -4185,6 +4206,8 @@ process_section() {
 			need_search=1
 		fi
 	else
+		need_speed_recover="${_SPEED_FAILED:-0}"
+		[ "$need_speed_recover" -eq 1 ] && [ -n "$_LAST_SPEED_KBPS" ] && low_spd="$_LAST_SPEED_KBPS"
 		now=$(date +%s)
 		if [ "$is_manual_trigger" -eq 0 ] && [ -f "$bo_file" ]; then
 			IFS='|' read -r bo_until bo_fails < "$bo_file" 2>/dev/null || true
@@ -4205,13 +4228,15 @@ process_section() {
 			# tunnel is only touched on a budget and only after a pre-check on the probe.
 			if [ "$is_manual_trigger" -eq 0 ] && [ "$_MANUAL_REPAIR" -eq 0 ] && [ "$STOP_REQ" -eq 0 ]; then
 				sleep_interruptible 12 || return 0
-				if check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
+				if check_iface_strict "$iface" "$section" "$check_logic" 1 "$run_spd"; then
 					log_warp_healer "$iface: checks passed on the retry, nothing to repair"
 					cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 					cur_colo=$(get_trace_colo "$dev" 1 || true)
-					write_status "$iface" "ok" "$cur_ep" "$cur_colo" "" "" "Checks recovered on retry"
+					write_status "$iface" "ok" "$cur_ep" "$cur_colo" "" "${_LAST_SPEED_KBPS:-}" "Checks recovered on retry"
 					return 0
 				fi
+				need_speed_recover="${_SPEED_FAILED:-0}"
+				[ "$need_speed_recover" -eq 1 ] && [ -n "$_LAST_SPEED_KBPS" ] && low_spd="$_LAST_SPEED_KBPS"
 			fi
 			# Only the verified state here: walking the profile history would rekey the link
 			# three times for a problem the profile cannot fix.
@@ -4222,12 +4247,13 @@ process_section() {
 				write_status "$iface" "ok" "$cur_ep" "$cur_colo" "" "" "Last verified state restored"
 				return 0
 			fi
-			if target_recovery "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$port_mode" "$tool" "$cur_ep"; then
+			if target_recovery "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$port_mode" "$tool" "$cur_ep" "$need_speed_recover"; then
 				return 0
 			fi
 			# The live path answers but no probe could handshake: an AWG sweep can find out
 			# whether the profile is what blocks new sessions, so it outranks "keep the tunnel".
 			if { [ "${_TARGET_NO_HS:-0}" -eq 1 ] || [ "${_TARGET_NO_WORK:-0}" -eq 1 ]; } && \
+			   [ "$need_speed_recover" -eq 0 ] && \
 			   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && \
 			   [ "$((fail_count + 1))" -ge "$awg_autotune" ]; then
 				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-target-cooldown.$iface"; then
@@ -4243,7 +4269,11 @@ process_section() {
 			tf_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
 			tf_rtt=${tf_pm%%|*}; tf_loss=${tf_pm##*|}
 			[ -z "$tf_pm" ] && { tf_rtt=""; tf_loss="0"; }
-			tf_spd=$(speed_or_cached "$iface" "$dev" "$cur_ep")
+			if [ "$need_speed_recover" -eq 1 ] && [ -n "$low_spd" ]; then
+				tf_spd="$low_spd"
+			else
+				tf_spd=$(speed_or_cached "$iface" "$dev" "$cur_ep")
+			fi
 			write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$tf_rtt" "$tf_spd" "Checks fail on this path; tunnel kept${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$tf_loss"
 			return 0
 		fi

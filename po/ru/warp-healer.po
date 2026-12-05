@@ -301,8 +301,8 @@ msgstr "Если HTTPS-проверка отвечает дольше указа
 msgid "Min speed (kbps)"
 msgstr "Мин. скорость (Кбит/с)"
 
-msgid "Minimum download speed of 1 MB via Cloudflare during search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps)."
-msgstr "Минимальная скорость скачивания 1 МБ через Cloudflare при поиске узла, подборе AWG или ручной проверке (0 — не проверять, например 500 Кбит/с)."
+msgid "Minimum download speed of 1 MB via Cloudflare during periodic checks, search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps)."
+msgstr "Минимальная скорость скачивания 1 МБ через Cloudflare при периодической проверке, поиске узла, подборе AWG или ручной проверке (0 — не проверять, например 500 Кбит/с)."
 
 msgid "Interfaces"
 msgstr "Интерфейсы"

@@ -576,7 +576,7 @@ return view.extend({
 		o.depends('check_delay', '1');
 
 		o = s.option(form.Value, 'min_speed_kbps', _('Min speed (kbps)'),
-			_('Minimum download speed of 1 MB via Cloudflare during search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps).'));
+			_('Minimum download speed of 1 MB via Cloudflare during periodic checks, search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps).'));
 		o.datatype = 'range(0,50000)';
 		o.default = '500';
 		o.placeholder = '500';

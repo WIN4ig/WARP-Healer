@@ -626,6 +626,25 @@ read_reg_cooldown
 [ "$_RC_FAILS" -eq 3 ] || fail "read_reg_cooldown expected 3 fails, got $_RC_FAILS"
 rm -f "$REG_COOLDOWN_FILE"
 
+# --- periodic speed TTL helper ---------------------------------------------------------------
+load should_run_periodic_speed
+CHECK_DELAY=1
+MIN_SPEED_KBPS=500
+SPEED_INTERVAL=900
+get_cached_speed_for_iface() { printf "%s" "${_MOCK_SPD:-}"; }
+get_speed_age_for_iface() { printf "%s" "${_MOCK_AGE:-}"; }
+_MOCK_SPD=""; _MOCK_AGE=""
+should_run_periodic_speed zzs 1.1.1.1:443 0 || fail "missing cached speed must trigger measurement"
+_MOCK_SPD="12000"; _MOCK_AGE="300"
+should_run_periodic_speed zzs 1.1.1.1:443 0 && fail "fresh speed cache must skip extra download"
+_MOCK_AGE="900"
+should_run_periodic_speed zzs 1.1.1.1:443 0 || fail "expired speed cache must trigger periodic check"
+_MOCK_AGE="300"
+should_run_periodic_speed zzs 1.1.1.1:443 1 || fail "manual trigger must always check speed"
+SPEED_INTERVAL=0
+_MOCK_SPD=""; _MOCK_AGE=""
+should_run_periodic_speed zzs 1.1.1.1:443 0 && fail "SPEED_INTERVAL=0 must disable background speed checks"
+
 # --- polish mode: a different draft profile must not rekey the healthy tunnel --------------
 load run_awg_autotune
 load format_awg_desc
