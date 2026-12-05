@@ -574,6 +574,27 @@ else
 	echo "WARN: /sys/class/net is missing, the soft-apply checks were skipped" >&2
 fi
 
+# --- the lock: a stale lock and concurrent starters must yield exactly one owner -----------
+load acquire_lock
+DRY_RUN=0
+LOCK_DIR="$T/locktest"
+LOCK_MODE=""
+lock_round=0
+while [ "$lock_round" -lt 20 ]; do
+	lock_round=$((lock_round + 1))
+	rm -rf "$LOCK_DIR" "${LOCK_DIR}.recover"
+	: > "$T/owners"
+	mkdir -p "$LOCK_DIR"
+	echo 999999 > "$LOCK_DIR/pid"
+	for lock_i in 1 2 3 4; do
+		( acquire_lock && echo x >> "$T/owners" ) &
+	done
+	wait || true
+	lock_n=$(wc -l < "$T/owners" 2>/dev/null | tr -d ' ')
+	[ "$lock_n" = "1" ] || fail "round $lock_round: $lock_n lock owners instead of one"
+done
+rm -rf "$LOCK_DIR" "${LOCK_DIR}.recover"
+
 # --- kill_children: the daemon runs with set -f, so a plain /proc glob would kill nobody ----
 load kill_children
 if [ -d /proc ]; then

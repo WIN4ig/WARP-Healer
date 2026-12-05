@@ -41,6 +41,7 @@ _NO_UCI_COMMIT=0
 _PROBE_USE_CHECKS=0
 _PENDING_IFUP=""
 _PASS_NUM=1
+_LOG_N=0
 _RAND_SEQ=0
 _SUBNETS_MSG=""
 _ROUND_ANY_HS=0
@@ -241,31 +242,36 @@ acquire_lock() {
 		echo "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
 		return 0
 	fi
-	# Stale PID recovery
-	if [ -d "$LOCK_DIR" ]; then
-		local old_pid="" stale=0
-		old_pid=$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)
-		if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
-			stale=1
-		elif [ -n "$old_pid" ] && [ -r "/proc/$old_pid/cmdline" ] && \
-		     ! tr '\000' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null | grep -q 'warp-healer'; then
-			# the PID is alive but belongs to something else (PID reuse)
-			stale=1
-		elif [ -z "$old_pid" ] && [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-			stale=1
-		fi
-		if [ "$stale" -eq 1 ]; then
-			# rename is atomic: of two starters only one wins the stale lock, the other just
-			# fails to acquire it instead of deleting the fresh one
-			if mv "$LOCK_DIR" "${LOCK_DIR}.stale.$$" 2>/dev/null; then
-				rm -rf "${LOCK_DIR}.stale.$$" 2>/dev/null || true
-			fi
-			if mkdir "$LOCK_DIR" 2>/dev/null; then
-				LOCK_MODE="dir"
-				echo "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
-				return 0
-			fi
-		fi
+	[ -d "$LOCK_DIR" ] || return 1
+	# Recovery runs under its own mutex: without it two starters can both rename the lock, the
+	# second one stealing the fresh lock the first just created. The PID is re-read inside the
+	# mutex, so a starter that lost the race never touches it.
+	if ! mkdir "${LOCK_DIR}.recover" 2>/dev/null; then
+		# a recovery that died must not block forever
+		[ -n "$(find "${LOCK_DIR}.recover" -maxdepth 0 -mmin +1 2>/dev/null)" ] || return 1
+		rm -rf "${LOCK_DIR}.recover" 2>/dev/null || true
+		mkdir "${LOCK_DIR}.recover" 2>/dev/null || return 1
+	fi
+	local old_pid="" stale=0
+	old_pid=$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)
+	if [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; then
+		stale=1
+	elif [ -n "$old_pid" ] && [ -r "/proc/$old_pid/cmdline" ] && \
+	     ! tr '\000' ' ' < "/proc/$old_pid/cmdline" 2>/dev/null | grep -q 'warp-healer'; then
+		# the PID is alive but belongs to something else (PID reuse)
+		stale=1
+	elif [ -z "$old_pid" ] && [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+		stale=1
+	fi
+	if [ "$stale" -eq 1 ]; then
+		mv "$LOCK_DIR" "${LOCK_DIR}.stale.$$" 2>/dev/null || stale=0
+		rm -rf "${LOCK_DIR}.stale.$$" 2>/dev/null || true
+	fi
+	rm -rf "${LOCK_DIR}.recover" 2>/dev/null || true
+	if [ "$stale" -eq 1 ] && mkdir "$LOCK_DIR" 2>/dev/null; then
+		LOCK_MODE="dir"
+		echo "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
+		return 0
 	fi
 	return 1
 }
@@ -300,7 +306,7 @@ cleanup_probe_iface() {
 # Children of a PID, from /proc: "kill $pid" alone leaves its own children behind and a
 # shell trap only runs once the current foreground command returns.
 kill_children() {
-	local sig="$1" parent="$2" skip="${3:-}" p pp had_f=0
+	local sig="$1" parent="$2" skip="${3:-}" p pp had_f=0 _k _v _rest
 	[ -n "$sig" ] && [ -n "$parent" ] && [ -d /proc ] || return 0
 	# the daemon runs with set -f, so the /proc glob below would stay a literal and match nothing
 	case "$-" in *f*) had_f=1; set +f ;; esac
@@ -337,6 +343,7 @@ cleanup_all() {
 		_PENDING_IFUP=""
 	fi
 	cleanup_probe_iface
+	revert_soft_pendings || true
 	find /tmp -maxdepth 1 -type f -name 'warp-healer-good.*.pre_round' -exec rm -f {} + 2>/dev/null || true
 	case "$-" in *f*) had_f=1; set +f ;; esac
 	rm -f /tmp/warp-healer-psk.* 2>/dev/null || true
@@ -387,8 +394,18 @@ start_watchdog() {
 	printf "%s\n" "$WATCHDOG_PID" > "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true
 }
 
+log_rotate() {
+	local lc
+	[ -f "$LOG_FILE" ] || return 0
+	lc=$(wc -l < "$LOG_FILE" 2>/dev/null | tr -d ' \n')
+	case "$lc" in ''|*[!0-9]*) lc=0 ;; esac
+	# 100 lines covered only minutes during an incident; 500 keeps a usable window
+	[ "$lc" -le 600 ] && return 0
+	tail -n 500 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv -f "${LOG_FILE}.tmp" "$LOG_FILE"
+}
+
 log_warp_healer() {
-	local text="$1" lc
+	local text="$1"
 	[ -z "$text" ] && return 0
 	if [ "$DRY_RUN" -eq 1 ]; then
 		printf "[DRY-RUN %s] %s\n" "$(date '+%H:%M:%S')" "$text"
@@ -396,14 +413,9 @@ log_warp_healer() {
 	fi
 	[ "$LOG" = "1" ] && logger -p daemon.info -t warp_healer "$text"
 	printf "[%s] %s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$text" >> "$LOG_FILE"
-	if [ -f "$LOG_FILE" ]; then
-		lc=$(wc -l < "$LOG_FILE" 2>/dev/null | tr -d ' \n')
-		case "$lc" in ''|*[!0-9]*) lc=0 ;; esac
-		# 100 lines covered only minutes during an incident; 500 keeps a usable window
-		if [ "$lc" -gt 600 ]; then
-			tail -n 500 "$LOG_FILE" > "${LOG_FILE}.tmp" 2>/dev/null && mv -f "${LOG_FILE}.tmp" "$LOG_FILE"
-		fi
-	fi
+	# wc+tr on every line meant two extra forks per log line; a counter is enough
+	_LOG_N=$((_LOG_N + 1))
+	[ "$_LOG_N" -ge 50 ] && { _LOG_N=0; log_rotate; }
 }
 
 json_esc() {
@@ -2464,6 +2476,23 @@ apply_awg_params() {
 	return 0
 }
 
+# A pass killed inside the soft-apply window leaves the live interface with unconfirmed
+# params while the config still has the old ones. The old params are parked in a file and put
+# back by cleanup_all (TERM, watchdog) or at the start of the next run (kill -9).
+revert_soft_pendings() {
+	local f iface tool p pmin pmax pi1 pi2 pi3 pi4 pi5 prt
+	for f in $(find /tmp -maxdepth 1 -type f -name 'warp-healer-soft-pending.*' 2>/dev/null); do
+		iface=${f##*.}
+		[ -d "/sys/class/net/$iface" ] || { rm -f "$f"; continue; }
+		tool=$(get_wg_tool "$iface") || { rm -f "$f"; continue; }
+		IFS='|' read -r p pmin pmax pi1 pi2 pi3 pi4 pi5 prt < "$f" 2>/dev/null || true
+		[ -n "$p" ] || { rm -f "$f"; continue; }
+		"$tool" set "$iface" jc "$p" jmin "$pmin" jmax "$pmax" i1 "$pi1" i2 "$pi2" i3 "$pi3" i4 "$pi4" i5 "$pi5" random-trailers "$([ "$prt" = "1" ] && echo on || echo off)" 2>/dev/null || true
+		rm -f "$f"
+		log_warp_healer "$iface: rolled back an unconfirmed profile left by an interrupted pass"
+	done
+}
+
 # How long a soft apply may wait for the natural rekey: the session dies 180 s after its last
 # handshake, so anything past 175 s is unsafe. $1 = seconds since that handshake.
 soft_wait_window() {
@@ -2480,7 +2509,7 @@ soft_wait_window() {
 # never taken down on purpose.
 apply_awg_params_soft() {
 	local iface="$1" wg_sec="$2" jc="$3" jmin="$4" jmax="$5" i1="$6" i2="$7" i3="$8" i4="$9" i5="${10}" rt="${11}"
-	local rt_flag="off" hs0 hs now left afile oj="" ojmin="" ojmax="" oi1="" oi2="" oi3="" oi4="" oi5="" ort="" err deadline tool _fld _v
+	local rt_flag="off" hs0 hs now left afile pend oj="" ojmin="" ojmax="" oi1="" oi2="" oi3="" oi4="" oi5="" ort="" err deadline tool _fld _v
 	[ "$rt" = "1" ] && rt_flag="on"
 	[ -d "/sys/class/net/$iface" ] || return 1
 	tool=$(get_wg_tool "$iface") || return 1
@@ -2493,6 +2522,8 @@ apply_awg_params_soft() {
 	[ -f "$afile" ] || return 1
 	IFS='|' read -r oj ojmin ojmax oi1 oi2 oi3 oi4 oi5 ort < "$afile" 2>/dev/null || true
 	[ -n "$oj" ] || return 1
+	pend="/tmp/warp-healer-soft-pending.$iface"
+	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort" > "$pend" 2>/dev/null || true
 	if ! err=$("$tool" set "$iface" ${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
 			i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5" random-trailers "$rt_flag" 2>&1); then
 		log_warp_healer "$iface: soft awg set failed ($err)"
@@ -2519,12 +2550,14 @@ apply_awg_params_soft() {
 				printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" > "$afile"
 				chmod 600 "$afile" 2>/dev/null || true
 			fi
+			rm -f "$pend"
 			log_warp_healer "$iface: polish applied without a rekey ($(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5")), the next handshake confirmed it"
 			return 0
 		fi
 		sleep 3
 	done
 	"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
+	rm -f "$pend"
 	log_warp_healer "$iface: polish did not handshake in ${left}s, the old profile is back"
 	return 1
 }
@@ -2626,6 +2659,10 @@ rollback_live_endpoint() {
 }
 
 # --- flap damping and canary confirmation ------------------------------------
+# The polish is easy to trigger but costs minutes of probing and a 1 MB speed test, so it runs
+# at most once per window and never twice for the same endpoint and colo.
+POLISH_MIN_SECS=7200
+
 # An endpoint that keeps failing live checks is suppressed for a while instead of being
 # re-adopted on the very next pass (BGP route-flap damping, RFC 2439, in miniature).
 DAMP_SECS=900
@@ -3743,16 +3780,30 @@ process_section() {
 	fi
 
 	if [ "$awg_autotune" != "0" ] && [ "$is_manual_action" -eq 0 ] && [ "$is_manual_trigger" -eq 0 ] && [ -f "$f_polish" ]; then
-		# applying is the disruptive part: the tune probes on the probe iface, then rekeys the
-		# live tunnel once. Kept to a quiet pass with the cooldown and the soak in place.
+		# a tune is minutes of probing and a speed test; one rate limit and a memory of what was
+		# already polished keep it from running after every switch
 		rm -f "$f_polish"
 		if [ "$proto" = "amneziawg" ] && check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
-			log_warp_healer "$iface: applying the AWG polish after the switch (no rekey, the next handshake confirms it)"
-			if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file" 1; then
-				rm -f "$fail_file" "$cd_file" "$bo_file"
-				return 0
+			now=$(date +%s)
+			pol_last="/tmp/warp-healer-polish-last.$iface"
+			pol_colo=$(get_trace_colo "$dev" 1 || true)
+			pol_ts=0; pol_ep=""; pol_cc=""
+			if [ -f "$pol_last" ]; then
+				IFS='|' read -r pol_ts pol_ep pol_cc < "$pol_last" 2>/dev/null || true
 			fi
-			rm -f "$f_polish"
+			case "$pol_ts" in ''|*[!0-9]*) pol_ts=0 ;; esac
+			if [ -n "$pol_ep" ] && [ "$pol_ep" = "$cur_ep" ] && [ "$pol_cc" = "${pol_colo:-?}" ]; then
+				log_warp_healer "$iface: $cur_ep on ${pol_colo:-?} was already polished, not repeating"
+			elif [ "$pol_ts" -gt 0 ] && [ "$((now - pol_ts))" -lt "$POLISH_MIN_SECS" ]; then
+				log_warp_healer "$iface: polish skipped, the previous one was $((now - pol_ts))s ago"
+			else
+				log_warp_healer "$iface: applying the AWG polish after the switch (no rekey, the next handshake confirms it)"
+				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-polish-cooldown.$iface" 1; then
+					printf "%s|%s|%s\n" "$(date +%s)" "$cur_ep" "${pol_colo:-?}" > "$pol_last"
+					rm -f "$fail_file" "$cd_file" "$bo_file"
+					return 0
+				fi
+			fi
 		fi
 	fi
 
@@ -4000,8 +4051,9 @@ process_section() {
 			# The live path answers but no probe could handshake: an AWG sweep can find out
 			# whether the profile is what blocks new sessions, so it outranks "keep the tunnel".
 			if { [ "${_TARGET_NO_HS:-0}" -eq 1 ] || [ "${_TARGET_NO_WORK:-0}" -eq 1 ]; } && \
-			   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && 			   [ "$((fail_count + 1))" -ge "$awg_autotune" ]; then
-				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
+			   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && \
+			   [ "$((fail_count + 1))" -ge "$awg_autotune" ]; then
+				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-target-cooldown.$iface"; then
 					rm -f "$fail_file" "$cd_file" "$bo_file"
 					return 0
 				fi
@@ -4489,7 +4541,11 @@ if [ "$_CLI_DIAG" -eq 1 ]; then
 fi
 
 config_foreach _collect_iface interface
-[ "$DRY_RUN" -eq 0 ] && cleanup_stale_iface_status
+if [ "$DRY_RUN" -eq 0 ]; then
+	revert_soft_pendings
+	log_rotate
+	cleanup_stale_iface_status
+fi
 start_watchdog
 
 if ! check_internet; then
