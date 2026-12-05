@@ -42,6 +42,31 @@ return view.extend({
 		return false;
 	},
 
+	renderHeaderBadges: function (rawStatus) {
+		var data = {};
+		try {
+			if (rawStatus)
+				data = JSON.parse(rawStatus);
+		} catch (e) {}
+		var curVer = (data && data.version) ? String(data.version) : this.appVersion;
+		var latestVer = (data && data.latest_version) ? String(data.latest_version) : '';
+		var nodes = [
+			E('span', {
+				'style': 'font-size:12px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--background-color-medium,#e5e7eb);color:var(--text-color-high,#374151);vertical-align:middle;'
+			}, 'v' + curVer.replace(/^v/i, ''))
+		];
+		if (this.isNewerVersion(latestVer, curVer)) {
+			nodes.push(E('a', {
+				'href': 'https://github.com/WIN4ig/warp-healer/releases/latest',
+				'target': '_blank',
+				'rel': 'noopener noreferrer',
+				'title': _('Open latest release on GitHub'),
+				'style': 'font-size:12px;font-weight:600;padding:2px 10px;border-radius:999px;background:#dcfce7;color:#166534;border:1px solid #86efac;text-decoration:none;vertical-align:middle;'
+			}, _('Update available: v%s').format(latestVer.replace(/^v/i, '')) + ' ↗'));
+		}
+		return nodes;
+	},
+
 	// one human age format for every "N ago" in the card; 0 is a real age ("0s ago"), not "no data"
 	fmtAge: function (secs) {
 		secs = Math.max(0, Math.round(Number(secs) || 0));
@@ -158,6 +183,15 @@ return view.extend({
 			self.lastStatus = res[0];
 			self.lastLog = res[1];
 			self.lastBusyKey = busyKey;
+
+			var hb = document.getElementById('warp-healer-header-badges');
+			if (hb) {
+				var newBadges = self.renderHeaderBadges(res[0]);
+				while (hb.firstChild)
+					hb.removeChild(hb.firstChild);
+				for (var b = 0; b < newBadges.length; b++)
+					hb.appendChild(newBadges[b]);
+			}
 
 			var cur = document.getElementById('warp-healer-status-box');
 			if (cur && cur.parentNode) {
@@ -518,26 +552,8 @@ return view.extend({
 			E('pre', { 'style': 'margin-top:6px;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:11px;line-height:1.35;padding:8px;background:var(--background-color-medium,#eee);border-radius:4px;' }, rawLog || _('Log is empty yet.'))
 		]);
 
-		var curVer = (data && data.version) ? String(data.version) : this.appVersion;
-		var latestVer = (data && data.latest_version) ? String(data.latest_version) : '';
-		var headerNodes = [
-			E('h3', { 'style': 'margin:0;' }, _('Current WARP Status')),
-			E('span', {
-				'style': 'font-size:11px;font-weight:600;padding:2px 7px;border-radius:999px;background:var(--background-color-medium,#e5e7eb);color:var(--text-color-high,#374151);'
-			}, 'v' + curVer.replace(/^v/i, ''))
-		];
-		if (self.isNewerVersion(latestVer, curVer)) {
-			headerNodes.push(E('a', {
-				'href': 'https://github.com/WIN4ig/warp-healer/releases/latest',
-				'target': '_blank',
-				'rel': 'noopener noreferrer',
-				'title': _('Open latest release on GitHub'),
-				'style': 'font-size:11px;font-weight:600;padding:2px 9px;border-radius:999px;background:#dcfce7;color:#166534;border:1px solid #86efac;text-decoration:none;'
-			}, _('Update available: v%s').format(latestVer.replace(/^v/i, '')) + ' ↗'));
-		}
-
 		return E('div', { 'class': 'cbi-section', 'id': 'warp-healer-status-box', 'style': 'margin-bottom:16px;' }, [
-			E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;' }, headerNodes),
+			E('h3', {}, _('Current WARP Status')),
 			E('div', {}, cards),
 			logBlock
 		]);
@@ -548,8 +564,7 @@ return view.extend({
 		var m, s, o;
 		var self = this;
 
-		m = new form.Map(conf, _('WARP-Healer'),
-			_('Monitors WARP availability via WireGuard/AmneziaWG and automatically changes the endpoint and port if connection issues are detected.'));
+		m = new form.Map(conf);
 
 		s = m.section(form.TypedSection, 'warp-healer', _('General Settings'));
 		s.anonymous = true;
@@ -690,12 +705,23 @@ return view.extend({
 		o.rmempty = false;
 		o.textvalue = listTextValue;
 
+		var pageHeader = E('div', { 'style': 'margin-bottom:12px;' }, [
+			E('h2', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;' }, [
+				E('span', {}, _('WARP-Healer')),
+				E('span', {
+					'id': 'warp-healer-header-badges',
+					'style': 'display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;'
+				}, this.renderHeaderBadges(data[2]))
+			]),
+			E('div', { 'class': 'cbi-map-descr' },
+				_('Monitors WARP availability via WireGuard/AmneziaWG and automatically changes the endpoint and port if connection issues are detected.'))
+		]);
 		var statusBox = this.renderStatusBox(data[2], data[3]);
 		this.lastStatus = data[2];
 		this.lastLog = data[3];
 
 		return m.render().then(function (mapEl) {
-			var container = E('div', {}, [ statusBox, mapEl ]);
+			var container = E('div', {}, [ pageHeader, statusBox, mapEl ]);
 			poll.add(function () {
 				return self.refreshStatusBox(false);
 			}, 5);
