@@ -226,4 +226,4 @@ shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
 
 ## Лицензия
 
-[MIT](LICENSE). Идеи и алгоритмы частично вдохновлены проектами [B1ays/detour](https://github.com/B1ays/detour) и [vernette/warpscout](https://github.com/vernette/warpscout).
+[MIT](LICENSE). Идеи и алгоритмы частично вдохновлены проектами [B1ays/detour](https://github.com/B1ays/detour), [vernette/warpscout](https://github.com/vernette/warpscout) и [dedikar/RR-WARP-Scanner](https://github.com/dedikar/RR-WARP-Scanner).

@@ -702,6 +702,7 @@ load format_awg_desc
 load parse_awg_tuple
 load split_endpoint
 load rand_u32
+load pick_word
 load rand_hex_bytes
 backup_initial_awg_once() { :; }
 write_status() { :; }
@@ -711,6 +712,7 @@ awg_history_file() { echo "$T/hist"; }
 gen_i1_quic() { return 1; }
 gen_i1_dns() { return 1; }
 gen_i1_stun() { return 1; }
+gen_i1_sip() { return 1; }
 pick_test_endpoints() { echo "9.9.9.9:443"; }
 setup_probe_iface() { return 0; }
 cleanup_probe_iface() { :; }
@@ -1012,8 +1014,69 @@ if [ "$i1_ready" -eq 1 ]; then
 		printf "%d", total
 	}')
 	[ "$bytes" = "1200" ] || fail "QUIC Initial mask is ${bytes} bytes, expected 1200"
+	load _i1_s2h
+	load rand_u32
+	load gen_i1_sip
+	_RAND_SEQ=0
+	sip_mask=$(gen_i1_sip "www.google.com") || fail "gen_i1_sip produced no mask"
+	printf "%s" "$sip_mask" | grep -Eq '^(<(b 0x[0-9a-fA-F]+|r [0-9]+|rc [0-9]+|rd [0-9]+|c|t)>)+$' || fail "gen_i1_sip invalid mask syntax: $sip_mask"
+	case "$sip_mask" in *"<rc 10>"*"<rc 8>"*"<rd 6>"*"<rc 16>"*"<rd 4>"*) ;; *) fail "gen_i1_sip missing expected dynamic tags" ;; esac
 	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, damping, canary, budget, live tuple, RFC 9001 I1"
 else
 	echo "WARN: openssl/hexdump missing or printf cannot emit raw bytes, RFC 9001 I1 checks were skipped" >&2
 	echo "OK: endpoint, URL, JSON, pool, subnets, AWG tuples, IATA, speed cache, damping, canary, budget, live tuple (I1 skipped)"
 fi
+
+# --- hourly auto-switch cap, manual grace, and tail-drop burst parsing --------
+load switch_stats_file_for
+load count_auto_switches_hour
+load hourly_switch_limit_reached
+SWF=$(switch_stats_file_for zzhcap)
+rm -f "$SWF"
+NOW_S=$(date +%s)
+printf "%s|search|1.1.1.1:2408\n%s|force-switch|1.1.1.2:2408\n%s|fallback|1.1.1.3:2408\n%s|search|1.1.1.4:2408\n%s|target|1.1.1.5:2408\n" \
+	"$((NOW_S - 4000))" "$((NOW_S - 100))" "$((NOW_S - 200))" "$((NOW_S - 300))" "$((NOW_S - 50))" > "$SWF"
+[ "$(count_auto_switches_hour zzhcap)" = "3" ] || fail "expected 3 auto switches in last hour, got $(count_auto_switches_hour zzhcap)"
+MAX_SWITCHES_HOUR=3
+hourly_switch_limit_reached zzhcap || fail "hourly_switch_limit_reached should trigger at 3/3"
+MAX_SWITCHES_HOUR=4
+hourly_switch_limit_reached zzhcap && fail "hourly_switch_limit_reached should not trigger at 3/4"
+MAX_SWITCHES_HOUR=0
+hourly_switch_limit_reached zzhcap && fail "hourly_switch_limit_reached must disable at 0"
+rm -f "$SWF"
+
+load manual_grace_file_for
+load mark_manual_grace
+load manual_grace_remaining
+load clear_manual_grace
+DRY_RUN=0
+MANUAL_GRACE_S=600
+mark_manual_grace zzmgr
+rem_mg=$(manual_grace_remaining zzmgr) || fail "expected active manual grace"
+[ "$rem_mg" -gt 550 ] || fail "expected ~600s remaining grace, got $rem_mg"
+clear_manual_grace zzmgr
+manual_grace_remaining zzmgr >/dev/null && fail "clear_manual_grace did not clear"
+
+load _ping_burst_parse
+PING_BIN="mock_ping"
+PING_MOCK=""
+mock_ping() { printf "%s\n" "$PING_MOCK"; }
+# Tail-drop suspect: seq=0,1 replied, seq=2,3 dropped (50% loss, tail_miss=2)
+PING_MOCK="64 bytes from 1.1.1.1: seq=0 ttl=57 time=20.1 ms
+64 bytes from 1.1.1.1: seq=1 ttl=57 time=21.2 ms
+4 packets transmitted, 2 packets received, 50% packet loss
+round-trip min/avg/max = 20.1/20.6/21.2 ms"
+out_pb=$(_ping_burst_parse zzdev 1.1.1.1 -4) || fail "_ping_burst_parse failed on mock tail-drop"
+[ "$out_pb" = "2|1|50|20|1" ] || fail "expected tail-drop suspect 2|1|50|20|1, got $out_pb"
+# Clean burst: all 4 replied
+PING_MOCK="64 bytes from 1.1.1.1: seq=0 ttl=57 time=20.1 ms
+64 bytes from 1.1.1.1: seq=1 ttl=57 time=21.2 ms
+64 bytes from 1.1.1.1: seq=2 ttl=57 time=22.0 ms
+64 bytes from 1.1.1.1: seq=3 ttl=57 time=21.0 ms
+4 packets transmitted, 4 packets received, 0% packet loss
+round-trip min/avg/max = 20.1/21.1/22.0 ms"
+out_pb=$(_ping_burst_parse zzdev 1.1.1.1 -4) || fail "_ping_burst_parse failed on clean mock"
+[ "$out_pb" = "4|3|0|21|0" ] || fail "expected clean burst 4|3|0|21|0, got $out_pb"
+unset -f mock_ping
+PING_BIN="/bin/ping"
+echo "OK: switch cap, manual grace, and tail-drop burst passed"

@@ -447,3 +447,18 @@ msgstr "Расширенные настройки"
 
 msgid "Rarely needed: base Internet check, latency thresholds, logging. Everything else is editable in UCI only."
 msgstr "Нужно редко: проверка базового Интернета, пороги задержки, журнал. Остальное настраивается только через UCI."
+
+msgid "Starting..."
+msgstr "Запуск..."
+
+msgid "Hourly switch limit reached; kept current"
+msgstr "Лимит замен в час достигнут; оставлен текущий"
+
+msgid "Manual selection grace active"
+msgstr "Пауза после ручного выбора активна"
+
+msgid "Interface starting (handshake grace)"
+msgstr "Интерфейс запускается (пауза рукопожатия)"
+
+msgid "Recovered via local UDP port rebind"
+msgstr "Восстановлен перепривязкой локального UDP-порта"

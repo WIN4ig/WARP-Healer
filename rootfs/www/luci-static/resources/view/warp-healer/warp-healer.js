@@ -124,6 +124,10 @@ return view.extend({
 			'Cannot determine current node': _('Cannot determine current node'),
 			'Manual endpoint switch failed; kept current': _('Manual endpoint switch failed; kept current'),
 			'Manual endpoint switch failed': _('Manual endpoint switch failed'),
+			'Hourly switch limit reached; kept current': _('Hourly switch limit reached; kept current'),
+			'Manual selection grace active': _('Manual selection grace active'),
+			'Interface starting (handshake grace)': _('Interface starting (handshake grace)'),
+			'Recovered via local UDP port rebind': _('Recovered via local UDP port rebind'),
 			'Base Internet unavailable': _('Base Internet unavailable')
 		};
 		var res = map[msg] || msg;
@@ -283,6 +287,7 @@ return view.extend({
 		var stateMap = {
 			'ok': { text: _('Working'), color: '#2b8a3e' },
 			'fallback': { text: _('Reserve WARP'), color: '#0284c7' },
+			'starting': { text: _('Starting...'), color: '#0284c7' },
 			'searching': { text: _('Searching endpoint...'), color: '#d97706' },
 			'autotune': { text: _('Tuning AWG...'), color: '#1d4ed8' },
 			'no_inet': { text: _('No base Internet'), color: '#dc2626' },
