@@ -2,26 +2,46 @@
 'require view';
 'require form';
 'require uci';
-'require fs';
+'require rpc';
 'require ui';
 'require poll';
 'require tools.widgets as widgets';
 
 var pinginfo = _('Used only to verify if Internet access is available (simple ping)');
 
+var callWhStatus = rpc.declare({
+	object: 'warp-healer',
+	method: 'status',
+	expect: {}
+});
+
+var callWhLog = rpc.declare({
+	object: 'warp-healer',
+	method: 'log',
+	expect: { 'log': '' }
+});
+
+var callWhAction = rpc.declare({
+	object: 'warp-healer',
+	method: 'action',
+	params: [ 'op', 'iface', 'endpoint' ],
+	expect: {}
+});
+
 return view.extend({
-	appVersion: '1.0.7',
-	pendingOp: null,
-	lastStatus: undefined,
-	lastLog: undefined,
+	appVersion: '1.1.0',
+	pendingOps: {},
+	pollInFlight: false,
+	lastStatus: null,
+	lastLog: '',
 	lastBusyKey: '',
 
 	load: function () {
 		return Promise.all([
 			uci.load('warp-healer'),
 			uci.load('network'),
-			fs.read('/tmp/warp-healer-status.json').catch(function () { return null; }),
-			fs.read('/tmp/warp-healer-log.txt').catch(function () { return ''; })
+			callWhStatus().catch(function () { return null; }),
+			callWhLog().catch(function () { return ''; })
 		]);
 	},
 
@@ -42,12 +62,11 @@ return view.extend({
 		return false;
 	},
 
-	renderHeaderBadges: function (rawStatus) {
-		var data = {};
-		try {
-			if (rawStatus)
-				data = JSON.parse(rawStatus);
-		} catch (e) {}
+	renderHeaderBadges: function (statusData) {
+		var data = (statusData && typeof statusData === 'object') ? statusData : {};
+		if (typeof statusData === 'string') {
+			try { data = JSON.parse(statusData); } catch (e) {}
+		}
 		var curVer = (data && data.version) ? String(data.version) : this.appVersion;
 		var latestVer = (data && data.latest_version) ? String(data.latest_version) : '';
 		var nodes = [
@@ -142,55 +161,63 @@ return view.extend({
 
 	refreshStatusBox: function (force) {
 		var self = this;
+		if (!force && self.pollInFlight)
+			return Promise.resolve();
+		self.pollInFlight = true;
 		return Promise.all([
-			fs.read('/tmp/warp-healer-status.json').catch(function () { return null; }),
-			fs.read('/tmp/warp-healer-log.txt').catch(function () { return ''; })
+			callWhStatus().catch(function () { return undefined; }),
+			callWhLog().catch(function () { return undefined; })
 		]).then(function (res) {
-			var parsed = null;
+			self.pollInFlight = false;
+			var statusObj = (res[0] !== undefined) ? res[0] : self.lastStatus;
+			var logText = (res[1] !== undefined) ? res[1] : self.lastLog;
+			var parsed = (statusObj && typeof statusObj === 'object') ? statusObj : null;
 			var items = [];
-			if (res[0]) {
-				try {
-					parsed = JSON.parse(res[0]);
-					items = Array.isArray(parsed.interfaces) ? parsed.interfaces : (parsed.iface ? [parsed] : []);
-				} catch (e) {}
+			if (parsed) {
+				items = Array.isArray(parsed.interfaces) ? parsed.interfaces : (parsed.iface ? [parsed] : []);
 			}
 
-			if (self.pendingOp) {
-				var opAge = Date.now() - self.pendingOp.startedAt;
-				// autotune: 240 s candidate budget + 90 s soak + checks, so keep the buttons busy long enough
-				var maxWait = (self.pendingOp.action === 'autotune') ? 420000
-					: (self.pendingOp.action === 'switch' || self.pendingOp.action === 'switch_node') ? 120000 : 60000;
+			var nowMs = Date.now();
+			var opKeys = Object.keys(self.pendingOps);
+			for (var k = 0; k < opKeys.length; k++) {
+				var opIf = opKeys[k];
+				var op = self.pendingOps[opIf];
+				var opAge = nowMs - op.startedAt;
+				var maxWait = (op.action === 'autotune') ? 420000
+					: (op.action === 'switch' || op.action === 'switch_node') ? 120000 : 60000;
 				if (opAge > maxWait) {
-					self.pendingOp = null;
-				} else if (items.length) {
-					for (var i = 0; i < items.length; i++) {
-						if (items[i].iface === self.pendingOp.iface) {
-							if (items[i].state === 'searching' || items[i].state === 'autotune') {
-								self.pendingOp.seenActive = true;
-							} else if (self.pendingOp.seenActive) {
-								self.pendingOp = null;
-							} else if ((self.pendingOp.action === 'trigger' || self.pendingOp.action === 'restore' || self.pendingOp.action === 'use_ep' ||
-							            self.pendingOp.action === 'switch' || self.pendingOp.action === 'switch_node') &&
-							           Number(items[i].updated_epoch || 0) > self.pendingOp.baseEpoch && opAge > 1200) {
-								self.pendingOp = null;
-							}
-							break;
+					delete self.pendingOps[opIf];
+					continue;
+				}
+				for (var i = 0; i < items.length; i++) {
+					if (items[i].iface === opIf) {
+						if (items[i].state === 'searching' || items[i].state === 'autotune') {
+							op.seenActive = true;
+						} else if (op.seenActive) {
+							delete self.pendingOps[opIf];
+						} else if (Number(items[i].updated_epoch || 0) > op.baseEpoch && opAge > 1200) {
+							delete self.pendingOps[opIf];
 						}
+						break;
 					}
 				}
 			}
 
-			var busyKey = self.pendingOp ? (self.pendingOp.iface + ':' + self.pendingOp.action) : '';
-			if (!force && res[0] === self.lastStatus && res[1] === self.lastLog && busyKey === self.lastBusyKey)
+			var statusSig = statusObj ? JSON.stringify(statusObj) : '';
+			var busyKey = Object.keys(self.pendingOps).sort().map(function (n) {
+				return n + ':' + self.pendingOps[n].action;
+			}).join(',');
+			var prevSig = self.lastStatus ? JSON.stringify(self.lastStatus) : '';
+			if (!force && statusSig === prevSig && logText === self.lastLog && busyKey === self.lastBusyKey)
 				return;
 
-			self.lastStatus = res[0];
-			self.lastLog = res[1];
+			self.lastStatus = statusObj;
+			self.lastLog = logText;
 			self.lastBusyKey = busyKey;
 
 			var hb = document.getElementById('warp-healer-header-badges');
 			if (hb) {
-				var newBadges = self.renderHeaderBadges(res[0]);
+				var newBadges = self.renderHeaderBadges(statusObj);
 				while (hb.firstChild)
 					hb.removeChild(hb.firstChild);
 				for (var b = 0; b < newBadges.length; b++)
@@ -210,7 +237,7 @@ return view.extend({
 				var prevScrollTop = oldPre ? oldPre.scrollTop : 0;
 				var wasAtBottom = oldPre ? (oldPre.scrollTop + oldPre.clientHeight >= oldPre.scrollHeight - 16) : false;
 
-				var fresh = self.renderStatusBox(res[0], res[1]);
+				var fresh = self.renderStatusBox(statusObj, logText);
 				var newDets = fresh.querySelectorAll('details[data-det-id]');
 				for (var d2 = 0; d2 < newDets.length; d2++) {
 					if (openMap[newDets[d2].getAttribute('data-det-id')])
@@ -225,40 +252,40 @@ return view.extend({
 						newPre.scrollTop = wasAtBottom ? newPre.scrollHeight : prevScrollTop;
 				}
 			}
+		}).catch(function () {
+			self.pollInFlight = false;
 		});
 	},
 
-	execAction: function (args, msg, opInfo) {
+	execAction: function (op, iface, endpoint, msg, actionTag) {
 		var self = this;
-		if (opInfo) {
+		if (actionTag && iface) {
 			var baseEpoch = 0;
-			if (self.lastStatus) {
-				try {
-					var curData = JSON.parse(self.lastStatus);
-					var curList = Array.isArray(curData.interfaces) ? curData.interfaces : (curData.iface ? [curData] : []);
-					for (var i = 0; i < curList.length; i++) {
-						if (curList[i].iface === opInfo.iface) {
-							baseEpoch = Number(curList[i].updated_epoch || 0);
-							break;
-						}
+			var curData = self.lastStatus;
+			if (curData && typeof curData === 'object') {
+				var curList = Array.isArray(curData.interfaces) ? curData.interfaces : (curData.iface ? [curData] : []);
+				for (var i = 0; i < curList.length; i++) {
+					if (curList[i].iface === iface) {
+						baseEpoch = Number(curList[i].updated_epoch || 0);
+						break;
 					}
-				} catch (e) {}
+				}
 			}
-			self.pendingOp = {
-				iface: opInfo.iface || '',
-				action: opInfo.action || '',
+			self.pendingOps[iface] = {
+				action: actionTag,
 				startedAt: Date.now(),
 				baseEpoch: baseEpoch,
 				seenActive: false
 			};
 		}
 
-		return fs.exec('/usr/bin/warp-healer', args).then(function (res) {
-			var code = (res && typeof res.code === 'number') ? res.code : 0;
-			if (code !== 0) {
-				self.pendingOp = null;
+		return callWhAction(op, iface || '', endpoint || '').then(function (res) {
+			var ok = !res || res.ok !== false;
+			if (!ok) {
+				if (actionTag && iface)
+					delete self.pendingOps[iface];
 				self.refreshStatusBox(true);
-				var why = ((res && res.stderr) || '').trim() || ('exit ' + code);
+				var why = (res && res.error) ? String(res.error) : ('exit ' + ((res && res.code != null) ? res.code : 1));
 				ui.addNotification(null, E('p', _('Execution error: %s').format(why)), 'error');
 				return;
 			}
@@ -268,18 +295,19 @@ return view.extend({
 			window.setTimeout(function () { self.refreshStatusBox(false); }, 700);
 			window.setTimeout(function () { self.refreshStatusBox(false); }, 1800);
 		}).catch(function (err) {
-			self.pendingOp = null;
+			if (actionTag && iface)
+				delete self.pendingOps[iface];
 			self.refreshStatusBox(true);
 			ui.addNotification(null, E('p', _('Execution error: %s').format(err.message)), 'error');
 		});
 	},
 
-	renderStatusBox: function (rawStatus, rawLog) {
+	renderStatusBox: function (statusData, rawLog) {
 		var self = this;
-		var data = {};
-		try {
-			if (rawStatus) data = JSON.parse(rawStatus);
-		} catch (e) {}
+		var data = (statusData && typeof statusData === 'object') ? statusData : {};
+		if (typeof statusData === 'string') {
+			try { data = JSON.parse(statusData); } catch (e) {}
+		}
 
 		var list = Array.isArray(data.interfaces) ? data.interfaces : [];
 		if (!list.length && data.iface) list = [data];
@@ -306,11 +334,13 @@ return view.extend({
 				: '—';
 			var rtt = s.rtt_ms ? s.rtt_ms + ' ' + _('ms') : '—';
 			var hs = (s.handshake_age_s !== '' && s.handshake_age_s !== undefined)
-				? _('%ss ago').format(s.handshake_age_s)
+				? self.fmtAge(s.handshake_age_s)
 				: '—';
-			var isPendingThis = !!(self.pendingOp && self.pendingOp.iface === s.iface);
-			var isBusy = (s.state === 'searching' || s.state === 'autotune' || isPendingThis);
-			var activeAction = isPendingThis ? self.pendingOp.action : (s.state === 'autotune' ? 'autotune' : (s.state === 'searching' ? 'switch' : ''));
+			var pendingThis = self.pendingOps[s.iface] || null;
+			var isBusy = (s.state === 'searching' || s.state === 'autotune' || !!pendingThis);
+			var activeAction = pendingThis ? pendingThis.action : (s.state === 'autotune' ? 'autotune' : (s.state === 'searching' ? 'switch' : ''));
+			var ifProto = uci.get('network', s.iface, 'proto');
+			var isAwg = (ifProto === 'amneziawg');
 
 			var btnCheckLabel = (activeAction === 'trigger') ? _('Testing...') : _('Test tunnel');
 			var btnSwitchLabel = (activeAction === 'switch') ? _('Switching...') : _('Switch endpoint');
@@ -325,9 +355,9 @@ return view.extend({
 					'disabled': isBusy ? 'disabled' : null,
 					'click': ui.createHandlerFn(self, function () {
 						return self.execAction(
-							['--trigger', s.iface],
+							'trigger', s.iface, '',
 							_('Check started for %s.').format(s.iface),
-							{ iface: s.iface, action: 'trigger' }
+							'trigger'
 						);
 					})
 				}, btnCheckLabel),
@@ -336,9 +366,9 @@ return view.extend({
 					'disabled': isBusy ? 'disabled' : null,
 					'click': ui.createHandlerFn(self, function () {
 						return self.execAction(
-							['--force-switch', s.iface],
+							'force-switch', s.iface, '',
 							_('Searching new endpoint for %s.').format(s.iface),
-							{ iface: s.iface, action: 'switch' }
+							'switch'
 						);
 					})
 				}, btnSwitchLabel),
@@ -347,20 +377,20 @@ return view.extend({
 					'disabled': isBusy ? 'disabled' : null,
 					'click': ui.createHandlerFn(self, function () {
 						return self.execAction(
-							['--force-switch-node', s.iface],
+							'force-switch-node', s.iface, '',
 							_('Searching another node for %s.').format(s.iface),
-							{ iface: s.iface, action: 'switch_node' }
+							'switch_node'
 						);
 					})
 				}, btnSwitchNodeLabel),
 				E('button', {
 					'class': 'cbi-button cbi-button-neutral',
-					'disabled': isBusy ? 'disabled' : null,
+					'disabled': (isBusy || !isAwg) ? 'disabled' : null,
 					'click': ui.createHandlerFn(self, function () {
 						return self.execAction(
-							['--force-autotune', s.iface],
+							'force-autotune', s.iface, '',
 							_('Started 2-stage AWG parameter tuning for %s.').format(s.iface),
-							{ iface: s.iface, action: 'autotune' }
+							'autotune'
 						);
 					})
 				}, btnTuneLabel)
@@ -372,9 +402,9 @@ return view.extend({
 					'disabled': isBusy ? 'disabled' : null,
 					'click': ui.createHandlerFn(self, function () {
 						return self.execAction(
-							['--restore-awg', s.iface],
+							'restore-awg', s.iface, '',
 							_('Restoring initial AWG profile for %s.').format(s.iface),
-							{ iface: s.iface, action: 'restore' }
+							'restore'
 						);
 					})
 				}, btnRestoreLabel));
@@ -419,7 +449,7 @@ return view.extend({
 						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Switches (24 h)')),
 						E('strong', {}, String(s.switches_24h || 0) +
 							(s.last_switch_ts
-								? ' · ' + self.fmtAge(Math.max(0, Math.round(Date.now() / 1000 - s.last_switch_ts)))
+								? ' · ' + self.fmtAge(Math.max(0, Math.round((Number(s.updated_epoch || data.updated_epoch || 0) || Math.round(Date.now() / 1000)) - s.last_switch_ts)))
 								: ''))
 					]),
 					E('div', { 'title': _('Time since last WireGuard/AmneziaWG handshake') }, [
@@ -466,9 +496,9 @@ return view.extend({
 									'disabled': isBusy ? 'disabled' : null,
 									'click': ui.createHandlerFn(self, function () {
 										return self.execAction(
-											['--use-endpoint', s.iface, item.ep],
+											'use-endpoint', s.iface, item.ep,
 											_('Switching %s to %s.').format(s.iface, item.ep),
-											{ iface: s.iface, action: 'use_ep' }
+											'use_ep'
 										);
 									})
 								}, _('Use')));
@@ -480,7 +510,7 @@ return view.extend({
 								'disabled': isBusy ? 'disabled' : null,
 								'click': ui.createHandlerFn(self, function () {
 									return self.execAction(
-										['--drop-endpoint', s.iface, item.ep],
+										'drop-endpoint', s.iface, item.ep,
 										_('Removed %s from pool.').format(item.ep),
 										null
 									);
@@ -536,7 +566,7 @@ return view.extend({
 					'class': 'cbi-button cbi-button-action',
 					'style': 'margin-left:10px;',
 					'click': ui.createHandlerFn(self, function () {
-						return self.execAction(['--trigger'], _('WARP check started.'));
+						return self.execAction('trigger', '', '', _('WARP check started.'), null);
 					})
 				}, _('Test tunnel'))
 			])
@@ -550,7 +580,7 @@ return view.extend({
 					'class': 'cbi-button cbi-button-neutral',
 					'style': 'padding:2px 8px;font-size:11px;',
 					'click': ui.createHandlerFn(self, function () {
-						return self.execAction(['--clear-log'], _('Service log cleared.'));
+						return self.execAction('clear-log', '', '', _('Service log cleared.'), null);
 					})
 				}, _('Clear log'))
 			]),
@@ -681,10 +711,18 @@ return view.extend({
 		};
 
 		o = s.option(form.DynamicList, 'checks', _('Checks (domain, IP)'),
-			_('Domain, IP, ping:host'));
+			_('Domain, IP, ping:host, tcp:host:port'));
 		o.datatype = 'string';
 		o.placeholder = 'ntc.party';
+		o.optional = false;
 		o.rmempty = false;
+		o.validate = function (section_id, value) {
+			var vals = Array.isArray(value) ? value : (value ? [value] : []);
+			vals = vals.map(function (v) { return String(v).trim(); }).filter(Boolean);
+			if (!vals.length)
+				return _('Add at least one check target.');
+			return true;
+		};
 
 		o = s.option(form.ListValue, 'node_mode', _('Node filter'),
 			_('By IATA code'));
@@ -700,6 +738,15 @@ return view.extend({
 		o.datatype = 'string';
 		o.placeholder = 'HEL';
 		o.rmempty = true;
+		o.validate = function (section_id, value) {
+			var vals = Array.isArray(value) ? value : (value ? [value] : []);
+			for (var i = 0; i < vals.length; i++) {
+				var v = String(vals[i]).trim();
+				if (v && !/^[A-Za-z0-9_-]{2,8}$/.test(v))
+					return _('Use 3-letter IATA node codes (e.g. HEL, ARN, DME).');
+			}
+			return true;
+		};
 
 		o = s.option(form.ListValue, 'awg_autotune', _('AWG autotune'),
 			_('Tune on fail'));

@@ -53,7 +53,9 @@ n=$(printf '%s\n' "$assets" | wc -l)
 sums_url="$(printf '%s\n' "$assets" | head -n 1 | sed 's#/[^/]*$#/SHA256SUMS#')"
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/warp-healer-install.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT INT TERM
+trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"; exit 130' INT
+trap 'rm -rf "$TMP"; exit 143' TERM
 
 # Only a 404 means the release really publishes no checksums; a 403/5xx or a dead connection
 # is a different problem and must not be reported as "no SHA256SUMS".
@@ -104,6 +106,7 @@ apk add --allow-untrusted "$TMP"/*.apk
 # needs a nudge here (a second restart would kill the pass postinst just started)
 /etc/init.d/rpcd reload 2>/dev/null || true
 rm -f /tmp/luci-indexcache* 2>/dev/null || true
+rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
 
 echo
 echo "installed:"

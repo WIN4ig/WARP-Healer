@@ -29,12 +29,15 @@ x"
 bad_name "wan 6"
 bad_name "wan/6"
 bad_name "../wan6"
+bad_name "."
+bad_name ".."
 
 T=/tmp/warp-healer-test.$$
 mkdir -p "$T"
 trap 'rm -rf "$T"' EXIT
 
 # --- endpoint validation / endpoint formatting -------------------------------
+load is_valid_ipv6
 load is_valid_endpoint
 load split_endpoint
 load format_endpoint
@@ -56,6 +59,8 @@ bad "8.47.69.40:65536"
 bad "example.com:443"
 bad "1.2.3.4:80:90"
 bad "[2606:4700:4700::1111]"
+bad "[::::]:443"
+bad "[::]:443"
 
 split_endpoint "1.2.3.4:443" || fail "split_endpoint IPv4"
 [ "$_EP_HOST" = "1.2.3.4" ] && [ "$_EP_PORT" = "443" ] || fail "split_endpoint IPv4 values"
@@ -108,6 +113,14 @@ out=$(resolve_all_in_dev zzdev dead.example) || true
 [ -z "$out" ] || fail "negative cache ignored for dead.example"
 printf "old.example|NEG|-|1000000000\n" > "$DC"
 dns_cache_get zzdev old.example NEG && fail "stale NEG marker honoured"
+
+# NEG_AAAA marker: an IPv4-only domain caches the missing AAAA answer for DNS_NA_TTL_S
+load resolve_qtype_in_dev
+DNS_NA_TTL_S=300
+printf "ipv4only.example|NEG_AAAA|-|%s|\n" "$(date +%s)" > "$DC"
+resolve_doh_in_dev() { fail "resolve_doh_in_dev must not be called when NEG_AAAA is cached"; }
+resolve_qtype_in_dev zzdev ipv4only.example AAAA && fail "expected failure from cached NEG_AAAA"
+unset -f resolve_doh_in_dev
 
 # resolver-down marker: no DNS at all for DNS_DOWN_TTL_S after a connection failure
 dns_mark_resolver_down zzdev
@@ -556,6 +569,7 @@ load soft_wait_window
 soft_wait_window 121 && fail "a session past 120 s must not be polished"
 
 if [ -d /sys/class/net/lo ]; then
+	load _save_awg_uci_state
 	load apply_awg_params_soft
 	load format_awg_desc
 	load format_awg_tuple
@@ -1119,9 +1133,23 @@ dns_forget_host() { :; }
 CHECK_DELAY=1
 MAX_HTTP_MS=3000
 PROBE_IFACE=wh_probe
+# fast ucode backend + curl fallback checks
+_tcp_has_ucode() { return 0; }
+_tcp_probe_ucode() { printf "12"; }
+run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" || fail "tcp: ucode open port must pass"
+MAX_HTTP_MS=10
+run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" && fail "tcp: ucode slow connect must fail > MAX_HTTP_MS"
+MAX_HTTP_MS=3000
+_tcp_probe_ucode() { return 1; }
+run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" && fail "tcp: ucode failure must fail"
+unset -f _tcp_probe_ucode
+
+_tcp_has_ucode() { return 1; }
 MOCK_TC="0.028"
 curl() { printf "%s" "$MOCK_TC"; }
 run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" || fail "tcp: open port must pass"
+MOCK_TC="0.000500"
+run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" || fail "tcp: sub-ms connect must pass (not truncate to 0)"
 MOCK_TC="0.000000"
 run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" && fail "tcp: closed port must fail"
 MOCK_TC="3.500"
@@ -1129,5 +1157,22 @@ run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" && fail "tcp: slow conn
 resolve_targets_for_url() { echo "example.com:443:1.2.3.4"; }
 MOCK_TC="0.030"
 run_parsed_check "$PROBE_IFACE" "tcp:example.com:443" || fail "tcp: domain target must pass"
-unset -f curl resolve_targets_for_url log_warp_healer dns_forget_host
+unset -f curl _tcp_has_ucode resolve_targets_for_url log_warp_healer dns_forget_host
+
+load revert_soft_pendings
+if [ -d /sys/class/net/lo ]; then
+	_RST_CALLED=""
+	get_wg_tool() { printf "awg"; }
+	awg_supports_padding() { return 0; }
+	log_warp_healer() { :; }
+	awg() { _RST_CALLED="$*"; return 0; }
+	printf "4|40|70|<b 0x01>|||||1|16-128\n" > /tmp/warp-healer-soft-pending.lo
+	revert_soft_pendings
+	case "$_RST_CALLED" in
+		*"set lo "*content-padding-addition\ 16-128*"random-trailers on"*) ;;
+		*) fail "revert_soft_pendings failed 10-field parse: $_RST_CALLED" ;;
+	esac
+	[ ! -f /tmp/warp-healer-soft-pending.lo ] || fail "revert_soft_pendings did not remove marker"
+	unset -f get_wg_tool awg_supports_padding log_warp_healer awg
+fi
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"

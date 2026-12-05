@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=warp-healer
-PKG_VERSION:=1.0.7
+PKG_VERSION:=1.1.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=WARP-Healer contributors
@@ -73,6 +73,14 @@ define Package/warp-healer/prerm
 exit 0
 endef
 
+define Package/warp-healer/postrm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	[ ! -x /usr/bin/warp-healer ] && rm -f /tmp/warp-healer-was-enabled
+}
+exit 0
+endef
+
 define Package/luci-app-warp-healer
   SECTION:=luci
   CATEGORY:=LuCI
@@ -89,10 +97,11 @@ endef
 
 define Package/luci-app-warp-healer/install
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/warp-healer
-	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d
+	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d $(1)/usr/libexec/rpcd
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/www/luci-static/resources/view/warp-healer/warp-healer.js $(1)/www/luci-static/resources/view/warp-healer/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/share/luci/menu.d/luci-app-warp-healer.json $(1)/usr/share/luci/menu.d/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/share/rpcd/acl.d/luci-app-warp-healer.json $(1)/usr/share/rpcd/acl.d/
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/rootfs/usr/libexec/rpcd/warp-healer $(1)/usr/libexec/rpcd/
 endef
 
 define Package/luci-app-warp-healer/postinst
@@ -100,6 +109,7 @@ define Package/luci-app-warp-healer/postinst
 [ -n "$${IPKG_INSTROOT}" ] || {
 	/etc/init.d/rpcd reload 2>/dev/null || true
 	rm -f /tmp/luci-indexcache* 2>/dev/null
+	rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
 }
 exit 0
 endef

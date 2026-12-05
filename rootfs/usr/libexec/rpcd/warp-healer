@@ -1,0 +1,126 @@
+#!/usr/bin/ucode
+'use strict';
+
+import { stdin, readfile, popen } from 'fs';
+
+const BIN = '/usr/bin/warp-healer';
+const STATUS_FILE = '/tmp/warp-healer-status.json';
+const LOG_FILE = '/tmp/warp-healer-log.txt';
+
+function is_safe_name(s) {
+	return type(s) == 'string' && length(s) > 0 && s != '.' && s != '..' && match(s, /^[A-Za-z0-9_.-]+$/) != null;
+}
+
+function run_capture(args) {
+	let cmd = BIN;
+	for (let a in args) {
+		cmd += " '" + replace(a, "'", "'\\''") + "'";
+	}
+	let p = popen(cmd + ' 2>&1', 'r');
+	if (!p)
+		return { code: 127, out: '' };
+	let out = p.read('all') ?? '';
+	let rc = p.close();
+	return { code: rc, out: out };
+}
+
+if (ARGV[0] == 'list') {
+	printf('%J\n', {
+		status: {},
+		log: {},
+		diag: {},
+		action: {
+			op: 'string',
+			iface: 'string',
+			endpoint: 'string'
+		}
+	});
+	exit(0);
+}
+
+if (ARGV[0] == 'call') {
+	let method = ARGV[1];
+
+	if (method == 'status') {
+		let raw = readfile(STATUS_FILE);
+		if (raw && length(raw) > 0) {
+			try {
+				let parsed = json(raw);
+				if (type(parsed) == 'object') {
+					printf('%J\n', parsed);
+					exit(0);
+				}
+			} catch (e) {}
+		}
+		let r = run_capture(['--status']);
+		if (r.out && length(r.out) > 0) {
+			try {
+				let parsed = json(r.out);
+				if (type(parsed) == 'object') {
+					printf('%J\n', parsed);
+					exit(0);
+				}
+			} catch (e) {}
+		}
+		printf('%J\n', { version: '', latest_version: '', updated: '', updated_epoch: 0, interfaces: [] });
+		exit(0);
+	}
+
+	if (method == 'log') {
+		let raw = readfile(LOG_FILE) ?? '';
+		printf('%J\n', { log: raw });
+		exit(0);
+	}
+
+	if (method == 'diag') {
+		let r = run_capture(['--diag']);
+		printf('%J\n', { report: r.out });
+		exit(0);
+	}
+
+	if (method == 'action') {
+		let input = '';
+		let chunk;
+		while ((chunk = stdin.read(4096)) != null && length(chunk) > 0)
+			input += chunk;
+		let req = {};
+		if (length(input) > 0) {
+			try { req = json(input); } catch (e) { req = {}; }
+		}
+		if (type(req) != 'object') req = {};
+		let op = req.op ?? '';
+		let iface = req.iface ?? '';
+		let ep = req.endpoint ?? '';
+		let cmdArgs = null;
+
+		if (op == 'trigger' || op == 'force-switch' || op == 'force-switch-node' || op == 'force-autotune') {
+			if (iface != '' && !is_safe_name(iface)) {
+				printf('%J\n', { ok: false, error: 'invalid iface' });
+				exit(0);
+			}
+			cmdArgs = (iface != '') ? ['--' + op, iface] : ['--' + op];
+		} else if (op == 'restore-awg') {
+			if (!is_safe_name(iface)) {
+				printf('%J\n', { ok: false, error: 'invalid iface' });
+				exit(0);
+			}
+			cmdArgs = ['--restore-awg', iface];
+		} else if (op == 'use-endpoint' || op == 'drop-endpoint') {
+			if (!is_safe_name(iface) || type(ep) != 'string' || length(ep) == 0 || match(ep, /^[A-Za-z0-9_.:[\]-]+$/) == null) {
+				printf('%J\n', { ok: false, error: 'invalid arguments' });
+				exit(0);
+			}
+			cmdArgs = ['--' + op, iface, ep];
+		} else if (op == 'clear-log') {
+			cmdArgs = ['--clear-log'];
+		} else {
+			printf('%J\n', { ok: false, error: 'unknown op' });
+			exit(0);
+		}
+
+		let rc = system([BIN, ...cmdArgs]);
+		printf('%J\n', { ok: (rc == 0), code: rc });
+		exit(0);
+	}
+}
+exit(1);

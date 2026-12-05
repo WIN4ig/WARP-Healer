@@ -27,7 +27,6 @@ echo "$$" > "$STAMP"
 	cur=$(cat "$STAMP" 2>/dev/null)
 	[ "$cur" = "$$" ] || exit 0
 	rm -f "$STAMP"
-	: > /tmp/warp-healer-recheck
-	/usr/bin/warp-healer >/dev/null 2>&1
+	/usr/bin/warp-healer --recheck >/dev/null 2>&1
 ) &
 exit 0

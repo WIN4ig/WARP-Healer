@@ -334,8 +334,8 @@ msgstr "Этот интерфейс уже настроен в другой ст
 msgid "Checks (domain, IP)"
 msgstr "Проверки (домен, IP)"
 
-msgid "Domain, IP, ping:host"
-msgstr "Домен, IP, ping:хост"
+msgid "Domain, IP, ping:host, tcp:host:port"
+msgstr "Домен, IP, ping:хост, tcp:хост:порт"
 
 msgid "Node filter"
 msgstr "Фильтр нод"
@@ -462,3 +462,9 @@ msgstr "Интерфейс запускается (пауза рукопожат
 
 msgid "Recovered via local UDP port rebind"
 msgstr "Восстановлен перепривязкой локального UDP-порта"
+
+msgid "Add at least one check target."
+msgstr "Добавьте хотя бы одну цель проверки."
+
+msgid "Use 3-letter IATA node codes (e.g. HEL, ARN, DME)."
+msgstr "Используйте 3-буквенные IATA-коды нод (напр. HEL, ARN, DME)."
