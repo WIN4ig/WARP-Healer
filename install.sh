@@ -4,6 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
 #   sh install.sh              # same, from a local copy: latest release
 #   sh install.sh v1.0.0       # pin a release tag
+#   WARP_HEALER_RU=1 sh install.sh  # non-interactive: 1=install ru, 0=skip prompt
 #
 # The current configuration in /etc/config/warp-healer is never overwritten.
 set -eu
@@ -57,6 +58,28 @@ n=$(printf '%s\n' "$assets" | wc -l)
 }
 # checksums are published next to the packages; verify them when the release has them
 sums_url="$(printf '%s\n' "$assets" | head -n 1 | sed 's#/[^/]*$#/SHA256SUMS#')"
+
+install_ru="0"
+ru_ans="${WARP_HEALER_RU:-}"
+if [ -z "$ru_ans" ] && [ -t 1 ]; then
+	if [ -t 0 ]; then
+		printf "Install Russian LuCI localization (luci-i18n-warp-healer-ru)? [y/N]: "
+		read -r ru_ans || ru_ans=""
+	elif ( exec </dev/tty ) 2>/dev/null; then
+		printf "Install Russian LuCI localization (luci-i18n-warp-healer-ru)? [y/N]: "
+		read -r ru_ans </dev/tty || ru_ans=""
+	fi
+fi
+case "$ru_ans" in
+	[yY]|[yY][eE][sS]|1) install_ru="1" ;;
+esac
+if [ "$install_ru" != "1" ]; then
+	assets=$(printf '%s\n' "$assets" | grep -v '/luci-i18n-warp-healer-ru[-_]') || assets=""
+	[ -n "$assets" ] || {
+		echo "warp-healer: no core .${PKG_EXT} packages found" >&2
+		exit 1
+	}
+fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/warp-healer-install.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT

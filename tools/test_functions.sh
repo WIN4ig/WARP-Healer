@@ -1906,10 +1906,16 @@ UBEOF
 	    -e "s#/tmp/luci-#$_inst_t/cache/luci-#g" \
 	    "$INSTALL_SRC" > "$_inst_t/install_test.sh"
 	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
-		sh "$_inst_t/install_test.sh" >/dev/null || fail "install.sh opkg flow failed"
+		sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg flow (default no-ru) failed"
 	grep -q '^update$' "$_inst_t/opkg.log" || fail "install.sh did not run opkg update when opkg-lists was empty"
+	grep -q 'install --force-reinstall .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
+		fail "install.sh default mode should omit -ru package: $(cat "$_inst_t/opkg.log")"
+
+	: > "$_inst_t/opkg.log"
+	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
+		WARP_HEALER_RU=1 sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg flow (WARP_HEALER_RU=1) failed"
 	grep -q 'install --force-reinstall .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk .*/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
-		fail "install.sh wrong opkg install order: $(cat "$_inst_t/opkg.log")"
+		fail "install.sh wrong opkg install order with -ru: $(cat "$_inst_t/opkg.log")"
 	fi
 fi
 
