@@ -510,27 +510,27 @@ check_internet() { return 0; }
 CD="$T/cd.zz"
 rm -f "$CD"
 run_awg_autotune() { return 1; }
-auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" && fail "auto_awg_sweep reported success after a failed tune"
+auto_awg_sweep zzif zzsect all disabled "" zzwg 1.2.3.4:443 "$CD" && fail "auto_awg_sweep reported success after a failed tune"
 [ -f "$CD" ] || fail "auto_awg_sweep did not record its cooldown"
 AC=0
 run_awg_autotune() { AC=$((AC + 1)); return 1; }
-auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" && fail "auto_awg_sweep reported success in cooldown"
+auto_awg_sweep zzif zzsect all disabled "" zzwg 1.2.3.4:443 "$CD" && fail "auto_awg_sweep reported success in cooldown"
 [ "$AC" -eq 0 ] || fail "auto_awg_sweep ran the tuner inside its cooldown"
 # cooldown is "nothing ran", not "failed": the polish can tell the two apart
 rc=0
-auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" || rc=$?
+auto_awg_sweep zzif zzsect all disabled "" zzwg 1.2.3.4:443 "$CD" || rc=$?
 [ "$rc" -eq 2 ] || fail "a cooldown sweep returned $rc instead of 2"
 [ "$AC" -eq 0 ] || fail "a cooldown sweep still ran the tuner"
 rm -f "$CD"
 run_awg_autotune() { return 0; }
 printf "%s|1\n" "$(( $(date +%s) - 10 ))" > "$CD"
-auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" || fail "auto_awg_sweep failed a successful tune"
+auto_awg_sweep zzif zzsect all disabled "" zzwg 1.2.3.4:443 "$CD" || fail "auto_awg_sweep failed a successful tune"
 [ -f "$CD" ] && fail "a successful sweep left its cooldown file"
 rm -f "$CD"
 # the polish must run in manual mode: it tunes the profile, the endpoint stays put
 MODE_SEEN=""
-run_awg_autotune() { MODE_SEEN="$8"; return 0; }
-auto_awg_sweep zzif zzsect all primary disabled "" zzwg 1.2.3.4:443 "$CD" 1 || fail "manual-mode sweep failed"
+run_awg_autotune() { MODE_SEEN="$7"; return 0; }
+auto_awg_sweep zzif zzsect all disabled "" zzwg 1.2.3.4:443 "$CD" 1 || fail "manual-mode sweep failed"
 [ "$MODE_SEEN" = "1" ] || fail "polish did not run in manual mode (got '$MODE_SEEN')"
 rm -f "$CD"
 
@@ -549,7 +549,7 @@ _BUDGET_WAS="$TBF"
 probe_endpoint_handshake() { return 1; }
 rm -f "$TBF"
 _TARGET_NO_HS=0
-target_recovery "$ZZTGT" zzsect all disabled "" zzwg primary awg "9.9.9.9:443" && fail "target_recovery with no handshake reported success"
+target_recovery "$ZZTGT" zzsect all disabled "" zzwg awg "9.9.9.9:443" && fail "target_recovery with no handshake reported success"
 [ "$_TARGET_NO_HS" -eq 1 ] || fail "target_recovery did not record the zero-handshake evidence"
 probe_endpoint_handshake() { return 0; }
 get_trace_colo() { echo HEL; }
@@ -559,7 +559,7 @@ check_iface_strict() { return 1; }
 rm -f "$TBF"
 _TARGET_NO_HS=0
 _TARGET_NO_WORK=0
-target_recovery "$ZZTGT" zzsect all disabled "" zzwg primary awg "9.9.9.9:443" && fail "target_recovery with failing checks reported success"
+target_recovery "$ZZTGT" zzsect all disabled "" zzwg awg "9.9.9.9:443" && fail "target_recovery with failing checks reported success"
 [ "$_TARGET_NO_HS" -eq 0 ] || fail "target_recovery flagged a profile problem although endpoints handshook"
 [ "$_TARGET_NO_WORK" -eq 1 ] || fail "target_recovery did not record that no endpoint passed the checks"
 rm -f "$TBF"
@@ -804,7 +804,7 @@ uci() {
 _POLISH_ONLY=1
 _g_lock
 RC=0
-run_awg_autotune zz zzsect all primary disabled "" zzwg 1 "9.9.9.9:443" || RC=$?
+run_awg_autotune zz zzsect all disabled "" zzwg 1 "9.9.9.9:443" || RC=$?
 [ "$RC" -eq 1 ] || { _g_unlock; fail "polish with a different draft returned $RC instead of 1"; }
 [ "$APPLY_CALLS" -eq 0 ] || { _g_unlock; fail "polish rekeyed the tunnel with a different profile"; }
 _POLISH_ONLY=0
@@ -886,33 +886,32 @@ else
 	echo "WARN: /proc is missing, the kill_children check was skipped" >&2
 fi
 
-# --- port candidates: the 4 known WARP ports must keep half of the all-mode draws -----------
+# --- port candidates: primary by default, extended on fallback (ext=1) -------------------------
 PRIMARY_PORTS="2408 500 1701 4500"
 EXTENDED_PORTS="854 859 864 878 880"
 load rand_u32
 load pick_word
 load pick_candidate_port
 pk=0 pe=0 pseq=0
-while [ "$pseq" -lt 100 ]; do
-	pseq=$((pseq + 1))
-	pk_ep=$(pick_candidate_port all "$pseq")
-	case " $PRIMARY_PORTS " in
-		*" $pk_ep "*) pk=$((pk + 1)) ;;
-		*) pe=$((pe + 1)) ;;
-	esac
-done
-[ "$pk" -ge 30 ] && [ "$pk" -le 70 ] || fail "all-mode picked a known port $pk/100 times"
-[ "$pe" -ge 20 ] || fail "all-mode picked an extended port only $pe/100 times"
-pe=0 pseq=0
 while [ "$pseq" -lt 20 ]; do
 	pseq=$((pseq + 1))
-	pk_ep=$(pick_candidate_port primary "$pseq")
+	pk_ep=$(pick_candidate_port "$pseq")
 	case " $PRIMARY_PORTS " in
 		*" $pk_ep "*) : ;;
 		*) pe=$((pe + 1)) ;;
 	esac
 done
-[ "$pe" -eq 0 ] || fail "primary mode picked an extended port $pe/20 times"
+[ "$pe" -eq 0 ] || fail "default pick_candidate_port picked an extended port $pe/20 times"
+pseq=0
+while [ "$pseq" -lt 20 ]; do
+	pseq=$((pseq + 1))
+	pk_ep=$(pick_candidate_port "$pseq" 1)
+	case " $EXTENDED_PORTS " in
+		*" $pk_ep "*) pk=$((pk + 1)) ;;
+		*) : ;;
+	esac
+done
+[ "$pk" -eq 20 ] || fail "fallback pick_candidate_port (ext=1) missed extended ports: $pk/20"
 
 # --- watchdog: a hung pass must die, and it must not kill itself first ---------------------
 # The real start_watchdog runs in its own process ($$ must be that process, as in the daemon);
@@ -1382,9 +1381,6 @@ start_watchdog() { :; }
 config_get() {
 	case "$3" in
 		iface) eval "$1=\"\$_ps_if\"" ;;
-		check_logic) eval "$1=\"all\"" ;;
-		attempts) eval "$1=\"0\"" ;;
-		port_mode) eval "$1=\"primary\"" ;;
 		node_mode) eval "$1=\"disabled\"" ;;
 		awg_autotune) eval "$1=\"0\"" ;;
 		*) eval "$1=\"\${4:-}\"" ;;
@@ -1505,9 +1501,6 @@ _ps_nodes="HEL"
 config_get() {
 	case "$3" in
 		iface) eval "$1=\"\$_ps_if\"" ;;
-		check_logic) eval "$1=\"all\"" ;;
-		attempts) eval "$1=\"0\"" ;;
-		port_mode) eval "$1=\"primary\"" ;;
 		node_mode) eval "$1=\"\$_ps_nm\"" ;;
 		awg_autotune) eval "$1=\"0\"" ;;
 		*) eval "$1=\"\${4:-}\"" ;;
@@ -1841,7 +1834,7 @@ uci() { return 1; }
 _g_lock
 STOP_REQ=0
 _POLISH_ONLY=0
-run_awg_autotune zz10 zzsect all primary disabled "" zzwg 0 "" && { _g_unlock; fail "expected autotune failure when all probes fail"; }
+run_awg_autotune zz10 zzsect all disabled "" zzwg 0 "" && { _g_unlock; fail "expected autotune failure when all probes fail"; }
 [ -s "$_AWG1_SEEN" ] || { _g_unlock; fail "AWG 1.0 autotune generated no candidates"; }
 awk -F'|' '$4 != "" || $5 != "0" || $6 != "" { exit 1 }' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 1.0 autotune leaked I1/RT/Pad: $(cat "$_AWG1_SEEN")"; }
 
@@ -1854,7 +1847,7 @@ awg() {
 	fi
 }
 : > "$_AWG1_SEEN"
-run_awg_autotune zz31 zzsect all primary disabled "" zzwg 0 "" && { _g_unlock; fail "expected autotune failure on AWG 3.1"; }
+run_awg_autotune zz31 zzsect all disabled "" zzwg 0 "" && { _g_unlock; fail "expected autotune failure on AWG 3.1"; }
 [ -s "$_AWG1_SEEN" ] || { _g_unlock; fail "AWG 3.1 autotune generated no candidates"; }
 awk -F'|' '$5 != "0" { exit 1 }' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune enabled random-trailers against WARP: $(cat "$_AWG1_SEEN")"; }
 grep -q '|16-128$' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune dropped Pad=16-128 candidates"; }
@@ -1905,7 +1898,7 @@ save_awg_history() { printf "%s\n" "$2" > "$T/hist_pad"; }
 apply_awg_params() { return 0; }
 apply_awg_params_soft() { printf "%s\n" "${12:-}" > "$T/soft_pad"; return 0; }
 _POLISH_ONLY=1
-run_awg_autotune zz31p zzsect all primary disabled "" zzwg 1 "1.2.3.4:500" || { _g_unlock; fail "Stage 2 Pad preservation run failed"; }
+run_awg_autotune zz31p zzsect all disabled "" zzwg 1 "1.2.3.4:500" || { _g_unlock; fail "Stage 2 Pad preservation run failed"; }
 grep -q '|10-20$' "$T/hist_pad" || { _g_unlock; fail "Stage 2 dropped Pad=10-20: $(cat "$T/hist_pad" 2>/dev/null || true)"; }
 [ ! -f "$T/soft_pad" ] || [ "$(cat "$T/soft_pad")" = "10-20" ] || { _g_unlock; fail "Stage 2 soft-applied stripped Pad: $(cat "$T/soft_pad")"; }
 rm -f "$T/hist_pad" "$T/soft_pad"
@@ -1920,7 +1913,7 @@ uci() {
 		*) return 1 ;;
 	esac
 }
-run_awg_autotune zz31w zzsect all primary disabled "" zzwg 1 "1.2.3.4:500" || { _g_unlock; fail "Stage 2 Pad compaction run failed"; }
+run_awg_autotune zz31w zzsect all disabled "" zzwg 1 "1.2.3.4:500" || { _g_unlock; fail "Stage 2 Pad compaction run failed"; }
 grep -q '|10-20$' "$T/hist_pad" || { _g_unlock; fail "Stage 2 did not compact wide Pad=16-128 to 10-20: $(cat "$T/hist_pad" 2>/dev/null || true)"; }
 [ "$(cat "$T/soft_pad" 2>/dev/null || true)" = "10-20" ] || { _g_unlock; fail "Stage 2 soft-apply did not receive compacted Pad=10-20"; }
 rm -f "$T/hist_pad" "$T/soft_pad"
@@ -1930,7 +1923,7 @@ eval_awg_profile() {
 	_EVAL_SPEED_KBPS=50000
 	return 0
 }
-run_awg_autotune zz31w zzsect all primary disabled "" zzwg 1 "1.2.3.4:500" || { _g_unlock; fail "Stage 2 Pad fallback run failed"; }
+run_awg_autotune zz31w zzsect all disabled "" zzwg 1 "1.2.3.4:500" || { _g_unlock; fail "Stage 2 Pad fallback run failed"; }
 grep -q '|16-128$' "$T/hist_pad" || { _g_unlock; fail "Stage 2 failed to keep fallback Pad=16-128: $(cat "$T/hist_pad" 2>/dev/null || true)"; }
 rm -f "$T/hist_pad" "$T/soft_pad"
 _POLISH_ONLY=0

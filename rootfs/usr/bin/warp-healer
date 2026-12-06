@@ -6,7 +6,7 @@ umask 077
 
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
-APP_VERSION="1.1.6"
+APP_VERSION="1.1.7"
 GH_LATEST_URL="https://github.com/WIN4ig/WARP-Healer/releases/latest"
 UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
 UPDATE_TTL_S=3600
@@ -693,7 +693,6 @@ load_main_config() {
 	config_get MANUAL_GRACE_S "$MAIN_SEC" manual_grace_s 600
 	config_get CONFIRM_DELAY_S "$MAIN_SEC" confirm_delay_s 15
 	config_get IFACE_UP_GRACE_S "$MAIN_SEC" iface_up_grace_s 60
-	config_get CHECK_UPDATES "$MAIN_SEC" check_updates 1
 
 	case "$TIMEOUT_S" in ''|*[!0-9]*) TIMEOUT_S=120 ;; esac
 	[ "$TIMEOUT_S" -lt 10 ] && TIMEOUT_S=120
@@ -702,7 +701,6 @@ load_main_config() {
 	case "$CONFIRM_DELAY_S" in ''|*[!0-9]*) CONFIRM_DELAY_S=15 ;; esac
 	case "$IFACE_UP_GRACE_S" in ''|*[!0-9]*) IFACE_UP_GRACE_S=60 ;; esac
 	[ "$CONFIRM_DELAY_S" -lt 5 ] && CONFIRM_DELAY_S=5
-	case "$CHECK_UPDATES" in 0|1) ;; *) CHECK_UPDATES=1 ;; esac
 }
 
 load_warp_subnets
@@ -945,7 +943,6 @@ get_cached_latest_version() {
 refresh_latest_version() {
 	local now ts="" prev_ver="" ttl eff_url tag="" dev="" iface=""
 	[ "$DRY_RUN" -eq 1 ] && return 0
-	[ "${CHECK_UPDATES:-1}" != "1" ] && return 0
 	now=$(date +%s)
 	if [ -f "$UPDATE_CACHE_FILE" ]; then
 		IFS='|' read -r ts prev_ver < "$UPDATE_CACHE_FILE" 2>/dev/null || true
@@ -1180,11 +1177,10 @@ pick_word() {
 	done
 }
 
-# port_mode=all draws the 4 well-known ports and the 50 unusual ones: a uniform pick gave the
-# known ones a 7% share, so the common case became the rare one. Keep the known ones in half.
+# Pick from the 4 standard WARP ports by default; pass ext=1 to fall back to extended ports.
 pick_candidate_port() {
-	local mode="$1" seq="$2"
-	if [ "$mode" = "all" ] && [ $(( $(rand_u32 "$seq") % 2 )) -eq 1 ]; then
+	local seq="$1" ext="${2:-0}"
+	if [ "$ext" = "1" ]; then
 		pick_word "$EXTENDED_PORTS" "$seq"
 	else
 		pick_word "$PRIMARY_PORTS" "$seq"
@@ -3889,7 +3885,7 @@ awg_sweep_needed() {
 
 # One automatic AWG sweep per cooldown window, shared by the dead-path and the target ladder.
 auto_awg_sweep() {
-	local iface="$1" section="$2" check_logic="$3" port_mode="$4" node_mode="$5" nodes="$6" wg_sec="$7" cur_ep="$8" cd_file="$9" mode="${10:-0}"
+	local iface="$1" section="$2" check_logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" cur_ep="$7" cd_file="$8" mode="${9:-0}"
 	local now cd_until=0 cd_fails=0
 	now=$(date +%s)
 	if [ -f "$cd_file" ]; then
@@ -3903,7 +3899,7 @@ auto_awg_sweep() {
 	fi
 	check_internet || return 2
 	[ "$mode" -eq 1 ] && _POLISH_ONLY=1
-	if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$mode" "$cur_ep"; then
+	if run_awg_autotune "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$mode" "$cur_ep"; then
 		_POLISH_ONLY=0
 		rm -f "/tmp/warp-healer-polish.$iface"
 		# the caller may hand us its own cooldown file; the success resets it
@@ -3937,7 +3933,7 @@ budget_window_secs() {
 # pre-screen it on the probe and allow one live experiment per backoff window: switching for a
 # site that is down costs a rekey and drops every established connection.
 target_recovery() {
-	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" port_mode="$7" tool="$8" cur_ep="$9" speed_req="${10:-0}"
+	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" tool="$7" cur_ep="$8" speed_req="${9:-0}"
 	local budget_file ep n=0 hs=0 probed=0 eh ep_p colo now until=0 fails=0 b
 	_TARGET_NO_HS=0
 	_TARGET_NO_WORK=0
@@ -3958,7 +3954,7 @@ target_recovery() {
 	printf "%s|%s\n" "$((now + b))" "$((fails + 1))" > "$budget_file"
 	setup_probe_iface "$iface" "from_uci" || return 1
 	_PROBE_USE_CHECKS=1
-	for ep in $(pick_test_endpoints "$iface" "$port_mode" "$node_mode" "$nodes" "$cur_ep"); do
+	for ep in $(pick_test_endpoints "$iface" "$node_mode" "$nodes" "$cur_ep"); do
 		[ "$STOP_REQ" -eq 1 ] && break
 		[ -n "$cur_ep" ] && [ "$ep" = "$cur_ep" ] && continue
 		n=$((n + 1))
@@ -4116,8 +4112,8 @@ eval_awg_profile() {
 }
 
 pick_test_endpoints() {
-	local iface="$1" port_mode="$2" node_mode="$3" nodes="$4" cur_ep="$5"
-	local cfile c_ep c_colo c_rtt h p idx list="" count=0 nrc
+	local iface="$1" node_mode="$2" nodes="$3" cur_ep="$4"
+	local cfile c_ep c_colo c_rtt h p idx list="" count=0 nrc ext_p=0
 
 	if [ -n "$cur_ep" ]; then
 		list="$cur_ep"
@@ -4149,7 +4145,9 @@ pick_test_endpoints() {
 		[ "$count" -ge 4 ] && break
 		h=$(random_warp_ip)
 		_RAND_SEQ=$((_RAND_SEQ + 1))
-		p=$(pick_candidate_port "$port_mode" "$_RAND_SEQ")
+		ext_p=0
+		[ "$idx" -eq 3 ] && ext_p=1
+		p=$(pick_candidate_port "$_RAND_SEQ" "$ext_p")
 		list="$list $(format_endpoint "$h" "$p")"
 		count=$((count + 1))
 	done
@@ -4184,7 +4182,7 @@ is_polish_acceptable() {
 }
 
 run_awg_autotune() {
-	local iface="$1" section="$2" check_logic="$3" port_mode="$4" node_mode="$5" nodes="$6" wg_sec="$7" manual_mode="${8:-0}" cur_ep="${9:-}"
+	local iface="$1" section="$2" check_logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" manual_mode="${7:-0}" cur_ep="${8:-}"
 	local ep_pool ep ep_host ep_port tool="awg" hfile deadline
 	local draft_found=0 draft_ep=""
 	local draft_jc="" draft_jmin="" draft_jmax="" draft_i1="" draft_i2="" draft_i3="" draft_i4="" draft_i5="" draft_rt="" draft_pad=""
@@ -4347,7 +4345,7 @@ EOF
 		ep_note=" on the current endpoint"
 	else
 		[ "$manual_mode" -eq 1 ] && log_warp_healer "$iface: current endpoint does not pass the checks, tuning on the test pool (the endpoint may change)"
-		ep_pool=$(pick_test_endpoints "$iface" "$port_mode" "$node_mode" "$nodes" "$cur_ep")
+		ep_pool=$(pick_test_endpoints "$iface" "$node_mode" "$nodes" "$cur_ep")
 	fi
 	p_idx=0
 	p_total=$(wc -l < "$cand_file" 2>/dev/null | tr -d ' \n')
@@ -4397,14 +4395,16 @@ EOF
 		# With a healthy live tunnel the endpoint must not move, so the random-endpoint
 		# fallback is off: a profile that does not work on the current endpoint is not adopted.
 		if [ "$draft_found" -eq 0 ] && [ "$keep_cur_ep" -eq 0 ]; then
-			local ex_n=0 ex_h ex_p ex_colo
+			local ex_n=0 ex_h ex_p ex_colo ex_ext=0
 			while [ "$ex_n" -lt 4 ]; do
 				ex_n=$((ex_n + 1))
 				[ "$STOP_REQ" -eq 1 ] && break
 				[ "$(date +%s)" -ge "$deadline" ] && break
 				ex_h=$(random_warp_ip)
 				_RAND_SEQ=$((_RAND_SEQ + 1))
-				ex_p=$(pick_candidate_port "$port_mode" "$_RAND_SEQ")
+				ex_ext=0
+				[ "$ex_n" -ge 3 ] && ex_ext=1
+				ex_p=$(pick_candidate_port "$_RAND_SEQ" "$ex_ext")
 				"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
 				probe_endpoint_handshake "$tool" "$ex_h" "$ex_p" || continue
 				ex_colo=$(get_trace_colo "$PROBE_IFACE" 2 || true)
@@ -4797,7 +4797,7 @@ cleanup_stale_iface_status() {
 
 process_section() {
 	local section="$1"
-	local iface check_logic attempts port_mode node_mode nodes awg_autotune
+	local iface check_logic="all" node_mode nodes awg_autotune
 	local wg_sec tool proto dev cur_colo="" cur_ep="" prev_ep="" cur_rtt="" cur_spd="" live_basic_ok=0 need_search=0
 	local round_max attempt ep_host ep_port ep_fmt probe_colo nrc consec_no_hs=0
 	local fb_ep="" fb_colo="" fb_node_ok=0 round=0 max_rounds=1
@@ -4833,20 +4833,9 @@ process_section() {
 	esac
 	_PROCESSED_IFACES="$_PROCESSED_IFACES $iface"
 
-	config_get check_logic "$section" check_logic all
-	config_get attempts "$section" attempts 0
-	config_get port_mode "$section" port_mode primary
 	config_get node_mode "$section" node_mode disabled
 	config_get awg_autotune "$section" awg_autotune 2
 
-	case "$check_logic" in
-		all|any) ;;
-		*) [ "${_PASS_NUM:-1}" -eq 1 ] && log_warp_healer "$iface: invalid check_logic '$check_logic', fallback to all"; check_logic="all" ;;
-	esac
-	case "$port_mode" in
-		primary|all) ;;
-		*) [ "${_PASS_NUM:-1}" -eq 1 ] && log_warp_healer "$iface: invalid port_mode '$port_mode', fallback to primary"; port_mode="primary" ;;
-	esac
 	case "$node_mode" in
 		disabled|include|exclude) ;;
 		*) [ "${_PASS_NUM:-1}" -eq 1 ] && log_warp_healer "$iface: invalid node_mode '$node_mode', fallback to disabled"; node_mode="disabled" ;;
@@ -4944,7 +4933,7 @@ process_section() {
 				log_warp_healer "$iface: applying the AWG polish after the switch (no rekey, the next handshake confirms it)"
 				printf "%s\n" "$now" > "$pol_try"
 				pol_rc=0
-				auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-polish-cooldown.$iface" 1 || pol_rc=$?
+				auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-polish-cooldown.$iface" 1 || pol_rc=$?
 				if [ "$pol_rc" -eq 0 ]; then
 					if [ "${_STAGE2_CUT:-0}" -eq 1 ]; then
 						log_warp_healer "$iface: polish incomplete (Stage 2 cut by the deadline), not recorded"
@@ -5025,7 +5014,7 @@ process_section() {
 		rm -f "$f_at_iface" "$bo_file"
 		if [ "$proto" = "amneziawg" ]; then
 			log_warp_healer "$iface: manual AWG autotune triggered"
-			if run_awg_autotune "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" 1 "$cur_ep"; then
+			if run_awg_autotune "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" 1 "$cur_ep"; then
 				rm -f "$fail_file" "$cd_file" "$bo_file" "$f_polish"
 				return 0
 			fi
@@ -5254,7 +5243,7 @@ process_section() {
 				if [ "$need_speed_recover" -eq 1 ]; then
 					_SPEED_MIN_OVERRIDE=$(speed_floor_for_check "$iface" "$cur_ep" 1)
 				fi
-				if target_recovery "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$port_mode" "$tool" "$cur_ep" "$need_speed_recover"; then
+				if target_recovery "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$tool" "$cur_ep" "$need_speed_recover"; then
 					_SPEED_MIN_OVERRIDE=""
 					return 0
 				fi
@@ -5266,7 +5255,7 @@ process_section() {
 			   [ "$need_speed_recover" -eq 0 ] && \
 			   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && \
 			   [ "$((fail_count + 1))" -ge "$awg_autotune" ]; then
-				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-target-cooldown.$iface"; then
+				if auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-target-cooldown.$iface"; then
 					rm -f "$fail_file" "$cd_file" "$bo_file"
 					return 0
 				fi
@@ -5325,25 +5314,19 @@ process_section() {
 		return 0
 	fi
 
-	case "$attempts" in ''|*[!0-9]*) attempts=0 ;; esac
-	if [ "$attempts" -eq 0 ]; then
-		bo_fails=0
-		if [ -f "$bo_file" ]; then
-			IFS='|' read -r _ bo_fails < "$bo_file" 2>/dev/null || true
-			case "$bo_fails" in ''|*[!0-9]*) bo_fails=0 ;; esac
-		fi
-		if [ "$bo_fails" -eq 0 ]; then
-			round_max=20
-		elif [ "$bo_fails" -eq 1 ]; then
-			round_max=12
-		else
-			round_max=8
-		fi
-		max_rounds=1
-	else
-		round_max="$attempts"
-		max_rounds=1
+	bo_fails=0
+	if [ -f "$bo_file" ]; then
+		IFS='|' read -r _ bo_fails < "$bo_file" 2>/dev/null || true
+		case "$bo_fails" in ''|*[!0-9]*) bo_fails=0 ;; esac
 	fi
+	if [ "$bo_fails" -eq 0 ]; then
+		round_max=20
+	elif [ "$bo_fails" -eq 1 ]; then
+		round_max=12
+	else
+		round_max=8
+	fi
+	max_rounds=1
 	[ "$switch_node_only" -eq 1 ] && [ "$max_rounds" -lt 3 ] && max_rounds=3
 
 	local port_rot_queue="" rot_port="" subnet_queue="" subnet_idx=0
@@ -5354,10 +5337,8 @@ process_section() {
 			[ "$rot_port" = "$cur_p" ] && continue
 			port_rot_queue="${port_rot_queue} $(format_endpoint "$cur_h" "$rot_port")"
 		done
-		# Main Cloudflare ports first; the unusual ones are the answer to port-based blocking on
-		# the same egress (no new subnet, no new colo), so they follow straight away.
-		local rot_n=2
-		[ "$port_mode" = "all" ] && rot_n=3
+		# Try the 4 main Cloudflare ports first; keep extended ports queued behind them for port-based blocking.
+		local rot_n=3
 		while [ "$rot_n" -gt 0 ]; do
 			rot_n=$((rot_n - 1))
 			_RAND_SEQ=$((_RAND_SEQ + 1))
@@ -5412,7 +5393,7 @@ process_section() {
 					ep_host=$(random_warp_ip)
 				fi
 				_RAND_SEQ=$((_RAND_SEQ + 1))
-				if [ "$skip_pri" -eq 1 ] && [ "$port_mode" = "all" ]; then
+				if [ "$skip_pri" -eq 1 ]; then
 					ep_port=$(pick_word "$EXTENDED_PORTS" "$_RAND_SEQ")
 				else
 					ep_port=$(pick_word "$PRIMARY_PORTS" "$_RAND_SEQ")
@@ -5420,7 +5401,7 @@ process_section() {
 			fi
 
 			if ! probe_endpoint_handshake "$tool" "$ep_host" "$ep_port"; then
-				if [ "$port_mode" = "all" ] && [ "$skip_pri" -eq 0 ]; then
+				if [ "$skip_pri" -eq 0 ]; then
 					[ "$rot_cand" -eq 0 ] && pri_miss=$((pri_miss + 1))
 					_RAND_SEQ=$((_RAND_SEQ + 1))
 					ep_port=$(pick_word "$EXTENDED_PORTS" "$_RAND_SEQ")
@@ -5478,7 +5459,7 @@ process_section() {
 					log_warp_healer "Probe $((attempt+1))/$round_max ($iface): ${ep_fmt} colo='${probe_colo:-?}' rejected by $node_mode"
 					record_probe_result "$iface" "$ep_fmt" "$probe_colo" "node_reject" ""
 					"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
-					if [ "$attempts" -eq 0 ] && [ "$node_skips" -lt 40 ] && [ -z "$best_cand_ep" ]; then
+					if [ "$node_skips" -lt 40 ] && [ -z "$best_cand_ep" ]; then
 						node_skips=$((node_skips + 1))
 					else
 						attempt=$((attempt + 1))
@@ -5640,7 +5621,7 @@ process_section() {
 			[ -z "$cur_colo" ] && cur_colo=$(get_trace_colo "$dev" 1 || true)
 			log_warp_healer "$iface: no other node found besides '${excluded_colo:-?}', kept reserve tunnel ($cur_ep)"
 			if [ "$_NO_HS_PROBES" -ge 4 ] && [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ]; then
-				if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
+				if auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
 					rm -f "$fail_file" "$cd_file" "$bo_file"
 					return 0
 				fi
@@ -5660,7 +5641,7 @@ process_section() {
 
 	if awg_sweep_needed "$fb_basic" "$_ROUND_ANY_HS" "$need_search" "$_NO_HS_PROBES" && \
 	   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -ge "$awg_autotune" ]; then
-		if auto_awg_sweep "$iface" "$section" "$check_logic" "$port_mode" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
+		if auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
 			rm -f "$fail_file" "$cd_file" "$bo_file"
 			return 0
 		fi
@@ -5685,12 +5666,6 @@ process_section() {
 		fi
 		write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$fb_rtt" "$fb_spd" "${fb_msg}${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$fb_loss"
 		return 0
-	fi
-
-	if [ "$attempts" -gt 0 ]; then
-		log_warp_healer "$iface: all $attempts probes failed, no working WARP found"
-		write_status "$iface" "error" "$cur_ep" "" "" "" "No working WARP endpoint found"
-		return 1
 	fi
 
 	# Exponential backoff beyond default timeout (5m -> 10m -> 15m -> 30m)
