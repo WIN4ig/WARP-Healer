@@ -1735,9 +1735,14 @@ if [ -f "$INSTALL_SRC" ]; then
 	for p in warp-healer_1.1.4-1_all.ipk luci-app-warp-healer_1.1.4-1_all.ipk luci-i18n-warp-healer-ru_1.1.4-1_all.ipk; do
 		printf "mock-%s\n" "$p" > "$_inst_t/dl/$p"
 	done
+	_bb_bin=$(command -v busybox 2>/dev/null || true)
+	[ -x "$_bb_bin" ] || _bb_bin="/bin/busybox"
 	for tool in sh awk sed grep sort head wc cut cat cp rm mkdir mktemp sha256sum printf ls; do
 		tp=$(command -v "$tool" || true)
-		[ -n "$tp" ] && ln -sf "$tp" "$_inst_t/bin/$tool"
+		case "$tp" in
+			/*) ln -sf "$tp" "$_inst_t/bin/$tool" ;;
+			*) [ -x "$_bb_bin" ] && ln -sf "$_bb_bin" "$_inst_t/bin/$tool" ;;
+		esac
 	done
 	if [ ! -e "$_inst_t/bin/sha256sum" ] && command -v shasum >/dev/null 2>&1; then
 		printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$_inst_t/bin/sha256sum"
