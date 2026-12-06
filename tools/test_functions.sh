@@ -1475,7 +1475,92 @@ unset -f _ps_cleanup_files _ps_reset_state stop_watchdog start_watchdog config_g
 	get_cached_speed_for_iface speed_or_cached speed_floor_for_check log_warp_healer node_status \
 	normalize_nodes save_good_endpoint mark_verified write_status sleep_interruptible restore_verified \
 	target_recovery cleanup_probe_iface setup_probe_iface check_iface_strict get_trace_colo \
-	try_rebind_udp_port hourly_switch_limit_reached manual_grace_remaining
+	try_rebind_udp_port hourly_switch_limit_reached manual_grace_remaining _collect_node normalize_nodes
 _g_unlock
+
+# --- rpcd plugin (POSIX sh, no ucode required for OpenWrt 21.02+) ------------
+RPCD_BIN="$(dirname "$0")/../rootfs/usr/libexec/rpcd/warp-healer"
+if [ -f "$RPCD_BIN" ]; then
+	_rpcd_t="$T/rpcd"
+	mkdir -p "$_rpcd_t/bin"
+	if ! command -v jsonfilter >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+		cat > "$_rpcd_t/bin/jsonfilter" <<'JEOF'
+#!/bin/sh
+exec python3 -c '
+import json, sys
+args = sys.argv[1:]
+inp, expr = None, None
+i = 0
+while i < len(args):
+    if args[i] == "-i" and i + 1 < len(args): inp = args[i+1]; i += 2
+    elif args[i] == "-e" and i + 1 < len(args): expr = args[i+1]; i += 2
+    else: i += 1
+raw = open(inp).read() if inp else sys.stdin.read()
+obj = json.loads(raw)
+if not isinstance(obj, dict): sys.exit(1)
+if expr == "@.interfaces":
+    if "interfaces" not in obj: sys.exit(1)
+    print(json.dumps(obj["interfaces"]))
+elif expr and expr.startswith("@."):
+    k = expr[2:]
+    if k not in obj or obj[k] is None: sys.exit(1)
+    print(obj[k])
+else:
+    sys.exit(1)
+' "$@"
+JEOF
+		chmod +x "$_rpcd_t/bin/jsonfilter"
+	fi
+	cat > "$_rpcd_t/mock_bin" <<'BEOF'
+#!/bin/sh
+case "${1:-}" in
+	--status) printf '{"version":"1.1.3","interfaces":[]}\n' ;;
+	--diag) printf 'line "quoted" \\ backslash\tand\ttab\nline2\n' ;;
+	--use-endpoint|--drop-endpoint) printf '%s|%s|%s\n' "$1" "$2" "$3" > "${WH_RPCD_ACT_LOG}" ;;
+	--trigger|--force-switch|--force-switch-node|--force-autotune|--restore-awg|--clear-log)
+		printf '%s|%s\n' "$1" "${2:-}" > "${WH_RPCD_ACT_LOG}" ;;
+	*) exit 2 ;;
+esac
+BEOF
+	cat > "$_rpcd_t/mock_uci" <<'UEOF'
+#!/bin/sh
+printf "network.wan6=interface\n"
+printf "network.wan6.proto='amneziawg'\n"
+printf "network.wan=interface\n"
+printf "network.wan.proto='dhcp'\n"
+printf "network.wg0.proto='wireguard'\n"
+printf "network.wan6.proto='amneziawg'\n"
+printf "network.bad/if.proto='wireguard'\n"
+UEOF
+	chmod +x "$_rpcd_t/mock_bin" "$_rpcd_t/mock_uci"
+	printf '{"version":"1.1.3","interfaces":[{"iface":"wan6"}]}\n' > "$_rpcd_t/status.json"
+	printf 'hello "world" \\ test\nsecond\tline\n' > "$_rpcd_t/log.txt"
+
+	if command -v jsonfilter >/dev/null 2>&1 || [ -x "$_rpcd_t/bin/jsonfilter" ]; then
+		_rpcd_out=$(PATH="$_rpcd_t/bin:$PATH" WH_RPCD_BIN="$_rpcd_t/mock_bin" \
+			WH_RPCD_STATUS="$_rpcd_t/status.json" WH_RPCD_LOG="$_rpcd_t/log.txt" \
+			WH_RPCD_UCI="$_rpcd_t/mock_uci" WH_RPCD_ACT_LOG="$_rpcd_t/act.log" \
+			sh -c '
+				set -e
+				r_list=$(sh "$1" list)
+				case "$r_list" in *"\"ifaces\":{}"*"\"action\":{"*) ;; *) exit 10 ;; esac
+				r_st=$(sh "$1" call status)
+				case "$r_st" in *"\"wan6\""*) ;; *) exit 11 ;; esac
+				r_log=$(sh "$1" call log)
+				case "$r_log" in *"\"log\":\"hello \\\"world\\\" \\\\ test\\nsecond\\tline\""*) ;; *) exit 12 ;; esac
+				r_diag=$(sh "$1" call diag)
+				case "$r_diag" in *"\"report\":\"line \\\"quoted\\\" \\\\ backslash\\tand\\ttab\\nline2\""*) ;; *) exit 13 ;; esac
+				r_if=$(sh "$1" call ifaces)
+				[ "$r_if" = "{\"interfaces\":[{\"iface\":\"wan6\",\"proto\":\"amneziawg\"},{\"iface\":\"wg0\",\"proto\":\"wireguard\"}]}" ] || exit 14
+				r_bad=$(printf "{\"op\":\"trigger\",\"iface\":\"../bad\"}" | sh "$1" call action)
+				case "$r_bad" in *"\"invalid iface\""*) ;; *) exit 15 ;; esac
+				r_bad_ep=$(printf "{\"op\":\"use-endpoint\",\"iface\":\"wan6\",\"endpoint\":\"1.2.3.4;rm\"}" | sh "$1" call action)
+				case "$r_bad_ep" in *"\"invalid arguments\""*) ;; *) exit 16 ;; esac
+				r_ok=$(printf "{\"op\":\"use-endpoint\",\"iface\":\"wan6\",\"endpoint\":\"[2a06:98c0:3600::1]:2408\"}" | sh "$1" call action)
+				[ "$r_ok" = "{\"ok\":true,\"code\":0}" ] || exit 17
+				[ "$(cat "$WH_RPCD_ACT_LOG")" = "--use-endpoint|wan6|[2a06:98c0:3600::1]:2408" ] || exit 18
+			' _ "$RPCD_BIN") || fail "rpcd POSIX plugin check failed ($?)"
+	fi
+fi
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"

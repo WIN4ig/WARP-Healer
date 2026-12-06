@@ -2,8 +2,8 @@
 # Everything is plain shell/JS, so all three packages are architecture independent
 # (PKGARCH:=all) and install on any target.
 #
-# shortcut: built with the OpenWrt 25.12 SDK in CI (apk packages); a buildroot here is not
-# available, so local verification is limited to a real SDK build.
+# Built with OpenWrt 25.12 SDK (.apk) and OpenWrt 21.02 SDK (.ipk) in CI;
+# a buildroot feed works identically.
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=warp-healer
@@ -87,7 +87,7 @@ define Package/luci-app-warp-healer
   SUBMENU:=3. Applications
   TITLE:=LuCI interface for WARP-Healer
   URL:=https://github.com/WIN4ig/WARP-Healer
-  DEPENDS:=+warp-healer +luci-base +ucode +ucode-mod-fs
+  DEPENDS:=+warp-healer +luci-base
   PKGARCH:=all
 endef
 

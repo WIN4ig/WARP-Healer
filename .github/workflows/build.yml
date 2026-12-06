@@ -33,7 +33,7 @@ jobs:
           busybox sh tools/test_functions.sh
           shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
             rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer \
-            rootfs/usr/bin/warp-healer
+            rootfs/usr/libexec/rpcd/warp-healer rootfs/usr/bin/warp-healer
 
       # a tag that disagrees with the Makefile would publish packages under the wrong version
       - name: Tag matches the package version
@@ -107,9 +107,55 @@ jobs:
             dist/*.apk
             dist/SHA256SUMS
 
+  packages-ipk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Fetch OpenWrt 21.02 SDK
+        run: |
+          set -euo pipefail
+          SDK_DIR="https://archive.openwrt.org/releases/21.02.7/targets/x86/64"
+          SDK_FILE="openwrt-sdk-21.02.7-x86-64_gcc-8.4.0_musl.Linux-x86_64.tar.xz"
+          curl -fsSL -o /tmp/sdk21.tar.xz "$SDK_DIR/$SDK_FILE"
+          curl -fsSL -o /tmp/sha256sums21 "$SDK_DIR/sha256sums"
+          want=$(awk -v n="$SDK_FILE" '$2 == "*" n || $2 == n { print $1; exit }' /tmp/sha256sums21)
+          [ -n "$want" ] || { echo "SDK checksum not listed"; exit 1; }
+          got=$(sha256sum /tmp/sdk21.tar.xz | cut -d' ' -f1)
+          [ "$want" = "$got" ] || { echo "SDK checksum mismatch"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/sdk21"
+          tar -xJf /tmp/sdk21.tar.xz -C "$RUNNER_TEMP/sdk21" --strip-components=1
+          mkdir -p "$RUNNER_TEMP/sdk21/package/warp-healer"
+          cp -a Makefile rootfs "$RUNNER_TEMP/sdk21/package/warp-healer/"
+
+      - name: Build ipk packages
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sdk21"
+          make defconfig
+          make package/warp-healer/compile V=s -j"$(nproc)"
+          mkdir -p "$GITHUB_WORKSPACE/dist-ipk"
+          find bin/packages -name '*.ipk' -exec cp -v {} "$GITHUB_WORKSPACE/dist-ipk/" \;
+          ls -l "$GITHUB_WORKSPACE/dist-ipk"
+
+      - name: Inspect ipk packages
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/dist-ipk"
+          test "$(ls -1 ./*.ipk | wc -l)" -eq 3
+          for f in ./*.ipk; do
+            case "$f" in *_all.ipk) ;; *) echo "package without _all suffix: $f"; exit 1;; esac
+            case "$f" in *x86_64*|*aarch64*|*arm*|*mips*|*i386*) echo "arch-specific package: $f"; exit 1;; esac
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages-ipk
+          path: dist-ipk/*.ipk
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: packages
+    needs: [packages, packages-ipk]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -123,6 +169,18 @@ jobs:
         with:
           name: packages
           path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: packages-ipk
+          path: dist
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.apk *.ipk > SHA256SUMS
+          cat SHA256SUMS
 
       # the generated notes gave a bare compare link; the commit subjects are the changelog
       - name: Changelog
@@ -149,4 +207,5 @@ jobs:
           body_path: CHANGES.md
           files: |
             dist/*.apk
+            dist/*.ipk
             dist/SHA256SUMS

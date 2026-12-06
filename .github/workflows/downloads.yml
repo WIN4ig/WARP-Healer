@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           count=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
-            --jq '[.[].assets[] | select(.name | test("^warp-healer-[0-9].*\\.apk$")) | .download_count] | add // 0' \
+            --jq '[.[].assets[] | select(.name | test("^warp-healer[-_][0-9].*\\.(apk|ipk)$")) | .download_count] | add // 0' \
             | awk '{s+=$1} END{print s+0}')
           mkdir -p /tmp/badges && cd /tmp/badges
           git init -q -b badges

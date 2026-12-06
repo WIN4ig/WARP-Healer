@@ -2,7 +2,7 @@
 
 [![Build & Test](https://github.com/WIN4ig/WARP-Healer/actions/workflows/build.yml/badge.svg)](https://github.com/WIN4ig/WARP-Healer/actions/workflows/build.yml)
 [![Downloads](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/WIN4ig/WARP-Healer/badges/downloads.json)](https://github.com/WIN4ig/WARP-Healer/releases)
-![OpenWrt](https://img.shields.io/badge/OpenWrt-25.12%2B%20(apk)-00B5E2)
+![OpenWrt](https://img.shields.io/badge/OpenWrt-21.02%2B%20(ipk%20%2F%20apk)-00B5E2)
 ![Arch](https://img.shields.io/badge/Arch-noarch-lightgrey)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
@@ -29,7 +29,7 @@
 
 ## Состав пакетов
 
-Все пакеты архитектуры `noarch` (`PKGARCH:=all`) и собираются в OpenWrt 25.12+ (`apk`):
+Все пакеты архитектуры `noarch` (`PKGARCH:=all`) и собираются для OpenWrt **21.02–24.10** (`.ipk` / `opkg`) и **25.12+** (`.apk` / `apk`):
 
 | Пакет | Назначение |
 |---|---|
@@ -56,18 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh 
 curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh -s v1.1.3
 ```
 
-Установщик загружает три `.apk` пакета из GitHub Releases, **строго проверяет контрольные суммы по `SHA256SUMS`** (fail-closed при расхождении или ошибке загрузки сумм), устанавливает пакеты, перезапускает `rpcd` и сбрасывает кэш LuCI. Существующий `/etc/config/warp-healer` при обновлении сохраняется.
+Установщик автоматически определяет менеджер пакетов (`apk` или `opkg`), загружает нужные три пакета из GitHub Releases, **строго проверяет контрольные суммы по `SHA256SUMS`** (fail-closed при расхождении или ошибке загрузки сумм), устанавливает пакеты, перезапускает `rpcd` и сбрасывает кэш LuCI. Существующий `/etc/config/warp-healer` при обновлении сохраняется.
+
+> **Примечание для OpenWrt 21.02–24.10:** требуется установленный стек WireGuard или AmneziaWG (`wireguard-tools` / `amneziawg-tools`); быстрые TCP-проверки через `ucode-mod-socket` включаются на OpenWrt 24.10+, а на 21.02–23.05 автоматически используется `curl`.
 
 > **Примечание:** при лимите GitHub API за общим NAT (CGNAT) передайте токен: `GITHUB_TOKEN=<token> sh install.sh`.
 
 ### Установка вручную / удаление
 
 ```sh
-# Установка локальных пакетов
+# Установка локальных пакетов (OpenWrt 25.12+, apk)
 apk add --allow-untrusted ./warp-healer-*.apk ./luci-app-warp-healer-*.apk ./luci-i18n-warp-healer-ru-*.apk
+
+# Установка локальных пакетов (OpenWrt 21.02–24.10, opkg)
+opkg install ./warp-healer_*.ipk ./luci-app-warp-healer_*.ipk ./luci-i18n-warp-healer-ru_*.ipk
 
 # Полное удаление
 apk del luci-i18n-warp-healer-ru luci-app-warp-healer warp-healer
+# или для opkg:
+opkg remove luci-i18n-warp-healer-ru luci-app-warp-healer warp-healer
 ```
 
 ---

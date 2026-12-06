@@ -1,147 +1,150 @@
-#!/usr/bin/ucode
-'use strict';
+#!/bin/sh
+set -f
 
-import { stdin, readfile, popen } from 'fs';
+BIN="${WH_RPCD_BIN:-/usr/bin/warp-healer}"
+STATUS_FILE="${WH_RPCD_STATUS:-/tmp/warp-healer-status.json}"
+LOG_FILE="${WH_RPCD_LOG:-/tmp/warp-healer-log.txt}"
+UCI_BIN="${WH_RPCD_UCI:-/sbin/uci}"
 
-const BIN = '/usr/bin/warp-healer';
-const STATUS_FILE = '/tmp/warp-healer-status.json';
-const LOG_FILE = '/tmp/warp-healer-log.txt';
-
-function is_safe_name(s) {
-	return type(s) == 'string' && length(s) > 0 && s != '.' && s != '..' && match(s, /^[A-Za-z0-9_.-]+$/) != null;
+is_safe_name() {
+	case "${1:-}" in
+		""|"."|".."|*[!A-Za-z0-9_.-]*) return 1 ;;
+		*) return 0 ;;
+	esac
 }
 
-function run_capture(args) {
-	let cmd = BIN;
-	for (let a in args) {
-		cmd += " '" + replace(a, "'", "'\\''") + "'";
+is_safe_ep() {
+	[ -n "${1:-}" ] || return 1
+	[ -z "$(printf '%s' "$1" | tr -d 'A-Za-z0-9_.:[]-')" ]
+}
+
+json_emit_str_field() {
+	awk -v key="$1" '
+	BEGIN {
+		for (i = 1; i < 32; i++) ord[sprintf("%c", i)] = i
+		printf "{\"%s\":\"", key
+		first = 1
 	}
-	let p = popen(cmd + ' 2>&1', 'r');
-	if (!p)
-		return { code: 127, out: '' };
-	let out = p.read('all') ?? '';
-	let rc = p.close();
-	return { code: rc, out: out };
-}
-
-if (ARGV[0] == 'list') {
-	printf('%J\n', {
-		status: {},
-		log: {},
-		diag: {},
-		ifaces: {},
-		action: {
-			op: 'string',
-			iface: 'string',
-			endpoint: 'string'
+	{
+		if (!first) printf "\\n"
+		first = 0
+		n = length($0)
+		for (i = 1; i <= n; i++) {
+			c = substr($0, i, 1)
+			if (c == "\"") printf "\\\""
+			else if (c == "\\") printf "\\\\"
+			else if (c == "\b") printf "\\b"
+			else if (c == "\f") printf "\\f"
+			else if (c == "\r") printf "\\r"
+			else if (c == "\t") printf "\\t"
+			else if (c in ord) printf "\\u%04x", ord[c]
+			else printf "%s", c
 		}
-	});
-	exit(0);
+	}
+	END { printf "\"}\n" }'
 }
 
-if (ARGV[0] == 'call') {
-	let method = ARGV[1];
-
-	if (method == 'status') {
-		let raw = readfile(STATUS_FILE);
-		if (raw && length(raw) > 0) {
-			try {
-				let parsed = json(raw);
-				if (type(parsed) == 'object') {
-					printf('%J\n', parsed);
-					exit(0);
+case "${1:-}" in
+	list)
+		printf '%s\n' '{"status":{},"log":{},"diag":{},"ifaces":{},"action":{"op":"string","iface":"string","endpoint":"string"}}'
+		exit 0
+		;;
+	call)
+		method="${2:-}"
+		case "$method" in
+			status)
+				if [ -s "$STATUS_FILE" ] && jsonfilter -i "$STATUS_FILE" -e '@.interfaces' >/dev/null 2>&1; then
+					cat "$STATUS_FILE"
+					exit 0
+				fi
+				out=$("$BIN" --status 2>&1 || true)
+				if [ -n "$out" ] && printf '%s' "$out" | jsonfilter -e '@.interfaces' >/dev/null 2>&1; then
+					printf '%s\n' "$out"
+					exit 0
+				fi
+				printf '%s\n' '{"version":"","latest_version":"","updated":"","updated_epoch":0,"interfaces":[]}'
+				exit 0
+				;;
+			log)
+				if [ -r "$LOG_FILE" ]; then
+					json_emit_str_field "log" < "$LOG_FILE"
+				else
+					printf '%s\n' '{"log":""}'
+				fi
+				exit 0
+				;;
+			diag)
+				"$BIN" --diag 2>&1 | json_emit_str_field "report"
+				exit 0
+				;;
+			ifaces)
+				"$UCI_BIN" -q show network 2>/dev/null | awk -v sq="'" '
+				BEGIN { printf "{\"interfaces\":["; first = 1 }
+				{
+					sub(/\r$/, "")
+					eq = index($0, "=")
+					if (eq <= 0) next
+					k = substr($0, 1, eq - 1)
+					v = substr($0, eq + 1)
+					if (length(v) >= 2 && substr(v, 1, 1) == sq && substr(v, length(v), 1) == sq)
+						v = substr(v, 2, length(v) - 2)
+					if (v != "amneziawg" && v != "wireguard") next
+					if (substr(k, 1, 8) != "network." || substr(k, length(k) - 5) != ".proto") next
+					iface = substr(k, 9, length(k) - 14)
+					if (iface == "" || iface == "." || iface == ".." || iface ~ /[^A-Za-z0-9_.-]/) next
+					if (seen[iface]++) next
+					if (!first) printf ","
+					first = 0
+					printf "{\"iface\":\"%s\",\"proto\":\"%s\"}", iface, v
 				}
-			} catch (e) {}
-		}
-		let r = run_capture(['--status']);
-		if (r.out && length(r.out) > 0) {
-			try {
-				let parsed = json(r.out);
-				if (type(parsed) == 'object') {
-					printf('%J\n', parsed);
-					exit(0);
-				}
-			} catch (e) {}
-		}
-		printf('%J\n', { version: '', latest_version: '', updated: '', updated_epoch: 0, interfaces: [] });
-		exit(0);
-	}
-
-	if (method == 'log') {
-		let raw = readfile(LOG_FILE) ?? '';
-		printf('%J\n', { log: raw });
-		exit(0);
-	}
-
-	if (method == 'diag') {
-		let r = run_capture(['--diag']);
-		printf('%J\n', { report: r.out });
-		exit(0);
-	}
-
-	if (method == 'ifaces') {
-		let items = [];
-		let seen = {};
-		let p = popen('/sbin/uci -q show network 2>/dev/null', 'r');
-		if (p) {
-			let raw = p.read('all') ?? '';
-			p.close();
-			for (let line in split(raw, '\n')) {
-				let clean = replace(line, /\r$/, '');
-				let m = match(clean, /^network\.([A-Za-z0-9_.-]+)\.proto='?(amneziawg|wireguard)'?$/);
-				if (m && is_safe_name(m[1]) && !seen[m[1]]) {
-					seen[m[1]] = true;
-					push(items, { iface: m[1], proto: m[2] });
-				}
-			}
-		}
-		printf('%J\n', { interfaces: items });
-		exit(0);
-	}
-
-	if (method == 'action') {
-		let input = '';
-		let chunk;
-		while ((chunk = stdin.read(4096)) != null && length(chunk) > 0)
-			input += chunk;
-		let req = {};
-		if (length(input) > 0) {
-			try { req = json(input); } catch (e) { req = {}; }
-		}
-		if (type(req) != 'object') req = {};
-		let op = req.op ?? '';
-		let iface = req.iface ?? '';
-		let ep = req.endpoint ?? '';
-		let cmdArgs = null;
-
-		if (op == 'trigger' || op == 'force-switch' || op == 'force-switch-node' || op == 'force-autotune') {
-			if (iface != '' && !is_safe_name(iface)) {
-				printf('%J\n', { ok: false, error: 'invalid iface' });
-				exit(0);
-			}
-			cmdArgs = (iface != '') ? ['--' + op, iface] : ['--' + op];
-		} else if (op == 'restore-awg') {
-			if (!is_safe_name(iface)) {
-				printf('%J\n', { ok: false, error: 'invalid iface' });
-				exit(0);
-			}
-			cmdArgs = ['--restore-awg', iface];
-		} else if (op == 'use-endpoint' || op == 'drop-endpoint') {
-			if (!is_safe_name(iface) || type(ep) != 'string' || length(ep) == 0 || match(ep, /^[A-Za-z0-9_.:[\]-]+$/) == null) {
-				printf('%J\n', { ok: false, error: 'invalid arguments' });
-				exit(0);
-			}
-			cmdArgs = ['--' + op, iface, ep];
-		} else if (op == 'clear-log') {
-			cmdArgs = ['--clear-log'];
-		} else {
-			printf('%J\n', { ok: false, error: 'unknown op' });
-			exit(0);
-		}
-
-		let rc = system([BIN, ...cmdArgs]);
-		printf('%J\n', { ok: (rc == 0), code: rc });
-		exit(0);
-	}
-}
-exit(1);
+				END { printf "]}\n" }'
+				exit 0
+				;;
+			action)
+				input=$(cat)
+				op="" iface="" ep=""
+				if [ -n "$input" ]; then
+					op=$(printf '%s' "$input" | jsonfilter -e '@.op' 2>/dev/null || true)
+					iface=$(printf '%s' "$input" | jsonfilter -e '@.iface' 2>/dev/null || true)
+					ep=$(printf '%s' "$input" | jsonfilter -e '@.endpoint' 2>/dev/null || true)
+				fi
+				rc=0
+				case "$op" in
+					trigger|force-switch|force-switch-node|force-autotune)
+						if [ -n "$iface" ]; then
+							is_safe_name "$iface" || { printf '%s\n' '{"ok":false,"error":"invalid iface"}'; exit 0; }
+							"$BIN" "--$op" "$iface" >/dev/null 2>&1 || rc=$?
+						else
+							"$BIN" "--$op" >/dev/null 2>&1 || rc=$?
+						fi
+						;;
+					restore-awg)
+						is_safe_name "$iface" || { printf '%s\n' '{"ok":false,"error":"invalid iface"}'; exit 0; }
+						"$BIN" --restore-awg "$iface" >/dev/null 2>&1 || rc=$?
+						;;
+					use-endpoint|drop-endpoint)
+						if ! is_safe_name "$iface" || ! is_safe_ep "$ep"; then
+							printf '%s\n' '{"ok":false,"error":"invalid arguments"}'
+							exit 0
+						fi
+						"$BIN" "--$op" "$iface" "$ep" >/dev/null 2>&1 || rc=$?
+						;;
+					clear-log)
+						"$BIN" --clear-log >/dev/null 2>&1 || rc=$?
+						;;
+					*)
+						printf '%s\n' '{"ok":false,"error":"unknown op"}'
+						exit 0
+						;;
+				esac
+				if [ "$rc" -eq 0 ]; then
+					printf '{"ok":true,"code":0}\n'
+				else
+					printf '{"ok":false,"code":%d}\n' "$rc"
+				fi
+				exit 0
+				;;
+		esac
+		;;
+esac
+exit 1

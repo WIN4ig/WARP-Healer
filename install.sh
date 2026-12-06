@@ -1,5 +1,5 @@
 #!/bin/sh
-# WARP-Healer: install or update in one command (OpenWrt 25.12+, apk).
+# WARP-Healer: install or update in one command (OpenWrt 21.02+ opkg/.ipk and 25.12+ apk).
 #
 #   curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
 #   sh install.sh              # same, from a local copy: latest release
@@ -15,10 +15,16 @@ SUM_AWK='{ p = $2; sub(/^\.\//, "", p); if (p == n || p == "*" n) { print $1; ex
 
 API="https://api.github.com/repos/${REPO}/releases"
 
-command -v apk >/dev/null 2>&1 || {
-	echo "warp-healer: OpenWrt 25.12+ (apk) is required; older releases need an .ipk build" >&2
+if command -v apk >/dev/null 2>&1; then
+	PKG_MGR="apk"
+	PKG_EXT="apk"
+elif command -v opkg >/dev/null 2>&1; then
+	PKG_MGR="opkg"
+	PKG_EXT="ipk"
+else
+	echo "warp-healer: OpenWrt (apk or opkg) is required" >&2
 	exit 1
-}
+fi
 command -v curl >/dev/null 2>&1 || {
 	echo "warp-healer: curl is required" >&2
 	exit 1
@@ -39,9 +45,9 @@ fi
 	echo "warp-healer: if this is a rate limit, retry with GITHUB_TOKEN=<token> sh install.sh" >&2
 	exit 1
 }
-assets=$(printf '%s' "$json" | grep -o 'https://[^"]*\.apk' | sort -u)
+assets=$(printf '%s' "$json" | grep -o "https://[^\"]*\\.${PKG_EXT}" | sort -u) || assets=""
 [ -n "$assets" ] || {
-	echo "warp-healer: the release has no .apk packages" >&2
+	echo "warp-healer: the release has no .${PKG_EXT} packages" >&2
 	exit 1
 }
 n=$(printf '%s\n' "$assets" | wc -l)
@@ -83,7 +89,7 @@ done
 # Verify every package against the published list. The comparison is written out by hand:
 # busybox sha256sum has no --ignore-missing, and this script runs on the router.
 if [ -n "$sums" ]; then
-	for f in "$TMP"/*.apk; do
+	for f in "$TMP"/*."$PKG_EXT"; do
 		want=$(printf '%s\n' "$sums" | awk -v n="${f##*/}" "$SUM_AWK")
 		[ -n "$want" ] || { echo "warp-healer: no checksum for ${f##*/}" >&2; exit 1; }
 		got=$(sha256sum "$f" | cut -d' ' -f1)
@@ -100,7 +106,23 @@ else
 	fi
 fi
 
-apk add --allow-untrusted "$TMP"/*.apk
+if [ "$PKG_MGR" = "apk" ]; then
+	apk add --allow-untrusted "$TMP"/*.apk
+else
+	set --
+	for pat in "warp-healer" "luci-app-warp-healer" "luci-i18n-warp-healer-ru"; do
+		for f in "$TMP"/${pat}[-_][0-9]*.ipk; do
+			[ -f "$f" ] && set -- "$@" "$f"
+		done
+	done
+	[ "$#" -gt 0 ] || set -- "$TMP"/*.ipk
+	if [ ! -d /var/opkg-lists ] || [ -z "$(ls -A /var/opkg-lists 2>/dev/null || true)" ]; then
+		opkg update || true
+	fi
+	if ! opkg install --force-reinstall "$@"; then
+		opkg update && opkg install --force-reinstall "$@"
+	fi
+fi
 
 # the package's postinst already enables and restarts the service; only the LuCI cache
 # needs a nudge here (a second restart would kill the pass postinst just started)
@@ -110,6 +132,10 @@ rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
 
 echo
 echo "installed:"
-apk list -I 2>/dev/null | grep 'warp-healer' || true
+if [ "$PKG_MGR" = "apk" ]; then
+	apk list -I 2>/dev/null | grep 'warp-healer' || true
+else
+	opkg list-installed 2>/dev/null | grep 'warp-healer' || true
+fi
 echo "service: $(ubus call service list '{"name":"warp-healer"}' 2>/dev/null | grep -q '"running": true' && echo running || echo 'started on demand')"
 echo "LuCI: Services -> WARP-Healer"
