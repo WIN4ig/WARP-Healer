@@ -87,7 +87,7 @@ return view.extend({
 		var latestVer = (data && data.latest_version) ? String(data.latest_version) : '';
 		var nodes = [
 			E('span', {
-				'style': 'font-size:12px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--background-color-medium,#e5e7eb);color:var(--text-color-high,#374151);vertical-align:middle;'
+				'style': 'font-size:.85em;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--background-color-medium,#e5e7eb);color:var(--text-color-high,#374151);vertical-align:middle;'
 			}, 'v' + curVer.replace(/^v/i, ''))
 		];
 		if (this.isNewerVersion(latestVer, curVer)) {
@@ -96,7 +96,7 @@ return view.extend({
 				'target': '_blank',
 				'rel': 'noopener noreferrer',
 				'title': _('Open latest release on GitHub'),
-				'style': 'font-size:12px;font-weight:600;padding:2px 10px;border-radius:999px;background:#dcfce7;color:#166534;border:1px solid #86efac;text-decoration:none;vertical-align:middle;'
+				'style': 'font-size:.85em;font-weight:600;padding:2px 10px;border-radius:999px;background:#dcfce7;color:#166534;border:1px solid #86efac;text-decoration:none;vertical-align:middle;'
 			}, _('Update available: v%s').format(latestVer.replace(/^v/i, '')) + ' ↗'));
 		}
 		return nodes;
@@ -461,42 +461,42 @@ return view.extend({
 
 			// dom.append() turns null array entries into a literal "null" text node, so build the list conditionally
 			var statusNodes = [
-				E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Interface / Status')),
+				E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Interface / Status')),
 				E('strong', { 'style': 'color:' + st.color }, (s.iface || '—') + ': ' + st.text)
 			];
 			if (s.persisted === false)
 				statusNodes.push(E('span', {
-					'style': 'margin-left:6px;font-size:10px;padding:1px 5px;border-radius:3px;background:#fef3c7;color:#92400e;vertical-align:middle;'
+					'style': 'margin-left:6px;font-size:.78em;padding:1px 5px;border-radius:3px;background:#fef3c7;color:#92400e;vertical-align:middle;'
 				}, _('Not saved to UCI')));
 
 			var cardNodes = [
 				E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;' }, [
 					E('div', {}, statusNodes),
 					E('div', {}, [
-						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Endpoint / Node')),
+						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Endpoint / Node')),
 						E('strong', {}, (s.endpoint || '—') + (s.colo ? ' (' + s.colo + ')' : ''))
 					]),
 					E('div', { 'title': _('Average ping RTT, packet loss % and throughput') }, [
-						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('RTT / Loss / Speed')),
+						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('RTT / Loss / Speed')),
 						E('strong', {}, rttLoss + ' / ' + spd)
 					]),
 					E('div', { 'title': _('Endpoint switches in the last 24 hours and when the last one happened') }, [
-						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Switches (24 h)')),
+						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Switches (24 h)')),
 						E('strong', {}, String(s.switches_24h || 0) +
 							(s.last_switch_ts
 								? ' · ' + self.fmtAge(Math.max(0, Math.round((Number(s.updated_epoch || data.updated_epoch || 0) || Math.round(Date.now() / 1000)) - s.last_switch_ts)))
 								: ''))
 					]),
 					E('div', { 'title': _('Time since last WireGuard/AmneziaWG handshake') }, [
-						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Handshake')),
+						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Handshake')),
 						E('strong', {}, hs)
 					]),
 					E('div', { 'title': awgTitle }, [
-						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('AWG profile')),
+						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('AWG profile')),
 						E('strong', {}, s.awg || '—')
 					]),
 					E('div', {}, [
-						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Updated')),
+						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Updated')),
 						E('span', {}, (s.updated || '—') + (locMsg ? ' — ' + locMsg : ''))
 					])
 				]),
@@ -507,8 +507,8 @@ return view.extend({
 				var detGrid = [];
 				if (poolList.length) {
 					detGrid.push(E('div', {}, [
-						E('div', { 'style': 'font-size:11px;font-weight:600;margin-bottom:4px;opacity:.8;' }, _('Saved pool (RAM)')),
-						E('table', { 'class': 'table', 'style': 'font-size:12px;margin:0;' }, [
+						E('div', { 'style': 'font-size:.85em;font-weight:600;margin-bottom:4px;opacity:.8;' }, _('Saved pool (RAM)')),
+						E('table', { 'class': 'table', 'style': 'margin:0;' }, [
 							E('tr', { 'class': 'tr table-titles' }, [
 								E('th', { 'class': 'th' }, _('Endpoint')),
 								E('th', { 'class': 'th' }, _('Node')),
@@ -523,11 +523,11 @@ return view.extend({
 							var pLoss = isNaN(pLossNum) ? '0%' : (pLossNum + '%');
 							var rowBtns = [];
 							if (isCurrent) {
-								rowBtns.push(E('span', { 'style': 'font-size:11px;opacity:.7;margin-right:4px;' }, _('active')));
+								rowBtns.push(E('span', { 'style': 'font-size:.85em;opacity:.7;margin-right:4px;' }, _('active')));
 							} else {
 								rowBtns.push(E('button', {
 									'class': 'cbi-button cbi-button-action',
-									'style': 'padding:2px 8px;font-size:11px;margin-right:4px;',
+									'style': 'padding:2px 8px;font-size:.85em;margin-right:4px;',
 									'disabled': isBusy ? 'disabled' : null,
 									'click': ui.createHandlerFn(self, function () {
 										return self.execAction(
@@ -540,7 +540,7 @@ return view.extend({
 							}
 							rowBtns.push(E('button', {
 								'class': 'cbi-button cbi-button-reset',
-								'style': 'padding:2px 7px;font-size:11px;',
+								'style': 'padding:2px 7px;font-size:.85em;',
 								'title': _('Remove from pool'),
 								'disabled': isBusy ? 'disabled' : null,
 								'click': ui.createHandlerFn(self, function () {
@@ -552,7 +552,7 @@ return view.extend({
 								})
 							}, '×'));
 							return E('tr', { 'class': 'tr' }, [
-								E('td', { 'class': 'td', 'style': 'font-family:monospace;' }, item.ep || '—'),
+								E('td', { 'class': 'td' }, item.ep || '—'),
 								E('td', { 'class': 'td' }, item.colo || '—'),
 								E('td', { 'class': 'td' }, pRtt),
 								E('td', { 'class': 'td', 'style': pLossNum > 0 ? 'color:#d97706;font-weight:600;' : null }, pLoss),
@@ -563,8 +563,8 @@ return view.extend({
 				}
 				if (probeList.length) {
 					detGrid.push(E('div', {}, [
-						E('div', { 'style': 'font-size:11px;font-weight:600;margin-bottom:4px;opacity:.8;' }, _('Last scan attempts')),
-						E('table', { 'class': 'table', 'style': 'font-size:12px;margin:0;' }, [
+						E('div', { 'style': 'font-size:.85em;font-weight:600;margin-bottom:4px;opacity:.8;' }, _('Last scan attempts')),
+						E('table', { 'class': 'table', 'style': 'margin:0;' }, [
 							E('tr', { 'class': 'tr table-titles' }, [
 								E('th', { 'class': 'th' }, _('Endpoint')),
 								E('th', { 'class': 'th' }, _('Node')),
@@ -577,7 +577,7 @@ return view.extend({
 							var prLoss = (item.loss_pct !== '' && item.loss_pct !== undefined) ? (item.loss_pct + '%') : '—';
 							var vText = verdictMap[item.verdict] || item.verdict || '—';
 							return E('tr', { 'class': 'tr' }, [
-								E('td', { 'class': 'td', 'style': 'font-family:monospace;' }, item.ep || '—'),
+								E('td', { 'class': 'td' }, item.ep || '—'),
 								E('td', { 'class': 'td' }, item.colo || '—'),
 								E('td', { 'class': 'td' }, vText),
 								E('td', { 'class': 'td' }, prRtt),
@@ -587,7 +587,7 @@ return view.extend({
 					]));
 				}
 				cardNodes.push(E('details', { 'data-det-id': 'iface:' + (s.iface || ''), 'style': 'margin-top:8px;' }, [
-					E('summary', { 'style': 'cursor:pointer;font-size:12px;opacity:.85;' },
+					E('summary', { 'style': 'cursor:pointer;opacity:.85;' },
 						_('Endpoint pool (%d) & last scan (%d)').format(poolList.length, probeList.length)),
 					E('div', { 'style': 'margin-top:6px;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;' }, detGrid)
 				]));
@@ -608,18 +608,18 @@ return view.extend({
 		];
 
 		var logBlock = E('details', { 'data-det-id': '__log__', 'style': 'margin-top:6px;' }, [
-			E('summary', { 'style': 'cursor:pointer;font-size:12px;opacity:.85;' }, _('Recent events (service log)')),
+			E('summary', { 'style': 'cursor:pointer;opacity:.85;' }, _('Recent events (service log)')),
 			E('div', { 'style': 'margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;' }, [
-				E('span', { 'style': 'font-size:11px;opacity:.7;' }, _('Auto-refresh: every 5s')),
+				E('span', { 'style': 'font-size:.85em;opacity:.7;' }, _('Auto-refresh: every 5s')),
 				E('button', {
 					'class': 'cbi-button cbi-button-neutral',
-					'style': 'padding:2px 8px;font-size:11px;',
+					'style': 'padding:2px 8px;font-size:.85em;',
 					'click': ui.createHandlerFn(self, function () {
 						return self.execAction('clear-log', '', '', _('Service log cleared.'), null);
 					})
 				}, _('Clear log'))
 			]),
-			E('pre', { 'style': 'margin-top:6px;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:11px;line-height:1.35;padding:8px;background:var(--background-color-medium,#eee);border-radius:4px;' }, rawLog || _('Log is empty yet.'))
+			E('pre', { 'style': 'margin-top:6px;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:.85em;line-height:1.35;padding:8px;background:var(--background-color-medium,#eee);border-radius:4px;' }, rawLog || _('Log is empty yet.'))
 		]);
 
 		return E('div', { 'class': 'cbi-section', 'id': 'warp-healer-status-box', 'style': 'margin-bottom:16px;' }, [

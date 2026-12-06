@@ -1209,6 +1209,7 @@ t_alloc=$(find_free_probe_table) || fail "find_free_probe_table failed"
 unset -f ip
 
 load run_parsed_check
+load _dev_has_v4
 load tcp_test_dev
 load is_valid_ipv6
 load url_host_is_ip
@@ -1253,6 +1254,25 @@ resolve_targets_for_url() { echo "example.com:443:1.2.3.4"; }
 MOCK_TC="0.030"
 run_parsed_check "$PROBE_IFACE" "tcp:example.com:443" || fail "tcp: domain target must pass"
 unset -f curl _tcp_has_ucode resolve_targets_for_url log_warp_healer dns_forget_host
+
+# Dual-stack curl_dev_probe: IPv4 outage must not be masked by AAAA on IPv4-capable tunnels
+load curl_dev_probe
+_dev_has_v4() { return "${MOCK_HAS_V4:-0}"; }
+resolve_targets_for_url() { printf "tg.example:443:149.154.167.99\ntg.example:443:2001:67c:4e8:f004::9\n"; }
+dns_forget_host() { :; }
+curl() {
+	case "$*" in
+		*149.154.167.99*) printf "000" ;;
+		*2001:67c:4e8:f004::9*) printf "200 0.300" ;;
+	esac
+}
+MOCK_HAS_V4=0
+cdp_res=$(curl_dev_probe wg0 "https://tg.example/" "%{http_code} %{time_total}" 2 3 1)
+[ "$cdp_res" = "000" ] || fail "curl_dev_probe masked broken IPv4 via AAAA: $cdp_res"
+MOCK_HAS_V4=1
+cdp_res=$(curl_dev_probe wg0 "https://tg.example/" "%{http_code} %{time_total}" 2 3 1)
+[ "$cdp_res" = "200 0.300" ] || fail "curl_dev_probe failed IPv6-only fallback when tunnel has no IPv4: $cdp_res"
+unset -f curl _dev_has_v4 resolve_targets_for_url dns_forget_host
 
 load _awg_set_profile
 load revert_soft_pendings
@@ -1803,6 +1823,9 @@ setup_probe_iface() {
 	return 1
 }
 probe_endpoint_handshake() { return 1; }
+check_iface_strict() { return 1; }
+random_warp_ip() { echo "162.159.192.1"; }
+pick_candidate_port() { echo "500"; }
 cleanup_probe_iface() { :; }
 backup_initial_awg_once() { :; }
 write_status() { :; }
@@ -1832,9 +1855,86 @@ run_awg_autotune zz31 zzsect all primary disabled "" zzwg 0 "" && { _g_unlock; f
 awk -F'|' '$5 != "0" { exit 1 }' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune enabled random-trailers against WARP: $(cat "$_AWG1_SEEN")"; }
 grep -q '|16-128$' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune dropped Pad=16-128 candidates"; }
 [ "$(grep -c '|16-128$' "$_AWG1_SEEN")" -ge 2 ] || { _g_unlock; fail "AWG 3.1 autotune should test multiple Pad candidates"; }
+
+# Stage 2 must preserve Pad=10-20 instead of deleting content-padding-addition
+load eval_awg_profile
+load is_polish_acceptable
+load apply_awg_params
+load apply_awg_params_soft
+load verify_live_after_switch
+load save_awg_history
+load soak_confirmed
+uci() {
+	case "$*" in
+		*network.zz31p.awg_jc*) echo "6" ;;
+		*network.zz31p.awg_jmin*) echo "40" ;;
+		*network.zz31p.awg_jmax*) echo "120" ;;
+		*network.zz31p.awg_i1*) echo "<b 0x01>" ;;
+		*network.zz31p.awg_content_padding_addition*) echo "10-20" ;;
+		*) return 1 ;;
+	esac
+}
+awg() {
+	if [ "${2:-}" = "--help" ]; then
+		echo 'Usage: awg set <interface> [jc <v>] [jmin <v>] [jmax <v>] [i1 "<t>"] [content-padding-addition "<r>"]'
+		return 0
+	fi
+}
+resolve_dev() { echo "zz31p"; }
+setup_probe_iface() { return 0; }
+probe_endpoint_handshake() { return 0; }
+check_iface_strict() { return 0; }
+node_status() { return 0; }
+sleep_interruptible() { return 0; }
+soak_confirmed() { return 0; }
+eval_awg_profile() {
+	[ -n "${_OVR_PAD:-}" ] || return 1
+	_EVAL_RTT_MS=30
+	_EVAL_SPEED_KBPS=50000
+	return 0
+}
+verify_live_after_switch() { return 0; }
+get_trace_colo() { echo "HEL"; }
+ping_metrics_dev() { echo "30|0"; }
+speed_kbps_dev() { echo "50000"; }
+save_awg_history() { printf "%s\n" "$2" > "$T/hist_pad"; }
+apply_awg_params() { return 0; }
+apply_awg_params_soft() { printf "%s\n" "${12:-}" > "$T/soft_pad"; return 0; }
+_POLISH_ONLY=1
+run_awg_autotune zz31p zzsect all primary disabled "" zzwg 1 "1.2.3.4:500" || { _g_unlock; fail "Stage 2 Pad preservation run failed"; }
+grep -q '|10-20$' "$T/hist_pad" || { _g_unlock; fail "Stage 2 dropped Pad=10-20: $(cat "$T/hist_pad" 2>/dev/null || true)"; }
+[ ! -f "$T/soft_pad" ] || [ "$(cat "$T/soft_pad")" = "10-20" ] || { _g_unlock; fail "Stage 2 soft-applied stripped Pad: $(cat "$T/soft_pad")"; }
+rm -f "$T/hist_pad" "$T/soft_pad"
+# Stage 2 compacts wide Pad=16-128 to 10-20 when acceptable, and falls back to 16-128 if compacting fails
+uci() {
+	case "$*" in
+		*network.zz31w.awg_jc*) echo "6" ;;
+		*network.zz31w.awg_jmin*) echo "40" ;;
+		*network.zz31w.awg_jmax*) echo "120" ;;
+		*network.zz31w.awg_i1*) echo "<b 0x01>" ;;
+		*network.zz31w.awg_content_padding_addition*) echo "16-128" ;;
+		*) return 1 ;;
+	esac
+}
+run_awg_autotune zz31w zzsect all primary disabled "" zzwg 1 "1.2.3.4:500" || { _g_unlock; fail "Stage 2 Pad compaction run failed"; }
+grep -q '|10-20$' "$T/hist_pad" || { _g_unlock; fail "Stage 2 did not compact wide Pad=16-128 to 10-20: $(cat "$T/hist_pad" 2>/dev/null || true)"; }
+[ "$(cat "$T/soft_pad" 2>/dev/null || true)" = "10-20" ] || { _g_unlock; fail "Stage 2 soft-apply did not receive compacted Pad=10-20"; }
+rm -f "$T/hist_pad" "$T/soft_pad"
+eval_awg_profile() {
+	[ "${_OVR_PAD:-}" = "16-128" ] || return 1
+	_EVAL_RTT_MS=30
+	_EVAL_SPEED_KBPS=50000
+	return 0
+}
+run_awg_autotune zz31w zzsect all primary disabled "" zzwg 1 "1.2.3.4:500" || { _g_unlock; fail "Stage 2 Pad fallback run failed"; }
+grep -q '|16-128$' "$T/hist_pad" || { _g_unlock; fail "Stage 2 failed to keep fallback Pad=16-128: $(cat "$T/hist_pad" 2>/dev/null || true)"; }
+rm -f "$T/hist_pad" "$T/soft_pad"
+_POLISH_ONLY=0
+unset -f resolve_dev eval_awg_profile verify_live_after_switch get_trace_colo ping_metrics_dev speed_kbps_dev apply_awg_params apply_awg_params_soft node_status sleep_interruptible soak_confirmed
+
 rm -f /tmp/warp-healer-awg-cands "$_AWG1_SEEN" "$T/empty_hist"
 _g_unlock
-unset -f _reset_awg_caps awg setup_probe_iface probe_endpoint_handshake cleanup_probe_iface backup_initial_awg_once write_status log_warp_healer init_awg_history awg_history_file pick_test_endpoints uci
+unset -f _reset_awg_caps awg setup_probe_iface probe_endpoint_handshake check_iface_strict random_warp_ip pick_candidate_port cleanup_probe_iface backup_initial_awg_once write_status log_warp_healer init_awg_history awg_history_file pick_test_endpoints uci
 
 # Mocked opkg/.ipk flow check for install.sh (OpenWrt 21.02-24.10 compatibility)
 INSTALL_SRC="$(dirname "$0")/../install.sh"

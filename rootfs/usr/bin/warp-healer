@@ -1608,8 +1608,8 @@ resolve_all_in_dev() {
 	if ip=$(dns_cache_get "$dev" "$host" NEG); then
 		return 1
 	fi
-	# AAAA first, like curl's happy eyeballs: a family without a route fails instantly
-	for q in AAAA A; do
+	# Try A first so IPv4 outages are caught immediately; AAAA remains available for IPv6-only paths.
+	for q in A AAAA; do
 		ip=$(resolve_qtype_in_dev "$dev" "$host" "$q") || continue
 		printf "%s\n" "$ip"
 		found=1
@@ -1632,10 +1632,22 @@ resolve_targets_for_url() {
 	done
 }
 
-# curl through the dev, trying every resolved candidate until one is not a connection
-# failure. Prints the -w output of the first working candidate, or "000" if all failed.
+_dev_has_v4() {
+	local dev="$1" tool="" aips=""
+	[ -n "$(ip -4 addr show dev "$dev" 2>/dev/null)" ] && return 0
+	[ -n "$(ip -4 route show dev "$dev" 2>/dev/null | head -n 1)" ] && return 0
+	tool=$(get_wg_tool "$dev" 2>/dev/null || true)
+	if [ -z "$tool" ]; then
+		awg show "$dev" allowed-ips >/dev/null 2>&1 && tool="awg" || tool="wg"
+	fi
+	aips=$("$tool" show "$dev" allowed-ips 2>/dev/null || true)
+	printf "%s" "$aips" | grep -qE '([0-9]{1,3}\.){3}[0-9]{1,3}'
+}
+
+# curl through the dev, trying resolved candidates. On an IPv4-capable tunnel, an IPv4 (A)
+# failure is not masked by an IPv6 (AAAA) fallback so prefer_ipv4 clients do not stall.
 curl_dev_probe() {
-	local dev="$1" url="$2" fmt="$3" c_to="$4" m_to="$5" ranged="${6:-1}" rng="" t res
+	local dev="$1" url="$2" fmt="$3" c_to="$4" m_to="$5" ranged="${6:-1}" rng="" t res has_v4="" r_ip=""
 	[ "$ranged" -eq 1 ] && rng="--range 0-0"
 	if url_host_is_ip "$url"; then
 		curl -sS $rng -o /dev/null --interface "$dev" --connect-timeout "$c_to" --max-time "$m_to" -w "$fmt" "$url" 2>/dev/null || true
@@ -1644,6 +1656,14 @@ curl_dev_probe() {
 	for t in $(resolve_targets_for_url "$dev" "$url"); do
 		res=$(curl -sS $rng -o /dev/null --interface "$dev" --resolve "$t" --connect-timeout "$c_to" --max-time "$m_to" -w "$fmt" "$url" 2>/dev/null || true)
 		case "${res%% *}" in ""|000) ;; *) printf "%s" "$res"; return 0 ;; esac
+		r_ip=${t#*:*:}
+		case "$r_ip" in
+			*:*) ;;
+			*)
+				[ -z "$has_v4" ] && { _dev_has_v4 "$dev" && has_v4=1 || has_v4=0; }
+				[ "$has_v4" -eq 1 ] && break
+				;;
+		esac
 	done
 	# every cached address failed: do not keep believing them for the whole TTL
 	dns_forget_host "$dev" "$(url_host_of "$url")"
@@ -1894,6 +1914,7 @@ tcp_test_dev() {
 				tc_ms=$(awk -v t="$tc" 'BEGIN{ if (t + 0 > 0) { v = int(t * 1000); print (v > 0 ? v : 1) } else print 0 }')
 			fi
 		else
+			local has_v4=""
 			for t in $(resolve_targets_for_url "$dev" "$url"); do
 				r_ip=${t#*:*:}
 				if _tcp_has_ucode; then
@@ -1903,6 +1924,13 @@ tcp_test_dev() {
 					tc_ms=$(awk -v t="$tc" 'BEGIN{ if (t + 0 > 0) { v = int(t * 1000); print (v > 0 ? v : 1) } else print 0 }')
 				fi
 				[ "$tc_ms" -gt 0 ] && break
+				case "$r_ip" in
+					*:*) ;;
+					*)
+						[ -z "$has_v4" ] && { _dev_has_v4 "$dev" && has_v4=1 || has_v4=0; }
+						[ "$has_v4" -eq 1 ] && break
+						;;
+				esac
 			done
 			[ "$tc_ms" -gt 0 ] || dns_forget_host "$dev" "$host"
 		fi
@@ -4156,7 +4184,7 @@ run_awg_autotune() {
 	local orig_ep orig_jc orig_jmin orig_jmax orig_i1 orig_i2 orig_i3 orig_i4 orig_i5 orig_rt orig_pad=""
 	local rand_jc rand_jmin rand_jmax rand_i1 has_itags=0 has_pad=0 has_rt=0 raw_cand=""
 	local best_jc best_jmin best_jmax best_i1 best_i2 best_i3 best_i4 best_i5 best_rt best_pad="" base_rtt base_spd live_rtt live_spd
-	local try_jc try_win try_jmin try_jmax try_i1 improved=0 final_colo="" live_dev nrc rt_suffix=""
+	local try_jc try_win try_jmin try_jmax try_i1 pad_cur_max try_pad try_pad_max improved=0 final_colo="" live_dev nrc rt_suffix=""
 	local keep_cur_ep=0 ep_note=""
 
 	deadline=$(( $(date +%s) + 240 ))
@@ -4209,10 +4237,11 @@ run_awg_autotune() {
 
 	if [ "${_POLISH_ONLY:-0}" -ne 1 ]; then
 		if [ "$has_itags" -eq 1 ] && [ -n "$orig_i1" ]; then
-			printf "6|150|600|%s|||||0\n" "$orig_i1" >> "$cand_file"
-			printf "8|250|850|%s|||||0\n" "$orig_i1" >> "$cand_file"
+			printf "%s\n" "$(format_awg_tuple 6 150 600 "$orig_i1" "" "" "" "" 0 "$orig_pad")" >> "$cand_file"
+			printf "%s\n" "$(format_awg_tuple 8 250 850 "$orig_i1" "" "" "" "" 0 "$orig_pad")" >> "$cand_file"
 		elif [ -n "$orig_jc" ]; then
-			printf "6|150|600||||||0\n8|250|850||||||0\n" >> "$cand_file"
+			printf "%s\n" "$(format_awg_tuple 6 150 600 "" "" "" "" "" 0 "$orig_pad")" >> "$cand_file"
+			printf "%s\n" "$(format_awg_tuple 8 250 850 "" "" "" "" "" 0 "$orig_pad")" >> "$cand_file"
 		fi
 
 		init_awg_history "$iface"
@@ -4453,17 +4482,6 @@ EOF
 	fi
 	base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"
 
-	if [ "$has_pad" -eq 1 ] && [ -n "$best_pad" ] && [ "$best_pad" != "0" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
-			_OVR_PAD=""
-			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
-			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
-				best_pad=""; base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"; improved=1
-				log_warp_healer "$iface: polish - disabled unnecessary content-padding-addition (RTT=${base_rtt}ms, ${base_spd}kbps)"
-			else
-				_OVR_PAD="$best_pad"
-			fi
-	fi
-
 	if [ "$has_rt" -eq 1 ] && [ "$best_rt" = "1" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			_OVR_RT="0"
 			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
@@ -4501,6 +4519,28 @@ EOF
 				fi
 			done
 			_OVR_I1="$best_i1"
+		fi
+
+		if [ "$has_pad" -eq 1 ] && [ -n "$best_pad" ] && [ "$best_pad" != "0" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
+			# Compact wide Pad only (never strip it completely): plain unpadded UDP can pass
+			# quick probes yet fail long-lived/app flows under DPI, while wide padding adds MTU overhead.
+			pad_cur_max="${best_pad##*-}"
+			case "$pad_cur_max" in ''|*[!0-9]*) pad_cur_max=0 ;; esac
+			if [ "$pad_cur_max" -gt 24 ]; then
+				for try_pad in "10-20" "16-48"; do
+					[ "$(date +%s)" -ge "$s2_deadline" ] && break
+					try_pad_max="${try_pad##*-}"
+					[ "$try_pad_max" -ge "$pad_cur_max" ] && continue
+					_OVR_PAD="$try_pad"
+					if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
+					   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
+						best_pad="$try_pad"; base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"; improved=1
+						log_warp_healer "$iface: polish - compacted Pad to $best_pad (RTT=${base_rtt}ms, ${base_spd}kbps)"
+						break
+					fi
+				done
+				_OVR_PAD="$best_pad"
+			fi
 		fi
 
 	if setup_probe_iface "$iface" "override" "1" >/dev/null 2>&1; then
