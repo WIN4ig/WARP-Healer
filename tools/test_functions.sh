@@ -1272,8 +1272,10 @@ curl_dev_probe() { printf "%s\n" "$2" >> "$_URL_SEEN"; echo "204 0.050"; }
 MAX_HTTP_MS=3000
 run_parsed_check "$PROBE_IFACE" "http://cp.cloudflare.com/generate_204" || fail "legacy http:// check should upgrade to https://"
 run_parsed_check "$PROBE_IFACE" "curl:http://example.com/test" || fail "curl:http:// check should upgrade to https://"
+run_parsed_check "$PROBE_IFACE" "http://example.org:80/ping" || fail "http://:80 check should strip explicit :80"
 grep -qxF "https://cp.cloudflare.com/generate_204" "$_URL_SEEN" || fail "http:// was not upgraded to https://: $(cat "$_URL_SEEN")"
 grep -qxF "https://example.com/test" "$_URL_SEEN" || fail "curl:http:// was not upgraded to https://: $(cat "$_URL_SEEN")"
+grep -qxF "https://example.org/ping" "$_URL_SEEN" || fail "http://:80 did not strip explicit port 80: $(cat "$_URL_SEEN")"
 grep -q "^http://" "$_URL_SEEN" && fail "plaintext http:// URL was passed to curl: $(cat "$_URL_SEEN")"
 rm -f "$_URL_SEEN"
 unset -f curl _tcp_has_ucode resolve_targets_for_url log_warp_healer dns_forget_host curl_test_dev curl_dev_probe
@@ -2078,10 +2080,19 @@ uci() {
 	esac
 }
 awg_has_cps_realloc_bug || fail "AWG 1.5 must report awg_has_cps_realloc_bug=0"
-# Even when userspace `awg` supports padding, kernel version 1.x must still enable the guard (and 3.x disable it)
+# Boundary at 1.0.20260329 vs 1.0.20260329-2 / 1.0.20260611 / 3.x (jp_spec_setup fixed)
 _AWG_CPS_BUG="" _AWG_HAS_PADDING=0
 _awg_kmod_version() { echo "1.0.20251009"; }
 awg_has_cps_realloc_bug || fail "kernel 1.0.20251009 must enable cps realloc guard regardless of tools"
+_AWG_CPS_BUG="" _AWG_HAS_PADDING=0
+_awg_kmod_version() { echo "1.0.20260329"; }
+awg_has_cps_realloc_bug || fail "kernel 1.0.20260329 must enable cps realloc guard"
+_AWG_CPS_BUG="" _AWG_HAS_PADDING=1
+_awg_kmod_version() { echo "1.0.20260329-2"; }
+awg_has_cps_realloc_bug && fail "kernel 1.0.20260329-2 is fixed and must disable cps realloc guard"
+_AWG_CPS_BUG="" _AWG_HAS_PADDING=1
+_awg_kmod_version() { echo "1.0.20260611"; }
+awg_has_cps_realloc_bug && fail "kernel 1.0.20260611 is fixed and must disable cps realloc guard"
 _AWG_CPS_BUG="" _AWG_HAS_PADDING=1
 _awg_kmod_version() { echo "3.1.20260812"; }
 awg_has_cps_realloc_bug && fail "kernel 3.1.20260812 must disable cps realloc guard even with older tools"

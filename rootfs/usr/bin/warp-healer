@@ -1800,9 +1800,13 @@ curl_test_dev() {
 	case "$target" in
 		http://*)
 			url="https://${target#http://}"
+			case "$url" in
+				https://*.*:80/*) url=${url#https://}; url="https://${url%%:80/*}/${url#*:80/}" ;;
+				https://*.*:80) url="${url%:80}" ;;
+			esac
 			if [ "${_HTTP_WARNED:-0}" -eq 0 ]; then
 				_HTTP_WARNED=1
-				log_warp_healer "$dev: legacy http:// check '$target' upgraded to https://"
+				log_warp_healer "$dev: legacy http:// check '$target' upgraded to '$url'"
 			fi
 			;;
 		https://*) url="$target" ;;
@@ -2522,8 +2526,8 @@ awg_supports_random_trailers() {
 	return 1
 }
 
-# Detect AmneziaWG 1.x kernels whose jp_spec_setup does not reset mod_count on repeat
-# `awg set` calls, causing slab UAF / kernel panic on <r>/<c>/<t> CPS tags.
+# Detect AmneziaWG 1.x kernels (<= 1.0.20260329) whose jp_spec_setup does not free spec->mods
+# or reset spec->mods_size on repeat `awg set`, causing slab UAF / panic on <r>/<c>/<t> CPS tags.
 _awg_kmod_version() {
 	local v="" kr="" ko=""
 	if [ -r /sys/module/amneziawg/version ]; then
@@ -2533,19 +2537,40 @@ _awg_kmod_version() {
 		kr=$(uname -r 2>/dev/null || true)
 		[ -n "$kr" ] && [ -r "/lib/modules/$kr/amneziawg.ko" ] && ko="/lib/modules/$kr/amneziawg.ko"
 		if [ -n "$ko" ]; then
-			v=$(tr -cd '\12\40-\176' < "$ko" 2>/dev/null | sed -n 's/.*amneziawg: AmneziaWG \([0-9][0-9.]*\).*/\1/p' | head -n 1)
+			v=$(tr -cd '\12\40-\176' < "$ko" 2>/dev/null | sed -n 's/.*amneziawg: AmneziaWG \([0-9][0-9.-]*\).*/\1/p' | head -n 1)
 		fi
-		[ -z "$v" ] && v=$(dmesg 2>/dev/null | sed -n 's/.*amneziawg: AmneziaWG \([0-9][0-9.]*\).*/\1/p' | head -n 1)
+		[ -z "$v" ] && v=$(dmesg 2>/dev/null | sed -n 's/.*amneziawg: AmneziaWG \([0-9][0-9.-]*\).*/\1/p' | head -n 1)
 	fi
+	v=${v%-}; v=${v%.}
 	printf "%s" "$v"
 }
 
 awg_has_cps_realloc_bug() {
-	local ver=""
+	local ver="" base_ver="" rev="" d=""
 	[ -n "$_AWG_CPS_BUG" ] && return "$_AWG_CPS_BUG"
 	ver=$(_awg_kmod_version)
 	if [ -n "$ver" ]; then
-		case "$ver" in
+		base_ver=${ver%%-*}
+		rev=${ver#*-}
+		[ "$rev" = "$ver" ] && rev=""
+		case "$base_ver" in
+			1.0.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
+				d=${base_ver#1.0.}
+				case "$d" in
+					*[!0-9]*) _AWG_CPS_BUG=0; return 0 ;;
+				esac
+				if [ "$d" -lt 20260329 ]; then
+					_AWG_CPS_BUG=0; return 0
+				elif [ "$d" -eq 20260329 ]; then
+					case "$rev" in
+						''|*[!0-9]*) ;;
+						*) [ "$rev" -ge 2 ] && { _AWG_CPS_BUG=1; return 1; } ;;
+					esac
+					_AWG_CPS_BUG=0; return 0
+				else
+					_AWG_CPS_BUG=1; return 1
+				fi
+				;;
 			1|1.*) _AWG_CPS_BUG=0; return 0 ;;
 			[2-9]*|[1-9][0-9]*) _AWG_CPS_BUG=1; return 1 ;;
 		esac
