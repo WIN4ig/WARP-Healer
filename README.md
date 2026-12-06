@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh 
 Установка конкретной версии:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh -s v1.1.3
+curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh -s v1.1.4
 ```
 
 Установщик автоматически определяет менеджер пакетов (`apk` или `opkg`), загружает нужные три пакета из GitHub Releases, **строго проверяет контрольные суммы по `SHA256SUMS`** (fail-closed при расхождении или ошибке загрузки сумм), устанавливает пакеты, перезапускает `rpcd` и сбрасывает кэш LuCI. Существующий `/etc/config/warp-healer` при обновлении сохраняется.
@@ -228,7 +228,7 @@ shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
   rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer rootfs/usr/bin/warp-healer
 ```
 
-Сборка `.apk` пакетов выполняется автоматически в GitHub Actions (`.github/workflows/build.yml`) на базе OpenWrt 25.12 SDK.
+Сборка пакетов выполняется автоматически в GitHub Actions (`.github/workflows/build.yml`): `.apk` на базе OpenWrt 25.12 SDK и `.ipk` на базе OpenWrt 21.02 SDK.
 
 ---
 
@@ -239,9 +239,8 @@ shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
 
 ## Планы (TODO)
 
-- **Полная поддержка IPv6-эндпоинтов:** сканирование IPv6-подсетей Cloudflare WARP, изоляция probe-маршрутизации, пул и переключение endpoint'ов по IPv6.
-- **Поддержка всех версий AmneziaWG (`1.0` / `1.5` / `2.0` / `3.0` / `3.1`):** полная совместимость со всеми поколениями параметров обфускации и транспортной защиты (`Jc/Jmin/Jmax`, `I1–I5`, `S1–S4`, `H1–H4`, `HeaderProtectionKey`, `ContentPaddingAddition`, `DisableCookies`, `random-trailers`) и корректная работа `wh_probe` с ними.
-- **Универсальные сборки для всех версий OpenWrt:** выпуск универсальных target-независимых пакетов сразу в двух форматах — `.ipk` (максимально широкая поддержка прежних релизов OpenWrt в пределах разумного) и `.apk` (OpenWrt 25.12+), без привязки к архитектуре CPU или конкретной версии прошивки.
+- **Полная поддержка IPv6-эндпоинтов:** сканирование IPv6-подсетей Cloudflare WARP, изоляция probe-маршрутизации, пул и переключение endpoint'ов по IPv6 (сейчас поддерживаются ручные `[IPv6]:port` endpoint'ы через `--use-endpoint`).
+- **Проверка и доводка работы на старых ветках `opkg` (21.02–24.10):** проверка в живой среде на устройствах с прошивками OpenWrt 21.02–24.10 (включая GL.iNet 4.x).
 
 ---
 
