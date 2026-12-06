@@ -2020,6 +2020,16 @@ case "${1:-}" in
 		[ "${2:-}" = "luci-i18n-warp-healer-ru" ] && [ -f "${MOCK_OPKG_LISTS}/.ru_installed" ] && echo "Status: install ok installed"
 		exit 0
 		;;
+	list-installed)
+		if [ -f "${MOCK_OPKG_LISTS}/.installed_list" ]; then
+			if [ -n "${2:-}" ]; then
+				grep "^${2} - " "${MOCK_OPKG_LISTS}/.installed_list" || true
+			else
+				cat "${MOCK_OPKG_LISTS}/.installed_list"
+			fi
+		fi
+		exit 0
+		;;
 esac
 exit 0
 OEOF
@@ -2039,14 +2049,14 @@ UBEOF
 	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
 		sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg flow (default no-ru) failed"
 	grep -q '^update$' "$_inst_t/opkg.log" || fail "install.sh did not run opkg update when opkg-lists was empty"
-	grep -q 'install --force-reinstall .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
-		fail "install.sh default mode should omit -ru package: $(cat "$_inst_t/opkg.log")"
+	grep -q '^install .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
+		fail "install.sh default mode should omit -ru package and --force-reinstall: $(cat "$_inst_t/opkg.log")"
 
 	: > "$_inst_t/opkg.log"
 	rm -f "$_inst_t/opkg-lists/.wh_installed"
 	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
 		WARP_HEALER_RU=1 sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg flow (WARP_HEALER_RU=1) failed"
-	grep -q 'install --force-reinstall .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk .*/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
+	grep -q '^install .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk .*/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
 		fail "install.sh wrong opkg install order with -ru: $(cat "$_inst_t/opkg.log")"
 
 	: > "$_inst_t/opkg.log"
@@ -2064,6 +2074,30 @@ UBEOF
 	grep -q 'luci-i18n-warp-healer-ru_1.1.4-1_all.ipk' "$_inst_t/opkg.log" || \
 		fail "install.sh did not auto-upgrade existing -ru package: $(cat "$_inst_t/opkg.log")"
 	rm -f "$_inst_t/opkg-lists/.ru_installed"
+
+	# Skip up-to-date packages: only missing/outdated -ru package is downloaded & installed
+	: > "$_inst_t/opkg.log"
+	printf '%s\n' 'warp-healer - 1.1.4-1' 'luci-app-warp-healer - 1.1.4-1' 'luci-i18n-warp-healer-ru - 1.1.3-1' > "$_inst_t/opkg-lists/.installed_list"
+	: > "$_inst_t/opkg-lists/.ru_installed"
+	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
+		sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh partial upgrade failed"
+	grep -q '^install .*/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
+		fail "install.sh did not skip already up-to-date packages: $(cat "$_inst_t/opkg.log")"
+
+	# When all packages already match target version, opkg install must be skipped completely
+	: > "$_inst_t/opkg.log"
+	printf '%s\n' 'warp-healer - 1.1.4-1' 'luci-app-warp-healer - 1.1.4-1' 'luci-i18n-warp-healer-ru - 1.1.4-1' > "$_inst_t/opkg-lists/.installed_list"
+	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
+		sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh up-to-date no-op failed"
+	grep -q '^install ' "$_inst_t/opkg.log" && fail "install.sh reinstalled already up-to-date packages: $(cat "$_inst_t/opkg.log")"
+
+	# WARP_HEALER_FORCE=1 forces re-download and --force-reinstall
+	: > "$_inst_t/opkg.log"
+	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
+		WARP_HEALER_FORCE=1 sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh WARP_HEALER_FORCE=1 failed"
+	grep -q '^install --force-reinstall .*/warp-healer_1.1.4-1_all.ipk' "$_inst_t/opkg.log" || \
+		fail "install.sh WARP_HEALER_FORCE=1 did not force reinstall: $(cat "$_inst_t/opkg.log")"
+	rm -f "$_inst_t/opkg-lists/.installed_list" "$_inst_t/opkg-lists/.ru_installed"
 
 	: > "$_inst_t/opkg.log"
 	rm -f "$_inst_t/opkg-lists/.wh_installed"

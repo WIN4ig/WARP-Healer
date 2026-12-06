@@ -4,7 +4,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
 #   sh install.sh              # same, from a local copy: latest release
 #   sh install.sh v1.0.0       # pin a release tag
-#   WARP_HEALER_RU=1 sh install.sh  # non-interactive: 1=install ru, 0=skip prompt
+#   WARP_HEALER_RU=1 sh install.sh     # non-interactive: 1=install ru, 0=skip prompt
+#   WARP_HEALER_FORCE=1 sh install.sh  # force re-download and reinstall same versions
 #
 # The current configuration in /etc/config/warp-healer is never overwritten.
 set -eu
@@ -90,71 +91,105 @@ if [ "$install_ru" != "1" ]; then
 	}
 fi
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/warp-healer-install.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
-trap 'rm -rf "$TMP"; exit 130' INT
-trap 'rm -rf "$TMP"; exit 143' TERM
-
-# Only a 404 means the release really publishes no checksums; a 403/5xx or a dead connection
-# is a different problem and must not be reported as "no SHA256SUMS".
-sums=""
-sums_http=$(curl -sSL -o "$TMP/SHA256SUMS" -w '%{http_code}' "$sums_url" 2>/dev/null) || sums_http=""
-case "$sums_http" in
-	200) sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true) ;;
-	404) ;;
-	*)
-		if [ -n "$sums_http" ]; then
-			echo "warp-healer: cannot download $sums_url (HTTP $sums_http)" >&2
+if [ "${WARP_HEALER_FORCE:-0}" != "1" ]; then
+	need_assets=""
+	for a in $assets; do
+		fn="${a##*/}"
+		if [ "$PKG_MGR" = "apk" ]; then
+			apk_id="${fn%-all.apk}"
+			if [ "$apk_id" != "$fn" ] && apk list -I 2>/dev/null | grep -q "^${apk_id} "; then
+				echo "up to date: $apk_id"
+				continue
+			fi
 		else
-			echo "warp-healer: cannot download $sums_url (no response)" >&2
+			ipk_base="${fn%_all.ipk}"
+			pkg_name="${ipk_base%%_*}"
+			pkg_ver="${ipk_base#*_}"
+			if [ "$ipk_base" != "$fn" ] && opkg list-installed "$pkg_name" 2>/dev/null | grep -qxF "${pkg_name} - ${pkg_ver}"; then
+				echo "up to date: ${pkg_name} (${pkg_ver})"
+				continue
+			fi
 		fi
-		echo "warp-healer: refusing to install unverified packages" >&2
-		exit 1
-		;;
-esac
-rm -f "$TMP/SHA256SUMS"
-for a in $assets; do
-	echo "downloading ${a##*/}"
-	curl -fsSL -o "$TMP/${a##*/}" "$a"
-done
-
-# Verify every package against the published list. The comparison is written out by hand:
-# busybox sha256sum has no --ignore-missing, and this script runs on the router.
-if [ -n "$sums" ]; then
-	for f in "$TMP"/*."$PKG_EXT"; do
-		want=$(printf '%s\n' "$sums" | awk -v n="${f##*/}" "$SUM_AWK")
-		[ -n "$want" ] || { echo "warp-healer: no checksum for ${f##*/}" >&2; exit 1; }
-		got=$(sha256sum "$f" | cut -d' ' -f1)
-		[ "$want" = "$got" ] || { echo "warp-healer: checksum mismatch for ${f##*/}" >&2; exit 1; }
+		need_assets="${need_assets}${need_assets:+
+}$a"
 	done
-else
-	# fail closed: this runs from a pipe as root, so an unverifiable release is not installed
-	if [ "${WARP_HEALER_INSECURE:-0}" = "1" ]; then
-		echo "warp-healer: no SHA256SUMS in this release, installing unverified (WARP_HEALER_INSECURE=1)" >&2
-	else
-		echo "warp-healer: this release publishes no SHA256SUMS; refusing to install unverified packages" >&2
-		echo "warp-healer: set WARP_HEALER_INSECURE=1 to install anyway" >&2
-		exit 1
-	fi
+	assets="$need_assets"
 fi
 
-if [ "$PKG_MGR" = "apk" ]; then
-	apk add --allow-untrusted "$TMP"/*.apk
-else
-	set --
-	for pat in "warp-healer" "luci-app-warp-healer" "luci-i18n-warp-healer-ru"; do
-		for f in "$TMP"/${pat}[-_][0-9]*.ipk; do
-			[ -f "$f" ] && set -- "$@" "$f"
-		done
+if [ -n "$assets" ]; then
+	TMP=$(mktemp -d "${TMPDIR:-/tmp}/warp-healer-install.XXXXXX")
+	trap 'rm -rf "$TMP"' EXIT
+	trap 'rm -rf "$TMP"; exit 130' INT
+	trap 'rm -rf "$TMP"; exit 143' TERM
+
+	# Only a 404 means the release really publishes no checksums; a 403/5xx or a dead connection
+	# is a different problem and must not be reported as "no SHA256SUMS".
+	sums=""
+	sums_http=$(curl -sSL -o "$TMP/SHA256SUMS" -w '%{http_code}' "$sums_url" 2>/dev/null) || sums_http=""
+	case "$sums_http" in
+		200) sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true) ;;
+		404) ;;
+		*)
+			if [ -n "$sums_http" ]; then
+				echo "warp-healer: cannot download $sums_url (HTTP $sums_http)" >&2
+			else
+				echo "warp-healer: cannot download $sums_url (no response)" >&2
+			fi
+			echo "warp-healer: refusing to install unverified packages" >&2
+			exit 1
+			;;
+	esac
+	rm -f "$TMP/SHA256SUMS"
+	for a in $assets; do
+		echo "downloading ${a##*/}"
+		curl -fsSL -o "$TMP/${a##*/}" "$a"
 	done
-	[ "$#" -gt 0 ] || set -- "$TMP"/*.ipk
-	if [ ! -d /var/opkg-lists ] || [ -z "$(ls -A /var/opkg-lists 2>/dev/null || true)" ]; then
-		opkg update || true
+
+	# Verify every package against the published list. The comparison is written out by hand:
+	# busybox sha256sum has no --ignore-missing, and this script runs on the router.
+	if [ -n "$sums" ]; then
+		for f in "$TMP"/*."$PKG_EXT"; do
+			want=$(printf '%s\n' "$sums" | awk -v n="${f##*/}" "$SUM_AWK")
+			[ -n "$want" ] || { echo "warp-healer: no checksum for ${f##*/}" >&2; exit 1; }
+			got=$(sha256sum "$f" | cut -d' ' -f1)
+			[ "$want" = "$got" ] || { echo "warp-healer: checksum mismatch for ${f##*/}" >&2; exit 1; }
+		done
+	else
+		# fail closed: this runs from a pipe as root, so an unverifiable release is not installed
+		if [ "${WARP_HEALER_INSECURE:-0}" = "1" ]; then
+			echo "warp-healer: no SHA256SUMS in this release, installing unverified (WARP_HEALER_INSECURE=1)" >&2
+		else
+			echo "warp-healer: this release publishes no SHA256SUMS; refusing to install unverified packages" >&2
+			echo "warp-healer: set WARP_HEALER_INSECURE=1 to install anyway" >&2
+			exit 1
+		fi
 	fi
-	if ! opkg install --force-reinstall "$@"; then
-		opkg update || true
-		opkg install --force-reinstall "$@"
+
+	if [ "$PKG_MGR" = "apk" ]; then
+		apk add --allow-untrusted "$TMP"/*.apk
+	else
+		set --
+		for pat in "warp-healer" "luci-app-warp-healer" "luci-i18n-warp-healer-ru"; do
+			for f in "$TMP"/${pat}[-_][0-9]*.ipk; do
+				[ -f "$f" ] && set -- "$@" "$f"
+			done
+		done
+		[ "$#" -gt 0 ] || set -- "$TMP"/*.ipk
+		[ "${WARP_HEALER_FORCE:-0}" = "1" ] && set -- --force-reinstall "$@"
+		if [ ! -d /var/opkg-lists ] || [ -z "$(ls -A /var/opkg-lists 2>/dev/null || true)" ]; then
+			opkg update || true
+		fi
+		if ! opkg install "$@"; then
+			opkg update || true
+			opkg install "$@"
+		fi
 	fi
+
+	# the package's postinst already enables and restarts the service; only the LuCI cache
+	# needs a nudge here (a second restart would kill the pass postinst just started)
+	/etc/init.d/rpcd reload 2>/dev/null || true
+	rm -f /tmp/luci-indexcache* 2>/dev/null || true
+	rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
 fi
 
 if [ "$PKG_MGR" = "apk" ]; then
@@ -168,12 +203,6 @@ else
 		exit 1
 	}
 fi
-
-# the package's postinst already enables and restarts the service; only the LuCI cache
-# needs a nudge here (a second restart would kill the pass postinst just started)
-/etc/init.d/rpcd reload 2>/dev/null || true
-rm -f /tmp/luci-indexcache* 2>/dev/null || true
-rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
 
 echo
 echo "installed:"
