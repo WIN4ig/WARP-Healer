@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh 
 Установка конкретной версии:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh -s v1.1.5
+curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh -s v1.1.6
 ```
 
 Установщик автоматически определяет менеджер пакетов (`apk` или `opkg`), в интерактивном режиме спрашивает установку русской локализации (`[y/N]`, по умолчанию без неё; для автоматизации можно задать `WARP_HEALER_RU=1` или `0`), загружает нужные пакеты из GitHub Releases, **строго проверяет контрольные суммы по `SHA256SUMS`** (fail-closed при расхождении или ошибке загрузки сумм), устанавливает пакеты, перезапускает `rpcd` и сбрасывает кэш LuCI. Существующий `/etc/config/warp-healer` при обновлении сохраняется.
