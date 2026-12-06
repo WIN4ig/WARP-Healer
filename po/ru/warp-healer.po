@@ -202,8 +202,8 @@ msgstr "Время с последнего успешного рукопожат
 msgid "Handshake"
 msgstr "Рукопожатие"
 
-msgid "Jc: junk packet count, J: junk size min-max, I1: init signature bytes"
-msgstr "Jc: число junk-пакетов, J: размер min-max, I1: байты init-сигнатуры"
+msgid "Jc: junk packet count, J: junk size min-max, I1-I5: init signature bytes, Pad: random content padding (bytes)"
+msgstr "Jc: число junk-пакетов, J: размер min-max, I1–I5: init-сигнатуры, Pad: добавка случайного паддинга (байт)"
 
 msgid "AWG profile"
 msgstr "Профиль AWG"

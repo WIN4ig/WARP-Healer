@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=warp-healer
-PKG_VERSION:=1.1.0
+PKG_VERSION:=1.1.1
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=WARP-Healer contributors
@@ -87,7 +87,7 @@ define Package/luci-app-warp-healer
   SUBMENU:=3. Applications
   TITLE:=LuCI interface for WARP-Healer
   URL:=https://github.com/WIN4ig/warp-healer
-  DEPENDS:=+warp-healer +luci-base
+  DEPENDS:=+warp-healer +luci-base +ucode +ucode-mod-fs
   PKGARCH:=all
 endef
 

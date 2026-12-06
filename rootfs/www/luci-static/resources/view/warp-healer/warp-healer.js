@@ -29,7 +29,7 @@ var callWhAction = rpc.declare({
 });
 
 return view.extend({
-	appVersion: '1.1.0',
+	appVersion: '1.1.1',
 	pendingOps: {},
 	pollInFlight: false,
 	lastStatus: null,
@@ -456,7 +456,7 @@ return view.extend({
 						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Handshake')),
 						E('strong', {}, hs)
 					]),
-					E('div', { 'title': _('Jc: junk packet count, J: junk size min-max, I1: init signature bytes') }, [
+					E('div', { 'title': _('Jc: junk packet count, J: junk size min-max, I1-I5: init signature bytes, Pad: random content padding (bytes)') }, [
 						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('AWG profile')),
 						E('strong', {}, s.awg || '—')
 					]),

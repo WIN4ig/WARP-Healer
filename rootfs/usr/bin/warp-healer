@@ -6,7 +6,7 @@ umask 077
 
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
-APP_VERSION="1.1.0"
+APP_VERSION="1.1.1"
 GH_LATEST_URL="https://github.com/WIN4ig/warp-healer/releases/latest"
 UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
 UPDATE_TTL_S=21600
@@ -67,6 +67,7 @@ _AWG_HAS_PADDING=""
 _OVR_PAD=""
 _PROBE_ERR=""
 _PROBE_CUR_IFACE=""
+_UCODE_TCP_OK=""
 
 DEFAULT_WARP_SUBNETS="8.6.112 8.34.70 8.34.146 8.35.211 8.39.125 8.39.204 8.39.214 8.47.69 162.159.192 162.159.193 162.159.195 162.159.198 162.159.199 188.114.96 188.114.97 188.114.98 188.114.99"
 PRIMARY_PORTS="2408 500 1701 4500"
@@ -436,6 +437,7 @@ cleanup_probe_iface() {
 	rm -f "$PROBE_KEY_FILE" "$PROBE_TABLE_FILE"
 	PROBE_TABLE=""
 	_PROBE_CUR_IFACE=""
+_UCODE_TCP_OK=""
 }
 
 # Children of a PID, from /proc: "kill $pid" alone leaves its own children behind and a
@@ -551,7 +553,7 @@ start_watchdog() {
 		# a hung awg/uci/ifup ignores TERM until it returns, so take its children first
 		kill_children TERM $$ "$me"
 		kill -TERM $$ 2>/dev/null
-		sleep 10
+		sleep 10 || exit 0
 		# KILL the whole process group: a shell shim has its own children (sleep), and killing
 		# only the direct children leaves them behind
 		kill -KILL "-$$" 2>/dev/null && exit 0
@@ -671,6 +673,7 @@ load_main_config() {
 	config_get MANUAL_GRACE_S "$MAIN_SEC" manual_grace_s 600
 	config_get CONFIRM_DELAY_S "$MAIN_SEC" confirm_delay_s 15
 	config_get IFACE_UP_GRACE_S "$MAIN_SEC" iface_up_grace_s 60
+	config_get CHECK_UPDATES "$MAIN_SEC" check_updates 1
 
 	case "$TIMEOUT_S" in ''|*[!0-9]*) TIMEOUT_S=120 ;; esac
 	[ "$TIMEOUT_S" -lt 10 ] && TIMEOUT_S=120
@@ -679,6 +682,7 @@ load_main_config() {
 	case "$CONFIRM_DELAY_S" in ''|*[!0-9]*) CONFIRM_DELAY_S=15 ;; esac
 	case "$IFACE_UP_GRACE_S" in ''|*[!0-9]*) IFACE_UP_GRACE_S=60 ;; esac
 	[ "$CONFIRM_DELAY_S" -lt 5 ] && CONFIRM_DELAY_S=5
+	case "$CHECK_UPDATES" in 0|1) ;; *) CHECK_UPDATES=1 ;; esac
 }
 
 load_warp_subnets
@@ -921,6 +925,7 @@ get_cached_latest_version() {
 refresh_latest_version() {
 	local now ts="" prev_ver="" ttl eff_url tag="" dev="" iface=""
 	[ "$DRY_RUN" -eq 1 ] && return 0
+	[ "${CHECK_UPDATES:-1}" != "1" ] && return 0
 	now=$(date +%s)
 	if [ -f "$UPDATE_CACHE_FILE" ]; then
 		IFS='|' read -r ts prev_ver < "$UPDATE_CACHE_FILE" 2>/dev/null || true
@@ -1778,7 +1783,13 @@ curl_test_dev() {
 }
 
 _tcp_has_ucode() {
-	command -v ucode >/dev/null 2>&1
+	[ -n "${_UCODE_TCP_OK:-}" ] && return "$_UCODE_TCP_OK"
+	if command -v ucode >/dev/null 2>&1 && ucode -e 'import * as s from "socket"' >/dev/null 2>&1; then
+		_UCODE_TCP_OK=0
+		return 0
+	fi
+	_UCODE_TCP_OK=1
+	return 1
 }
 
 # Fast non-blocking TCP connect bound to $dev via OpenWrt ucode socket module (returns ms > 0).
@@ -1905,7 +1916,7 @@ _speed_probe_once() {
 			"$url" 2>"$meta_f" | {
 				head -c 1048576 >/dev/null 2>&1 || cat >/dev/null 2>&1
 				read -r u1 _ < /proc/uptime 2>/dev/null || u1=0
-				tail_b=$(wc -c 2>/dev/null | tr -d ' \t\r\n')
+				tail_b=$(head -c 5242880 2>/dev/null | wc -c 2>/dev/null | tr -d ' \t\r\n')
 				read -r u2 _ < /proc/uptime 2>/dev/null || u2=0
 				printf "%s %s %s" "${tail_b:-0}" "${u1:-0}" "${u2:-0}"
 			}) || true
@@ -1942,7 +1953,7 @@ _speed_probe_once() {
 }
 
 speed_kbps_dev() {
-	local dev="$1" t="" kbps="" rc=0 url="https://speed.cloudflare.com/__down?bytes=33554432"
+	local dev="$1" t="" kbps="" rc=0 url="https://speed.cloudflare.com/__down?bytes=8388608"
 
 	if url_host_is_ip "$url"; then
 		kbps=$(_speed_probe_once "$dev" "$url" "") || return 1
@@ -2322,7 +2333,7 @@ wg_sec_cached() {
 
 save_good_endpoint() {
 	local iface="$1" ep="$2" colo="$3" rtt="${4:-999}" loss="${5:-0}"
-	local cfile tmpf old_rtt=""
+	local cfile tmpf
 
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	[ -z "$ep" ] && return 0
@@ -4192,8 +4203,9 @@ EOF
 		# With a healthy live tunnel the endpoint must not move, so the random-endpoint
 		# fallback is off: a profile that does not work on the current endpoint is not adopted.
 		if [ "$draft_found" -eq 0 ] && [ "$keep_cur_ep" -eq 0 ]; then
-			local ex ex_h ex_p ex_colo
-			for ex in 1 2 3 4; do
+			local ex_n=0 ex_h ex_p ex_colo
+			while [ "$ex_n" -lt 4 ]; do
+				ex_n=$((ex_n + 1))
 				[ "$STOP_REQ" -eq 1 ] && break
 				[ "$(date +%s)" -ge "$deadline" ] && break
 				ex_h=$(random_warp_ip)
@@ -4451,14 +4463,14 @@ EOF
 
 try_cached_endpoints() {
 	local iface="$1" section="$2" check_logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" tool="$7" prev_ep="$8" switch_node_only="${9:-0}"
-	local cfile c_ep c_colo c_rtt c_loss c_fails c_h c_p pcolo checked=0 nrc
+	local cfile c_ep c_colo c_rtt c_loss c_h c_p pcolo checked=0 nrc
 
 	init_iface_cache "$iface"
 	cfile=$(cache_tmp_file_for "$iface")
 	[ -f "$cfile" ] || return 1
 
 	exec 3<"$cfile"
-	while IFS='|' read -r c_ep c_colo c_rtt c_loss c_fails <&3; do
+	while IFS='|' read -r c_ep c_colo c_rtt c_loss _ <&3; do
 		[ "$STOP_REQ" -eq 1 ] && break
 		[ -z "$c_ep" ] && continue
 		[ -n "$prev_ep" ] && [ "$c_ep" = "$prev_ep" ] && continue
@@ -4976,20 +4988,6 @@ process_section() {
 	else
 		need_speed_recover="${_SPEED_FAILED:-0}"
 		[ "$need_speed_recover" -eq 1 ] && [ -n "$_LAST_SPEED_KBPS" ] && low_spd="$_LAST_SPEED_KBPS"
-		if [ "$is_manual_trigger" -eq 0 ] && [ "$is_manual_action" -eq 0 ] && [ "$_MANUAL_REPAIR" -eq 0 ]; then
-			local mg_rem=0
-			mg_rem=$(manual_grace_remaining "$iface" || true)
-			if [ "${mg_rem:-0}" -gt 0 ] 2>/dev/null; then
-				log_warp_healer "$iface: manual selection grace active (${mg_rem}s remaining), skipping automatic replacement"
-				if get_trace_colo "$dev" 1 >/dev/null 2>&1; then
-					cur_colo=$(get_trace_colo "$dev" 1 || true)
-					write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "" "${_LAST_SPEED_KBPS:-$(get_cached_speed_for_iface "$iface")}" "Manual selection grace active${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}"
-				else
-					write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "" "" "Manual selection grace active"
-				fi
-				return 0
-			fi
-		fi
 		now=$(date +%s)
 		if [ "$is_manual_trigger" -eq 0 ] && [ -f "$bo_file" ]; then
 			IFS='|' read -r bo_until bo_fails < "$bo_file" 2>/dev/null || true
@@ -5011,6 +5009,16 @@ process_section() {
 			fi
 		fi
 		if [ "$live_basic_ok" -eq 1 ]; then
+			if [ "$is_manual_trigger" -eq 0 ] && [ "$is_manual_action" -eq 0 ] && [ "$_MANUAL_REPAIR" -eq 0 ]; then
+				local mg_rem=0
+				mg_rem=$(manual_grace_remaining "$iface" || true)
+				if [ "${mg_rem:-0}" -gt 0 ] 2>/dev/null; then
+					log_warp_healer "$iface: manual selection grace active (${mg_rem}s remaining), skipping automatic replacement"
+					cur_colo=$(get_trace_colo "$dev" 1 || true)
+					write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "" "${_LAST_SPEED_KBPS:-$(get_cached_speed_for_iface "$iface")}" "Manual selection grace active${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}"
+					return 0
+				fi
+			fi
 			# Target failure: the path is alive, the checked hosts are not. A short retry costs
 			# seconds; a switch costs a rekey and drops every established connection, so the live
 			# tunnel is only touched on a budget and only after a pre-check on the probe.
@@ -5074,11 +5082,7 @@ process_section() {
 			write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "$tf_rtt" "$tf_spd" "Checks fail on this path; tunnel kept${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}" "$tf_loss"
 			return 0
 		fi
-		if [ "$is_manual_action" -eq 0 ] && [ "$is_manual_trigger" -eq 0 ] && hourly_switch_limit_reached "$iface"; then
-			log_warp_healer "$iface: hourly switch limit (${MAX_SWITCHES_HOUR}/h) reached; holding current endpoint"
-			write_status "$iface" "error" "$cur_ep" "$cur_colo" "" "" "Hourly switch limit reached; kept current"
-			return 0
-		fi
+		# Dead transport must never be left unhealed behind the hourly switch cap; backoff handles exhaustion
 		need_search=1
 	fi
 

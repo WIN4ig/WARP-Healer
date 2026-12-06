@@ -932,6 +932,42 @@ WATCHDOG_EOF
 	wait "$wd_nm" 2>/dev/null || true
 	grep -q "watchdog: pass exceeded" "$T/wd2.log" 2>/dev/null || fail "no watchdog line without a marker"
 
+	# after TERM fires, stop_watchdog must prevent the watchdog from escalating to KILL mid-cleanup
+	cat > "$T/warp-healer-wd-cleanup.sh" <<WATCHDOG_EOF
+WATCHDOG_SECS=1
+WATCHDOG_MARKER="$T/wdc.pid"
+LOG_FILE="$T/wdc.log"
+DRY_RUN=0
+STOP_REQ=0
+WATCHDOG_PID=""
+$(extract kill_children)
+$(extract start_watchdog)
+$(extract stop_watchdog)
+cleanup_test() {
+	stop_watchdog
+	sleep 2
+	: > "$T/wdc.cleaned"
+	exit 143
+}
+trap 'cleanup_test' TERM
+start_watchdog
+while true; do sleep 1 2>/dev/null || true; done
+WATCHDOG_EOF
+	sh "$T/warp-healer-wd-cleanup.sh" >/dev/null 2>&1 &
+	wd_cl=$!
+	i=0
+	while [ "$i" -lt 15 ]; do
+		kill -0 "$wd_cl" 2>/dev/null || break
+		sleep 1
+		i=$((i + 1))
+	done
+	if kill -0 "$wd_cl" 2>/dev/null; then
+		kill -9 "$wd_cl" 2>/dev/null || true
+		fail "watchdog cleanup test hung"
+	fi
+	wait "$wd_cl" 2>/dev/null || true
+	[ -f "$T/wdc.cleaned" ] || fail "watchdog killed parent mid-cleanup (sleep 10 escalation)"
+
 	# a reused PID (kill -9 left the marker behind) must never receive this watchdog's signals;
 	# the path must not contain "warp-healer" - the guard matches the daemon's own name
 	FOREIGN="/tmp/wd-foreign.$$.sh"
@@ -1133,7 +1169,15 @@ dns_forget_host() { :; }
 CHECK_DELAY=1
 MAX_HTTP_MS=3000
 PROBE_IFACE=wh_probe
-# fast ucode backend + curl fallback checks
+# fast ucode backend + module-probe fallback + curl fallback checks
+load _tcp_has_ucode
+_UCODE_TCP_OK=""
+ucode() { return 1; }
+_tcp_has_ucode && fail "_tcp_has_ucode must fall back when socket module fails"
+[ "$_UCODE_TCP_OK" = "1" ] || fail "_tcp_has_ucode must cache fallback state"
+unset -f ucode
+_UCODE_TCP_OK=""
+
 _tcp_has_ucode() { return 0; }
 _tcp_probe_ucode() { printf "12"; }
 run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" || fail "tcp: ucode open port must pass"

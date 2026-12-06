@@ -8,7 +8,7 @@ _find_main_sec() {
 }
 
 start_service() {
-	local sec="" enabled timeout
+	local sec="" enabled
 
 	config_load warp-healer
 	if uci -q get warp-healer.main >/dev/null 2>&1; then
@@ -23,13 +23,9 @@ start_service() {
 	config_get enabled "$sec" enabled 1
 	[ "$enabled" -ne 1 ] 2>/dev/null && return 0
 
-	config_get timeout "$sec" timeout 120
-	case "$timeout" in ''|*[!0-9]*) timeout=120 ;; esac
-	[ "$timeout" -lt 10 ] && timeout=120
-
 	procd_open_instance
 	procd_set_param command /usr/bin/warp-healer --daemon
-	procd_set_param respawn 3600 5 5
+	procd_set_param respawn 3600 5 0
 	procd_close_instance
 }
 
