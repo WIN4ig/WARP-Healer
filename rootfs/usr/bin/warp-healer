@@ -466,11 +466,14 @@ kill_children() {
 	for p in /proc/[0-9]*; do
 		p=${p##*/}
 		[ "$p" = "$skip" ] && continue
+		[ -r "/proc/$p/status" ] || continue
 		# PPid from /proc/$p/status: parsing stat breaks on process names with spaces
 		pp=""
-		while read -r _k _v _rest; do
-			[ "$_k" = "PPid:" ] && { pp=$_v; break; }
-		done < "/proc/$p/status" 2>/dev/null
+		{
+			while read -r _k _v _rest; do
+				[ "$_k" = "PPid:" ] && { pp=$_v; break; }
+			done < "/proc/$p/status"
+		} 2>/dev/null || continue
 		[ "$pp" = "$parent" ] && kill -"$sig" "$p" 2>/dev/null
 	done
 	[ "$had_f" -eq 1 ] && set -f
