@@ -781,6 +781,14 @@ return view.extend({
 			vals = vals.map(function (v) { return String(v).trim(); }).filter(Boolean);
 			if (!vals.length)
 				return _('Add at least one check target.');
+			for (var i = 0; i < vals.length; i++) {
+				var parts = vals[i].split('|');
+				for (var j = 0; j < parts.length; j++) {
+					var p = parts[j].trim().replace(/^curl:/i, '');
+					if (/^http:\/\//i.test(p))
+						return _('http:// is unsupported; use domain, https://, ping:host, or tcp:host:port.');
+				}
+			}
 			return true;
 		};
 

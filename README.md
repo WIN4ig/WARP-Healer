@@ -100,7 +100,7 @@ config interface
 | Запись | Тип проверки |
 |---|---|
 | `1.1.1.1` или `ping:host` | ICMP ping через туннель (с учётом процента потерь и детектора DPI tail-drop) |
-| `example.com` или `https://host/path` или `curl:target` | HTTPS/HTTP-запрос (`--range 0-0`, успех — любой HTTP-код кроме `000`) через DoH внутри туннеля |
+| `example.com` или `https://host/path` или `curl:target` | HTTPS-запрос (`--range 0-0`, успех — любой HTTP-код кроме `000`) через DoH внутри туннеля |
 | `tcp:host:port` | Быстрая проверка TCP-рукопожатия (неблокирующий `SO_BINDTODEVICE` через `ucode-mod-socket` при наличии, иначе `curl`; удобно для не-HTTP портов, например DC Telegram `443`) |
 | `host1 \| host2` | Группа `ИЛИ` — достаточно успеха хотя бы одной цели внутри строки |
 

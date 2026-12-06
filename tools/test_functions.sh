@@ -1253,7 +1253,11 @@ run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.50:443" && fail "tcp: slow conn
 resolve_targets_for_url() { echo "example.com:443:1.2.3.4"; }
 MOCK_TC="0.030"
 run_parsed_check "$PROBE_IFACE" "tcp:example.com:443" || fail "tcp: domain target must pass"
-unset -f curl _tcp_has_ucode resolve_targets_for_url log_warp_healer dns_forget_host
+run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.100" || fail "tcp: default 443 port must pass"
+load curl_test_dev
+run_parsed_check "$PROBE_IFACE" "http://149.154.175.100/" && fail "plaintext http:// check must be rejected"
+run_parsed_check "$PROBE_IFACE" "curl:http://149.154.175.100/" && fail "curl:http:// check must be rejected"
+unset -f curl _tcp_has_ucode resolve_targets_for_url log_warp_healer dns_forget_host curl_test_dev
 
 # Dual-stack curl_dev_probe: IPv4 outage must not be masked by AAAA on IPv4-capable tunnels
 load curl_dev_probe

@@ -1797,7 +1797,11 @@ curl_test_dev() {
 	local url res code time_s time_ms try max_tries=1 c_to=4 m_to=7
 
 	case "$target" in
-		http://*|https://*) url="$target" ;;
+		http://*)
+			log_warp_healer "$dev: plaintext http:// checks are unsupported ('$target'), use https:// or tcp:host:port"
+			return 1
+			;;
+		https://*) url="$target" ;;
 		*/*) url="https://$target" ;;
 		*) url="https://$target/" ;;
 	esac
@@ -2176,7 +2180,11 @@ run_parsed_check() {
 			curl_test_dev "$dev" "${item#curl:}"
 			return $?
 			;;
-		http://*|https://*)
+		http://*)
+			log_warp_healer "$dev: plaintext http:// checks are unsupported ('$item'), use https:// or tcp:host:port"
+			return 1
+			;;
+		https://*)
 			curl_test_dev "$dev" "$item"
 			return $?
 			;;
