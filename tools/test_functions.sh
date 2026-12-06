@@ -1431,6 +1431,20 @@ process_section "cfg0" || ps_rc=$?
 	fail "process_section dead transport blocked by hourly limit: rc=$ps_rc searched=$_PS_SEARCHED state=$_PS_STATE"
 }
 
+# 3b) Dead transport ignores active manual_grace and still enters search
+_ps_reset_state
+check_iface_strict() { return 1; }
+get_trace_colo() { return 1; }
+try_rebind_udp_port() { return 1; }
+manual_grace_remaining() { echo "600"; }
+hourly_switch_limit_reached() { return 1; }
+ps_rc=0
+process_section "cfg0" || ps_rc=$?
+[ "$ps_rc" -ne 0 ] && [ "$_PS_SEARCHED" -eq 1 ] && [ "$_PS_STATE" = "error" ] || {
+	_ps_cleanup_files; _g_unlock
+	fail "process_section dead transport blocked by manual grace: rc=$ps_rc searched=$_PS_SEARCHED state=$_PS_STATE"
+}
+
 # 4) Target failure with active manual_grace keeps tunnel in fallback without target_recovery or search
 _ps_reset_state
 _CHK_LAST_FAIL="ntc.party"
@@ -1558,6 +1572,7 @@ UEOF
 	chmod +x "$_rpcd_t/mock_bin" "$_rpcd_t/mock_uci"
 	printf '{"version":"1.1.3","interfaces":[{"iface":"wan6"}]}\n' > "$_rpcd_t/status.json"
 	printf 'hello "world" \\ test\nsecond\tline\n' > "$_rpcd_t/log.txt"
+	printf 'ctrl:\001\007end\r\n' >> "$_rpcd_t/log.txt"
 
 	if command -v jsonfilter >/dev/null 2>&1 || [ -x "$_rpcd_t/bin/jsonfilter" ]; then
 		_rpcd_out=$(PATH="$_rpcd_t/bin:$PATH" WH_RPCD_BIN="$_rpcd_t/mock_bin" \
@@ -1570,7 +1585,7 @@ UEOF
 				r_st=$(sh "$1" call status)
 				case "$r_st" in *"\"wan6\""*) ;; *) exit 11 ;; esac
 				r_log=$(sh "$1" call log)
-				case "$r_log" in *"\"log\":\"hello \\\"world\\\" \\\\ test\\nsecond\\tline\""*) ;; *) exit 12 ;; esac
+				case "$r_log" in *"\"log\":\"hello \\\"world\\\" \\\\ test\\nsecond\\tline\\nctrl:end\\r\""*) ;; *) exit 12 ;; esac
 				r_diag=$(sh "$1" call diag)
 				case "$r_diag" in *"\"report\":\"line \\\"quoted\\\" \\\\ backslash\\tand\\ttab\\nline2\""*) ;; *) exit 13 ;; esac
 				r_if=$(sh "$1" call ifaces)
