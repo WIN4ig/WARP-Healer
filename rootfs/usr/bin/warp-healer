@@ -63,7 +63,11 @@ _FAST_CONFIRM_USED=0
 _CLI_DIAG=0
 _CLI_DROP_IFACE=""
 _CLI_DROP_EP=""
+_AWG_HELP_TEXT=""
+_AWG_HAS_ITAGS=""
 _AWG_HAS_PADDING=""
+_AWG_HAS_RT=""
+_AWG_SET_ERR=""
 _OVR_PAD=""
 _PROBE_ERR=""
 _PROBE_CUR_IFACE=""
@@ -380,11 +384,14 @@ if [ "$_CLI_DIAG" -eq 0 ]; then
 fi
 
 _rt_tables_has() {
-	local tid="$1" f="" had_f=0
-	[ -r /etc/iproute2/rt_tables ] && grep -Eq "^[[:space:]]*${tid}[[:space:]]" /etc/iproute2/rt_tables 2>/dev/null && return 0
-	if [ -d /etc/iproute2/rt_tables.d ]; then
+	local tid="$1" f="" d="" had_f=0
+	for f in /etc/iproute2/rt_tables /usr/share/iproute2/rt_tables; do
+		[ -r "$f" ] && grep -Eq "^[[:space:]]*${tid}[[:space:]]" "$f" 2>/dev/null && return 0
+	done
+	for d in /etc/iproute2/rt_tables.d /usr/share/iproute2/rt_tables.d; do
+		[ -d "$d" ] || continue
 		case "$-" in *f*) had_f=1; set +f ;; esac
-		for f in /etc/iproute2/rt_tables.d/*.conf; do
+		for f in "$d"/*.conf; do
 			[ -r "$f" ] || continue
 			if grep -Eq "^[[:space:]]*${tid}[[:space:]]" "$f" 2>/dev/null; then
 				[ "$had_f" -eq 1 ] && set -f
@@ -392,7 +399,7 @@ _rt_tables_has() {
 			fi
 		done
 		[ "$had_f" -eq 1 ] && set -f
-	fi
+	done
 	return 1
 }
 
@@ -484,19 +491,16 @@ stop_watchdog() {
 # Defined before cleanup_all() because trap EXIT can fire on any early exit.
 # Reverts unconfirmed soft-apply params left by an interrupted pass.
 revert_soft_pendings() {
-	local f iface tool p pmin pmax pi1 pi2 pi3 pi4 pi5 prt ppad="" opad_arg=""
+	local f iface tool p pmin pmax pi1 pi2 pi3 pi4 pi5 prt ppad=""
 	for f in $(find /tmp -maxdepth 1 -type f -name 'warp-healer-soft-pending.*' 2>/dev/null); do
 		iface=${f#/tmp/warp-healer-soft-pending.}
 		[ -d "/sys/class/net/$iface" ] || { rm -f "$f"; continue; }
 		tool=$(get_wg_tool "$iface") || { rm -f "$f"; continue; }
 		IFS='|' read -r p pmin pmax pi1 pi2 pi3 pi4 pi5 prt ppad < "$f" 2>/dev/null || true
 		[ -n "$p" ] || { rm -f "$f"; continue; }
-		[ "$ppad" = "0" ] && ppad=""
-		opad_arg=""
-		if [ "$tool" = "awg" ] && awg_supports_padding; then
-			opad_arg="${ppad:-0}"
+		if [ "$tool" = "awg" ]; then
+			_awg_set_profile "$iface" "$p" "$pmin" "$pmax" "$pi1" "$pi2" "$pi3" "$pi4" "$pi5" "$prt" "$ppad" >/dev/null 2>&1 || true
 		fi
-		"$tool" set "$iface" jc "$p" jmin "$pmin" jmax "$pmax" i1 "$pi1" i2 "$pi2" i3 "$pi3" i4 "$pi4" i5 "$pi5" ${opad_arg:+content-padding-addition "$opad_arg"} random-trailers "$([ "$prt" = "1" ] && echo on || echo off)" 2>/dev/null || true
 		rm -f "$f"
 		log_warp_healer "$iface: rolled back an unconfirmed profile left by an interrupted pass"
 	done
@@ -2427,14 +2431,64 @@ remove_cached_endpoint() {
 	fi
 }
 
+_awg_help_has() {
+	if [ -z "$_AWG_HELP_TEXT" ]; then
+		_AWG_HELP_TEXT=$(awg set --help 2>&1 || true)
+	fi
+	printf "%s\n" "$_AWG_HELP_TEXT" | grep -Eq "$1"
+}
+
+awg_supports_i_tags() {
+	[ -n "$_AWG_HAS_ITAGS" ] && return "$_AWG_HAS_ITAGS"
+	if _awg_help_has '(^|[^[:alnum:]_-])i1([^[:alnum:]_-]|$)'; then
+		_AWG_HAS_ITAGS=0
+		return 0
+	fi
+	_AWG_HAS_ITAGS=1
+	return 1
+}
+
 awg_supports_padding() {
 	[ -n "$_AWG_HAS_PADDING" ] && return "$_AWG_HAS_PADDING"
-	if awg set --help 2>&1 | grep -q "content-padding-addition"; then
+	if _awg_help_has "content-padding-addition"; then
 		_AWG_HAS_PADDING=0
 		return 0
 	fi
 	_AWG_HAS_PADDING=1
 	return 1
+}
+
+awg_supports_random_trailers() {
+	[ -n "$_AWG_HAS_RT" ] && return "$_AWG_HAS_RT"
+	if _awg_help_has "random-trailers"; then
+		_AWG_HAS_RT=0
+		return 0
+	fi
+	_AWG_HAS_RT=1
+	return 1
+}
+
+# Set all mutable obfuscation fields supported by the installed awg tool (AWG 1.0 / 1.5 / 2.0 / 3.0 / 3.1).
+_awg_set_profile() {
+	local iface="$1" jc="$2" jmin="$3" jmax="$4" i1="$5" i2="$6" i3="$7" i4="$8" i5="$9" rt="${10:-0}" pad="${11:-}"
+	local pad_arg="" rt_flag="off"
+	[ "$pad" = "0" ] && pad=""
+	if awg_supports_padding; then
+		pad_arg="${pad:-0}"
+	fi
+	set -- "$iface"
+	[ -n "$jc" ] && set -- "$@" jc "$jc"
+	[ -n "$jmin" ] && set -- "$@" jmin "$jmin"
+	[ -n "$jmax" ] && set -- "$@" jmax "$jmax"
+	if awg_supports_i_tags; then
+		set -- "$@" i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5"
+	fi
+	[ -n "$pad_arg" ] && set -- "$@" content-padding-addition "$pad_arg"
+	if awg_supports_random_trailers; then
+		[ "$rt" = "1" ] && rt_flag="on"
+		set -- "$@" random-trailers "$rt_flag"
+	fi
+	_AWG_SET_ERR=$(awg set "$@" 2>&1)
 }
 
 format_awg_tuple() {
@@ -2894,15 +2948,8 @@ setup_probe_iface() {
 
 	if [ "$reuse" = "1" ] && [ "$mode" = "override" ] && [ "$proto" = "amneziawg" ] && \
 	   [ "$_PROBE_CUR_IFACE" = "$src_iface" ] && [ -d "/sys/class/net/$PROBE_IFACE" ]; then
-		[ "$_OVR_RT" = "1" ] && rtrailers="on" || rtrailers="off"
-		pad="${_OVR_PAD:-}"
-		[ "$pad" = "0" ] && pad=""
-		awg_supports_padding && pad_arg="${pad:-0}"
-		if "$tool" set "$PROBE_IFACE" \
-			${_OVR_JC:+jc "$_OVR_JC"} ${_OVR_JMIN:+jmin "$_OVR_JMIN"} ${_OVR_JMAX:+jmax "$_OVR_JMAX"} \
-			i1 "${_OVR_I1}" i2 "${_OVR_I2}" i3 "${_OVR_I3}" i4 "${_OVR_I4}" i5 "${_OVR_I5}" \
-			${pad_arg:+content-padding-addition "$pad_arg"} \
-			random-trailers "$rtrailers" >/dev/null 2>&1; then
+		if _awg_set_profile "$PROBE_IFACE" "$_OVR_JC" "$_OVR_JMIN" "$_OVR_JMAX" \
+			"$_OVR_I1" "$_OVR_I2" "$_OVR_I3" "$_OVR_I4" "$_OVR_I5" "$_OVR_RT" "$_OVR_PAD"; then
 			dns_reset_dev "$PROBE_IFACE"
 			return 0
 		fi
@@ -2980,7 +3027,13 @@ setup_probe_iface() {
 
 		[ "$dcookies" = "1" ] && dcookies="on"
 		[ "$dcookies" = "0" ] && dcookies=""
+		_awg_help_has '(^|[^[:alnum:]_-])s3([^[:alnum:]_-]|$)' || { s3=""; s4=""; }
+		awg_supports_i_tags || { i1=""; i2=""; i3=""; i4=""; i5=""; }
+		_awg_help_has 'header-protection-key' || hpkey=""
 		[ -n "$pad" ] && ! awg_supports_padding && pad=""
+		_awg_help_has 'rekey[-_]after[-_]time' || { rekey_after=""; rekey_to=""; reject_after=""; ka_to=""; max_hs=""; }
+		awg_supports_random_trailers || rtrailers=""
+		_awg_help_has 'disable-cookies' || dcookies=""
 
 		if ! err_msg=$("$tool" set "$PROBE_IFACE" private-key "$PROBE_KEY_FILE" fwmark "$fwmark" \
 			${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
@@ -3208,14 +3261,13 @@ _save_awg_uci_state() {
 apply_awg_params() {
 	local iface="$1" wg_sec="$2" ep_host="$3" ep_port="$4"
 	local jc="$5" jmin="$6" jmax="$7" i1="$8" i2="$9" i3="${10}" i4="${11}" i5="${12}" rt="${13}" pad="${14:-}"
-	local live_ep rt_flag="off" pad_arg="" can_commit=1 live_ok=0 err_msg="" rekey_h="" rekey_p=""
+	local live_ep can_commit=1 live_ok=0 err_msg="" rekey_h="" rekey_p=""
 
 	_RUNTIME_ONLY=0
-	[ "$rt" = "1" ] && rt_flag="on"
 	[ "$pad" = "0" ] && pad=""
-	if awg_supports_padding; then
-		pad_arg="${pad:-0}"
-	fi
+	awg_supports_i_tags || { i1=""; i2=""; i3=""; i4=""; i5=""; }
+	awg_supports_random_trailers || rt="0"
+	awg_supports_padding || pad=""
 
 	if network_has_pending_changes; then
 		log_warp_healer "$iface: pending uncommitted network UCI changes detected; applying AWG runtime-only"
@@ -3232,11 +3284,7 @@ apply_awg_params() {
 	fi
 
 	if [ -d "/sys/class/net/$iface" ]; then
-		if err_msg=$(awg set "$iface" \
-			${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
-			i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5" \
-			${pad_arg:+content-padding-addition "$pad_arg"} \
-			random-trailers "$rt_flag" 2>&1); then
+		if _awg_set_profile "$iface" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"; then
 			live_ok=1
 			# Force a fresh handshake so Jc/Jmin/Jmax/I1-I5 are exercised on initiation, not an old session
 			if [ -n "$ep_host" ] && [ -n "$ep_port" ]; then
@@ -3251,6 +3299,7 @@ apply_awg_params() {
 				apply_endpoint_runtime "$iface" "$wg_sec" "$rekey_h" "$rekey_p" || live_ok=0
 			fi
 		else
+			err_msg="$_AWG_SET_ERR"
 			log_warp_healer "$iface: live awg set failed ($err_msg)"
 		fi
 	fi
@@ -3293,11 +3342,14 @@ soft_wait_window() {
 # never taken down on purpose.
 apply_awg_params_soft() {
 	local iface="$1" wg_sec="$2" jc="$3" jmin="$4" jmax="$5" i1="$6" i2="$7" i3="$8" i4="$9" i5="${10}" rt="${11}" pad="${12:-}"
-	local rt_flag="off" pad_arg="" opad_arg="" hs0 hs now left afile pend pend_line oj="" ojmin="" ojmax="" oi1="" oi2="" oi3="" oi4="" oi5="" ort="" opad="" err deadline tool _fld _v soft_pid=""
-	[ "$rt" = "1" ] && rt_flag="on"
+	local hs0 hs now left afile pend pend_line oj="" ojmin="" ojmax="" oi1="" oi2="" oi3="" oi4="" oi5="" ort="" opad="" tool _fld _v soft_pid=""
 	[ "$pad" = "0" ] && pad=""
+	awg_supports_i_tags || { i1=""; i2=""; i3=""; i4=""; i5=""; }
+	awg_supports_random_trailers || rt="0"
+	awg_supports_padding || pad=""
 	[ -d "/sys/class/net/$iface" ] || return 1
 	tool=$(get_wg_tool "$iface") || return 1
+	[ "$tool" = "awg" ] || return 1
 	hs0=$("$tool" show "$iface" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
 	case "$hs0" in ''|*[!0-9]*) hs0=0 ;; esac
 	[ "$hs0" -gt 0 ] || return 1
@@ -3308,10 +3360,6 @@ apply_awg_params_soft() {
 	IFS='|' read -r oj ojmin ojmax oi1 oi2 oi3 oi4 oi5 ort opad < "$afile" 2>/dev/null || true
 	[ -n "$oj" ] || return 1
 	[ "$opad" = "0" ] && opad=""
-	if awg_supports_padding; then
-		pad_arg="${pad:-0}"
-		opad_arg="${opad:-0}"
-	fi
 	pend="/tmp/warp-healer-soft-pending.$iface"
 	pend_line=$(format_awg_tuple "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort" "$opad")
 	printf "%s\n" "$pend_line" > "$pend" 2>/dev/null || true
@@ -3326,15 +3374,14 @@ apply_awg_params_soft() {
 		wait "$spid" 2>/dev/null || exit 0
 		[ -f "$pend" ] || exit 0
 		[ "$(cat "$pend" 2>/dev/null)" = "$pend_line" ] || exit 0
-		"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" ${opad_arg:+content-padding-addition "$opad_arg"} random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
+		_awg_set_profile "$iface" "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort" "$opad" >/dev/null 2>&1 || true
 		rm -f "$pend"
 	) &
 	soft_pid=$!
-	if ! err=$("$tool" set "$iface" ${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
-			i1 "$i1" i2 "$i2" i3 "$i3" i4 "$i4" i5 "$i5" ${pad_arg:+content-padding-addition "$pad_arg"} random-trailers "$rt_flag" 2>&1); then
+	if ! _awg_set_profile "$iface" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"; then
 		rm -f "$pend"
 		[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
-		log_warp_healer "$iface: soft awg set failed ($err)"
+		log_warp_healer "$iface: soft awg set failed ($_AWG_SET_ERR)"
 		return 1
 	fi
 	deadline=$(( $(date +%s) + left ))
@@ -3354,7 +3401,7 @@ apply_awg_params_soft() {
 		fi
 		sleep 3
 	done
-	"$tool" set "$iface" jc "$oj" jmin "$ojmin" jmax "$ojmax" i1 "$oi1" i2 "$oi2" i3 "$oi3" i4 "$oi4" i5 "$oi5" ${opad_arg:+content-padding-addition "$opad_arg"} random-trailers "$([ "$ort" = "1" ] && echo on || echo off)" 2>/dev/null || true
+	_awg_set_profile "$iface" "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort" "$opad" >/dev/null 2>&1 || true
 	rm -f "$pend"
 	[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
 	log_warp_healer "$iface: polish did not handshake in ${left}s, the old profile is back"
@@ -4056,12 +4103,18 @@ pick_test_endpoints() {
 }
 
 format_awg_desc() {
-	local extra=""
+	local extra="" out="Jc=$1 J=$2-$3"
+	if [ -n "$4" ] || [ -n "$5" ] || [ "${_AWG_HAS_ITAGS:-0}" = "0" ]; then
+		out="$out I1=${#4}b I2=${#5}b"
+	fi
 	[ -n "$7" ] && extra="${extra} I3=${#7}b"
 	[ -n "$8" ] && extra="${extra} I4=${#8}b"
 	[ -n "$9" ] && extra="${extra} I5=${#9}b"
 	[ -n "${10}" ] && [ "${10}" != "0" ] && extra="${extra} Pad=${10}"
-	printf "Jc=%s J=%s-%s I1=%sb I2=%sb%s RT=%s" "$1" "$2" "$3" "${#4}" "${#5}" "$extra" "$6"
+	if [ "$6" = "1" ] || [ "${_AWG_HAS_RT:-0}" = "0" ]; then
+		extra="${extra} RT=${6:-0}"
+	fi
+	printf "%s%s" "$out" "$extra"
 }
 
 is_polish_acceptable() {
@@ -4080,13 +4133,16 @@ run_awg_autotune() {
 	local draft_jc="" draft_jmin="" draft_jmax="" draft_i1="" draft_i2="" draft_i3="" draft_i4="" draft_i5="" draft_rt="" draft_pad=""
 	local cand_file="/tmp/warp-healer-awg-cands" p_idx=0 cand_line
 	local orig_ep orig_jc orig_jmin orig_jmax orig_i1 orig_i2 orig_i3 orig_i4 orig_i5 orig_rt orig_pad=""
-	local rand_jc rand_jmin rand_jmax rand_i1 rand_rt
+	local rand_jc rand_jmin rand_jmax rand_i1 rand_rt has_itags=0 has_pad=0 has_rt=0 def_rt=0 raw_cand=""
 	local best_jc best_jmin best_jmax best_i1 best_i2 best_i3 best_i4 best_i5 best_rt best_pad="" base_rtt base_spd live_rtt live_spd
 	local try_jc try_win try_jmin try_jmax try_i1 improved=0 final_colo="" live_dev nrc rt_suffix=""
 	local keep_cur_ep=0 ep_note=""
 
 	deadline=$(( $(date +%s) + 240 ))
 	_STAGE2_CUT=0
+	awg_supports_i_tags && has_itags=1
+	awg_supports_padding && has_pad=1
+	awg_supports_random_trailers && { has_rt=1; def_rt=1; }
 	backup_initial_awg_once "$iface"
 	write_status "$iface" "autotune" "$cur_ep" "" "" "" "Stage 1: searching working AWG profile"
 	log_warp_healer "$iface: starting Stage 1 (AWG profile search, manual=$manual_mode)"
@@ -4104,7 +4160,9 @@ run_awg_autotune() {
 	orig_rt=$(uci -q get "network.$iface.awg_random_trailers")
 	orig_pad=$(uci -q get "network.$iface.awg_content_padding_addition")
 	[ "$orig_pad" = "0" ] && orig_pad=""
-	if [ "$orig_rt" = "1" ] || [ "$orig_rt" = "on" ]; then
+	[ "$has_pad" -eq 0 ] && orig_pad=""
+	[ "$has_itags" -eq 0 ] && { orig_i1=""; orig_i2=""; orig_i3=""; orig_i4=""; orig_i5=""; }
+	if [ "$has_rt" -eq 1 ] && { [ "$orig_rt" = "1" ] || [ "$orig_rt" = "on" ]; }; then
 		orig_rt="1"
 	else
 		orig_rt="0"
@@ -4115,8 +4173,12 @@ run_awg_autotune() {
 		live_tup=$(read_live_awg_tuple "$iface" 2>/dev/null || true)
 		if [ -n "$live_tup" ] && parse_awg_tuple "$live_tup"; then
 			orig_jc="$_T_JC"; orig_jmin="$_T_JMIN"; orig_jmax="$_T_JMAX"
-			orig_i1="$_T_I1"; orig_i2="$_T_I2"; orig_i3="$_T_I3"
-			orig_i4="$_T_I4"; orig_i5="$_T_I5"; orig_rt="$_T_RT"; orig_pad="$_T_PAD"
+			if [ "$has_itags" -eq 1 ]; then
+				orig_i1="$_T_I1"; orig_i2="$_T_I2"; orig_i3="$_T_I3"
+				orig_i4="$_T_I4"; orig_i5="$_T_I5"
+			fi
+			[ "$has_rt" -eq 1 ] && orig_rt="$_T_RT"
+			[ "$has_pad" -eq 1 ] && orig_pad="$_T_PAD"
 		fi
 	fi
 
@@ -4125,59 +4187,93 @@ run_awg_autotune() {
 	fi
 
 	if [ "${_POLISH_ONLY:-0}" -ne 1 ]; then
-		if [ -n "$orig_i1" ]; then
+		if [ "$has_itags" -eq 1 ] && [ -n "$orig_i1" ]; then
 			printf "6|150|600|%s||0\n" "$orig_i1" >> "$cand_file"
 			printf "8|250|850|%s||0\n" "$orig_i1" >> "$cand_file"
+		elif [ -n "$orig_jc" ]; then
+			printf "6|150|600||||||0\n8|250|850||||||0\n" >> "$cand_file"
 		fi
 
 		init_awg_history "$iface"
 		hfile=$(awg_history_file "$iface")
 		if [ -f "$hfile" ]; then
-			cat "$hfile" >> "$cand_file"
+			while IFS= read -r raw_cand || [ -n "$raw_cand" ]; do
+				[ -z "$raw_cand" ] && continue
+				parse_awg_tuple "$raw_cand" || continue
+				[ "$has_itags" -eq 0 ] && { _T_I1=""; _T_I2=""; _T_I3=""; _T_I4=""; _T_I5=""; }
+				[ "$has_rt" -eq 0 ] && _T_RT="0"
+				[ "$has_pad" -eq 0 ] && _T_PAD=""
+				printf "%s\n" "$(format_awg_tuple "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT" "$_T_PAD")" >> "$cand_file"
+			done < "$hfile"
 		fi
 
-		local i1_quic="" i1_dns="" i1_stun="" i1_sip="" h_q="" h_d="" h_s=""
-		_RAND_SEQ=$((_RAND_SEQ + 1)); h_q=$(pick_word "$I1_HOSTS" "$_RAND_SEQ")
-		_RAND_SEQ=$((_RAND_SEQ + 1)); h_d=$(pick_word "$I1_HOSTS" "$_RAND_SEQ")
-		_RAND_SEQ=$((_RAND_SEQ + 1)); h_s=$(pick_word "$I1_HOSTS" "$_RAND_SEQ")
-		i1_quic=$(gen_i1_quic "${h_q:-www.apple.com}" || true)
-		[ -n "$i1_quic" ] && printf "4|40|70|%s||0\n" "$i1_quic" >> "$cand_file"
-		i1_dns=$(gen_i1_dns "${h_d:-www.apple.com}" || true)
-		[ -n "$i1_dns" ] && printf "4|40|70|%s||0\n" "$i1_dns" >> "$cand_file"
-		i1_stun=$(gen_i1_stun || true)
-		[ -n "$i1_stun" ] && printf "4|40|70|%s||0\n" "$i1_stun" >> "$cand_file"
-		i1_sip=$(gen_i1_sip "${h_s:-www.apple.com}" || true)
-		[ -n "$i1_sip" ] && printf "4|40|70|%s||0\n" "$i1_sip" >> "$cand_file"
+		if [ "$has_itags" -eq 1 ]; then
+			local i1_quic="" i1_dns="" i1_stun="" i1_sip="" h_q="" h_d="" h_s=""
+			_RAND_SEQ=$((_RAND_SEQ + 1)); h_q=$(pick_word "$I1_HOSTS" "$_RAND_SEQ")
+			_RAND_SEQ=$((_RAND_SEQ + 1)); h_d=$(pick_word "$I1_HOSTS" "$_RAND_SEQ")
+			_RAND_SEQ=$((_RAND_SEQ + 1)); h_s=$(pick_word "$I1_HOSTS" "$_RAND_SEQ")
+			i1_quic=$(gen_i1_quic "${h_q:-www.apple.com}" || true)
+			[ -n "$i1_quic" ] && printf "4|40|70|%s||||||0\n" "$i1_quic" >> "$cand_file"
+			i1_dns=$(gen_i1_dns "${h_d:-www.apple.com}" || true)
+			[ -n "$i1_dns" ] && printf "4|40|70|%s||||||0\n" "$i1_dns" >> "$cand_file"
+			i1_stun=$(gen_i1_stun || true)
+			[ -n "$i1_stun" ] && printf "4|40|70|%s||||||0\n" "$i1_stun" >> "$cand_file"
+			i1_sip=$(gen_i1_sip "${h_s:-www.apple.com}" || true)
+			[ -n "$i1_sip" ] && printf "4|40|70|%s||||||0\n" "$i1_sip" >> "$cand_file"
 
-		cat >> "$cand_file" <<'EOF'
-4|120|420|<b 0xc000000001><r 64>||0
-5|60|220|<b 0x16feff00000000000000000040><r 64>||0
-4|200|600|<b 0xc30000000108><r 8><b 0x00004078><r 120>||0
-5|50|500|<b 0xc30000000108><r 40>||0
-4|40|70|<b 0x000100182112a442><r 12><b 0x0020000400000000><r 16>||0
-6|150|650|<b 0xc700000001><r 96>|<r 64>|0
-8|300|900|<b 0xf300000001><r 128>||0
-10|400|1000|<b 0xc000000001><r 140>|<r 48>|0
-4|80|320|<b 0xc000000001><r 80>||1
+			cat >> "$cand_file" <<EOF
+4|120|420|<b 0xc000000001><r 64>||||||0
+5|60|220|<b 0x16feff00000000000000000040><r 64>||||||0
+4|200|600|<b 0xc30000000108><r 8><b 0x00004078><r 120>||||||0
+5|50|500|<b 0xc30000000108><r 40>||||||0
+4|40|70|<b 0x000100182112a442><r 12><b 0x0020000400000000><r 16>||||||0
+6|150|650|<b 0xc700000001><r 96>|<r 64>||||0
+8|300|900|<b 0xf300000001><r 128>||||||0
+10|400|1000|<b 0xc000000001><r 140>|<r 48>||||0
+4|80|320|<b 0xc000000001><r 80>|||||${def_rt}
 EOF
 
-		for p_idx in 1 2 3 4 5 6; do
-			_RAND_SEQ=$((_RAND_SEQ + 1)); rand_jc=$((3 + $(rand_u32 "$_RAND_SEQ") % 8))
-			_RAND_SEQ=$((_RAND_SEQ + 1)); rand_jmin=$((40 + $(rand_u32 "$_RAND_SEQ") % 260))
-			_RAND_SEQ=$((_RAND_SEQ + 1)); rand_jmax=$((rand_jmin + 100 + $(rand_u32 "$_RAND_SEQ") % (950 - rand_jmin)))
-			_RAND_SEQ=$((_RAND_SEQ + 1)); rand_i1="<b 0x$(rand_hex_bytes 8)><r $((40 + $(rand_u32 "$_RAND_SEQ") % 110))>"
-			if [ "$p_idx" -ge 5 ]; then rand_rt=1; else rand_rt=0; fi
-			printf "%s|%s|%s|%s||%s\n" "$rand_jc" "$rand_jmin" "$rand_jmax" "$rand_i1" "$rand_rt" >> "$cand_file"
-		done
+			for p_idx in 1 2 3 4 5 6; do
+				_RAND_SEQ=$((_RAND_SEQ + 1)); rand_jc=$((3 + $(rand_u32 "$_RAND_SEQ") % 8))
+				_RAND_SEQ=$((_RAND_SEQ + 1)); rand_jmin=$((40 + $(rand_u32 "$_RAND_SEQ") % 260))
+				_RAND_SEQ=$((_RAND_SEQ + 1)); rand_jmax=$((rand_jmin + 100 + $(rand_u32 "$_RAND_SEQ") % (950 - rand_jmin)))
+				_RAND_SEQ=$((_RAND_SEQ + 1)); rand_i1="<b 0x$(rand_hex_bytes 8)><r $((40 + $(rand_u32 "$_RAND_SEQ") % 110))>"
+				if [ "$has_rt" -eq 1 ] && [ "$p_idx" -ge 5 ]; then rand_rt=1; else rand_rt=0; fi
+				printf "%s|%s|%s|%s||||||%s\n" "$rand_jc" "$rand_jmin" "$rand_jmax" "$rand_i1" "$rand_rt" >> "$cand_file"
+			done
 
-		if awg_supports_padding; then
-			[ -n "$i1_quic" ] && printf "4|40|70|%s|||||1|16-128\n" "$i1_quic" >> "$cand_file"
-			[ -n "$i1_dns" ] && printf "4|40|70|%s|||||1|16-128\n" "$i1_dns" >> "$cand_file"
-			[ -n "$i1_sip" ] && printf "4|40|70|%s|||||1|16-128\n" "$i1_sip" >> "$cand_file"
-			printf "5|60|220|<b 0x16feff00000000000000000040><r 64>|||||1|16-128\n" >> "$cand_file"
-			printf "4|40|70||||||1|16-128\n" >> "$cand_file"
+			if [ "$has_pad" -eq 1 ]; then
+				[ -n "$i1_quic" ] && printf "4|40|70|%s||||||%s|16-128\n" "$i1_quic" "$def_rt" >> "$cand_file"
+				[ -n "$i1_dns" ] && printf "4|40|70|%s||||||%s|16-128\n" "$i1_dns" "$def_rt" >> "$cand_file"
+				[ -n "$i1_sip" ] && printf "4|40|70|%s||||||%s|16-128\n" "$i1_sip" "$def_rt" >> "$cand_file"
+				printf "5|60|220|<b 0x16feff00000000000000000040><r 64>||||||%s|16-128\n" "$def_rt" >> "$cand_file"
+				printf "4|40|70||||||%s|16-128\n" "$def_rt" >> "$cand_file"
+			fi
+		else
+			# AWG 1.0 supports Jc/Jmin/Jmax only (no I1-I5 CPS tags or random-trailers)
+			cat >> "$cand_file" <<'EOF'
+4|120|420||||||0
+5|60|220||||||0
+4|200|600||||||0
+5|50|500||||||0
+6|150|650||||||0
+8|300|900||||||0
+10|400|1000||||||0
+3|40|120||||||0
+12|80|500||||||0
+EOF
+			for p_idx in 1 2 3 4 5 6; do
+				_RAND_SEQ=$((_RAND_SEQ + 1)); rand_jc=$((3 + $(rand_u32 "$_RAND_SEQ") % 8))
+				_RAND_SEQ=$((_RAND_SEQ + 1)); rand_jmin=$((40 + $(rand_u32 "$_RAND_SEQ") % 260))
+				_RAND_SEQ=$((_RAND_SEQ + 1)); rand_jmax=$((rand_jmin + 100 + $(rand_u32 "$_RAND_SEQ") % (950 - rand_jmin)))
+				printf "%s|%s|%s||||||0\n" "$rand_jc" "$rand_jmin" "$rand_jmax" >> "$cand_file"
+			done
 		fi
 		printf "4|40|70||||||0\n" >> "$cand_file"
+	fi
+
+	if [ -s "$cand_file" ]; then
+		awk 'NF && !seen[$0]++' "$cand_file" > "${cand_file}.uniq" && mv -f "${cand_file}.uniq" "$cand_file"
 	fi
 
 	# A manual tune is about the AWG profile, not the endpoint. If the live tunnel already
@@ -4335,7 +4431,7 @@ EOF
 	fi
 	base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"
 
-	if [ -n "$best_pad" ] && [ "$best_pad" != "0" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
+	if [ "$has_pad" -eq 1 ] && [ -n "$best_pad" ] && [ "$best_pad" != "0" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			_OVR_PAD=""
 			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
 			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
@@ -4346,7 +4442,7 @@ EOF
 			fi
 	fi
 
-	if [ "$best_rt" = "1" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
+	if [ "$has_rt" -eq 1 ] && [ "$best_rt" = "1" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			_OVR_RT="0"
 			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
 			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
@@ -4357,7 +4453,7 @@ EOF
 			fi
 		fi
 
-		if [ -n "$best_i2" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
+		if [ "$has_itags" -eq 1 ] && [ -n "$best_i2" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			_OVR_I2=""
 			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2 && \
 			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
@@ -4368,7 +4464,7 @@ EOF
 			fi
 		fi
 
-		if [ -n "$best_i1" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
+		if [ "$has_itags" -eq 1 ] && [ -n "$best_i1" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
 			# Shorten I1 only. Removing it entirely hands DPI a plain-looking init packet, and a
 			# WARP probe handshake passes without I1 even when the real path gets blocked later.
 			for try_i1 in "<b 0xc000000001><r 32>" "<b 0x000100282112a442><r 16>"; do

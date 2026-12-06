@@ -605,10 +605,13 @@ soft_wait_window 121 && fail "a session past 120 s must not be polished"
 if [ -d /proc ] && [ -d /sys/class/net/lo ]; then
 	_g_lock
 	load _save_awg_uci_state
+	load _awg_set_profile
 	load apply_awg_params_soft
 	load format_awg_desc
 	load format_awg_tuple
+	awg_supports_i_tags() { return 0; }
 	awg_supports_padding() { return 1; }
+	awg_supports_random_trailers() { return 0; }
 	STOP_REQ=0
 	get_wg_tool() { echo awg; }
 	awg_applied_file() { echo "$T/applied"; }
@@ -761,7 +764,9 @@ load split_endpoint
 load rand_u32
 load pick_word
 load rand_hex_bytes
+awg_supports_i_tags() { return 0; }
 awg_supports_padding() { return 1; }
+awg_supports_random_trailers() { return 0; }
 backup_initial_awg_once() { :; }
 write_status() { :; }
 log_warp_healer() { :; }
@@ -1249,12 +1254,15 @@ MOCK_TC="0.030"
 run_parsed_check "$PROBE_IFACE" "tcp:example.com:443" || fail "tcp: domain target must pass"
 unset -f curl _tcp_has_ucode resolve_targets_for_url log_warp_healer dns_forget_host
 
+load _awg_set_profile
 load revert_soft_pendings
 if [ -d /sys/class/net/lo ]; then
 	_g_lock
 	_RST_CALLED=""
 	get_wg_tool() { printf "awg"; }
+	awg_supports_i_tags() { return 0; }
 	awg_supports_padding() { return 0; }
+	awg_supports_random_trailers() { return 0; }
 	log_warp_healer() { :; }
 	awg() { _RST_CALLED="$*"; return 0; }
 	printf "4|40|70|<b 0x01>|||||1|16-128\n" > /tmp/warp-healer-soft-pending.lo
@@ -1265,7 +1273,7 @@ if [ -d /sys/class/net/lo ]; then
 	esac
 	[ ! -f /tmp/warp-healer-soft-pending.lo ] || { _g_unlock; fail "revert_soft_pendings did not remove marker"; }
 	_g_unlock
-	unset -f get_wg_tool awg_supports_padding log_warp_healer awg
+	unset -f get_wg_tool awg_supports_i_tags awg_supports_padding awg_supports_random_trailers log_warp_healer awg
 fi
 
 load has_pending_action_flags
@@ -1560,6 +1568,219 @@ UEOF
 				[ "$r_ok" = "{\"ok\":true,\"code\":0}" ] || exit 17
 				[ "$(cat "$WH_RPCD_ACT_LOG")" = "--use-endpoint|wan6|[2a06:98c0:3600::1]:2408" ] || exit 18
 			' _ "$RPCD_BIN") || fail "rpcd POSIX plugin check failed ($?)"
+	fi
+fi
+
+# --- AWG 1.0 / 1.5 / 2.0 / 3.0 / 3.1 capability matrix & autotune / opkg install --------
+load _awg_help_has
+load awg_supports_i_tags
+load awg_supports_padding
+load awg_supports_random_trailers
+load _awg_set_profile
+
+_reset_awg_caps() {
+	_AWG_HELP_TEXT=""
+	_AWG_HAS_ITAGS=""
+	_AWG_HAS_PADDING=""
+	_AWG_HAS_RT=""
+}
+
+# AWG 1.0: jc/jmin/jmax/s1/s2/h1..h4 only
+awg() {
+	echo "Usage: awg set <interface> [listen-port <port>] [fwmark <mark>] [private-key <file path>] [jc <junk_count>] [jmin <min_value>] [jmax <max_value>] [s1 <init_junk>] [s2 <resp_junk>] [h1 <init_header>] [h2 <resp_header>] [h3 <cookie_header>] [h4 <transp_header>]"
+}
+_reset_awg_caps
+awg_supports_i_tags && fail "AWG 1.0 must not report i1..i5 support"
+awg_supports_padding && fail "AWG 1.0 must not report padding support"
+awg_supports_random_trailers && fail "AWG 1.0 must not report random-trailers support"
+_awg_help_has '(^|[^[:alnum:]_-])s3([^[:alnum:]_-]|$)' && fail "AWG 1.0 must not report s3 support"
+
+_SET_LOG_F="$T/awg_set.log"
+awg() {
+	if [ "${2:-}" = "--help" ]; then
+		echo "Usage: awg set <interface> [jc <junk>] [jmin <min>] [jmax <max>] [s1 <v>] [s2 <v>] [h1 <v>] [h2 <v>] [h3 <v>] [h4 <v>]"
+		return 0
+	fi
+	printf "%s\n" "$*" > "$_SET_LOG_F"
+}
+: > "$_SET_LOG_F"
+_awg_set_profile wg0 6 150 600 "<b 0x01>" "<r 8>" "" "" "" 1 "16-128"
+_SET_LOG=$(cat "$_SET_LOG_F")
+case "$_SET_LOG" in
+	*" i1 "*|*"content-padding-addition"*|*"random-trailers"*) fail "AWG 1.0 received unsupported flags: $_SET_LOG" ;;
+	"set wg0 jc 6 jmin 150 jmax 600") ;;
+	*) fail "AWG 1.0 set mismatch: $_SET_LOG" ;;
+esac
+
+# AWG 1.5 / 2.0: adds s3/s4 and i1..i5, still no padding or random-trailers
+awg() {
+	if [ "${2:-}" = "--help" ]; then
+		echo 'Usage: awg set <interface> [jc <v>] [jmin <v>] [jmax <v>] [s1 <v>] [s2 <v>] [s3 <v>] [s4 <v>] [h1 <v>] [h2 <v>] [h3 <v>] [h4 <v>] [i1 "<t>"] [i2 "<t>"] [i3 "<t>"] [i4 "<t>"] [i5 "<t>"]'
+		return 0
+	fi
+	printf "%s\n" "$*" > "$_SET_LOG_F"
+}
+_reset_awg_caps
+awg_supports_i_tags || fail "AWG 2.0 must report i1..i5 support"
+awg_supports_padding && fail "AWG 2.0 must not report padding support"
+awg_supports_random_trailers && fail "AWG 2.0 must not report random-trailers support"
+_awg_help_has '(^|[^[:alnum:]_-])s3([^[:alnum:]_-]|$)' || fail "AWG 2.0 must report s3 support"
+: > "$_SET_LOG_F"
+_awg_set_profile wg0 5 60 220 "<b 0x01>" "" "" "" "" 1 "16-128"
+_SET_LOG=$(cat "$_SET_LOG_F")
+case "$_SET_LOG" in
+	*"content-padding-addition"*|*"random-trailers"*) fail "AWG 2.0 received 3.x flags: $_SET_LOG" ;;
+	*"set wg0 jc 5 jmin 60 jmax 220 i1 <b 0x01>"*) ;;
+	*) fail "AWG 2.0 set mismatch: $_SET_LOG" ;;
+esac
+
+# AWG 3.0: adds content-padding-addition & rekey_timeout typo in Usage, still NO random-trailers
+awg() {
+	if [ "${2:-}" = "--help" ]; then
+		echo 'Usage: awg set <interface> [jc <v>] [s3 <v>] [s4 <v>] [i1 "<t>"] [header-protection-key "<k>"] [content-padding-addition "<r>"] [rekey-after-time "<r>"] [rekey_timeout "<r>"]'
+		return 0
+	fi
+	printf "%s\n" "$*" > "$_SET_LOG_F"
+}
+_reset_awg_caps
+awg_supports_i_tags || fail "AWG 3.0 must report i1..i5 support"
+awg_supports_padding || fail "AWG 3.0 must report padding support"
+awg_supports_random_trailers && fail "AWG 3.0 must not report random-trailers support"
+_awg_help_has 'rekey[-_]after[-_]time' || fail "AWG 3.0 must detect timer options"
+: > "$_SET_LOG_F"
+_awg_set_profile wg0 4 40 70 "<b 0x01>" "" "" "" "" 1 "16-128"
+_SET_LOG=$(cat "$_SET_LOG_F")
+case "$_SET_LOG" in
+	*"random-trailers"*) fail "AWG 3.0 received 3.1 random-trailers: $_SET_LOG" ;;
+	*"content-padding-addition 16-128"*) ;;
+	*) fail "AWG 3.0 set mismatch: $_SET_LOG" ;;
+esac
+
+# AWG 3.1: full support including random-trailers & disable-cookies
+awg() {
+	if [ "${2:-}" = "--help" ]; then
+		echo 'Usage: awg set <interface> [jc <v>] [s3 <v>] [s4 <v>] [i1 "<t>"] [header-protection-key "<k>"] [content-padding-addition "<r>"] [rekey-after-time "<r>"] [random-trailers <on|off>] [disable-cookies <on|off>]'
+		return 0
+	fi
+	printf "%s\n" "$*" > "$_SET_LOG_F"
+}
+_reset_awg_caps
+awg_supports_i_tags || fail "AWG 3.1 must report i1..i5 support"
+awg_supports_padding || fail "AWG 3.1 must report padding support"
+awg_supports_random_trailers || fail "AWG 3.1 must report random-trailers support"
+_awg_help_has 'disable-cookies' || fail "AWG 3.1 must report disable-cookies support"
+: > "$_SET_LOG_F"
+_awg_set_profile wg0 4 40 70 "<b 0x01>" "" "" "" "" 1 "16-128"
+_SET_LOG=$(cat "$_SET_LOG_F")
+case "$_SET_LOG" in
+	*"content-padding-addition 16-128 random-trailers on"*) ;;
+	*) fail "AWG 3.1 set mismatch: $_SET_LOG" ;;
+esac
+rm -f "$_SET_LOG_F"
+
+# Autotune candidate generation on AWG 1.0 must skip I1/CPS, padding and random-trailers
+_reset_awg_caps
+awg() {
+	if [ "${2:-}" = "--help" ]; then
+		echo "Usage: awg set <interface> [jc <v>] [jmin <v>] [jmax <v>] [s1 <v>] [s2 <v>] [h1 <v>] [h2 <v>] [h3 <v>] [h4 <v>]"
+		return 0
+	fi
+}
+load run_awg_autotune
+_AWG1_SEEN="$T/awg1_cands"
+: > "$_AWG1_SEEN"
+setup_probe_iface() {
+	printf "%s|%s|%s|%s|%s|%s\n" "$_OVR_JC" "$_OVR_JMIN" "$_OVR_JMAX" "$_OVR_I1" "$_OVR_RT" "$_OVR_PAD" >> "$_AWG1_SEEN"
+	return 1
+}
+probe_endpoint_handshake() { return 1; }
+cleanup_probe_iface() { :; }
+backup_initial_awg_once() { :; }
+write_status() { :; }
+log_warp_healer() { :; }
+init_awg_history() { :; }
+awg_history_file() { echo "$T/empty_hist"; }
+pick_test_endpoints() { echo "9.9.9.9:443"; }
+uci() { return 1; }
+_g_lock
+STOP_REQ=0
+_POLISH_ONLY=0
+run_awg_autotune zz10 zzsect all primary disabled "" zzwg 0 "" && { _g_unlock; fail "expected autotune failure when all probes fail"; }
+[ -s "$_AWG1_SEEN" ] || { _g_unlock; fail "AWG 1.0 autotune generated no candidates"; }
+awk -F'|' '$4 != "" || $5 != "0" || $6 != "" { exit 1 }' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 1.0 autotune leaked I1/RT/Pad: $(cat "$_AWG1_SEEN")"; }
+rm -f /tmp/warp-healer-awg-cands "$_AWG1_SEEN" "$T/empty_hist"
+_g_unlock
+unset -f _reset_awg_caps awg setup_probe_iface probe_endpoint_handshake cleanup_probe_iface backup_initial_awg_once write_status log_warp_healer init_awg_history awg_history_file pick_test_endpoints uci
+
+# Mocked opkg/.ipk flow check for install.sh (OpenWrt 21.02-24.10 compatibility)
+INSTALL_SRC="$(dirname "$0")/../install.sh"
+if [ -f "$INSTALL_SRC" ]; then
+	_inst_t="$T/inst_opkg"
+	mkdir -p "$_inst_t/bin" "$_inst_t/dl" "$_inst_t/opkg-lists" "$_inst_t/etc_init" "$_inst_t/cache"
+	for p in warp-healer_1.1.4-1_all.ipk luci-app-warp-healer_1.1.4-1_all.ipk luci-i18n-warp-healer-ru_1.1.4-1_all.ipk; do
+		printf "mock-%s\n" "$p" > "$_inst_t/dl/$p"
+	done
+	for tool in sh awk sed grep sort head wc cut cat cp rm mkdir mktemp sha256sum printf ls; do
+		tp=$(command -v "$tool" || true)
+		[ -n "$tp" ] && ln -sf "$tp" "$_inst_t/bin/$tool"
+	done
+	if [ ! -e "$_inst_t/bin/sha256sum" ] && command -v shasum >/dev/null 2>&1; then
+		printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$_inst_t/bin/sha256sum"
+		chmod +x "$_inst_t/bin/sha256sum"
+	fi
+	if [ -e "$_inst_t/bin/sha256sum" ]; then
+		( cd "$_inst_t/dl" && "$_inst_t/bin/sha256sum" warp-healer_1.1.4-1_all.ipk luci-app-warp-healer_1.1.4-1_all.ipk luci-i18n-warp-healer-ru_1.1.4-1_all.ipk > SHA256SUMS )
+	printf '%s\n' \
+		'{"assets":[' \
+		'{"browser_download_url":"https://mock.local/warp-healer_1.1.4-1_all.ipk"},' \
+		'{"browser_download_url":"https://mock.local/luci-app-warp-healer_1.1.4-1_all.ipk"},' \
+		'{"browser_download_url":"https://mock.local/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk"}' \
+		']}' > "$_inst_t/dl/release.json"
+	cat > "$_inst_t/bin/curl" <<'CEOF'
+#!/bin/sh
+out="" wfmt="" url=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		-o) out="$2"; shift 2 ;;
+		-w) wfmt="$2"; shift 2 ;;
+		-H) shift 2 ;;
+		-*) shift ;;
+		*) url="$1"; shift ;;
+	esac
+done
+case "$url" in
+	*/releases/latest) cat "${MOCK_DL}/release.json" ;;
+	*/SHA256SUMS) cp "${MOCK_DL}/SHA256SUMS" "$out"; [ -n "$wfmt" ] && printf "200" ;;
+	*.ipk) cp "${MOCK_DL}/${url##*/}" "$out" ;;
+	*) exit 1 ;;
+esac
+CEOF
+	cat > "$_inst_t/bin/opkg" <<'OEOF'
+#!/bin/sh
+echo "$*" >> "${MOCK_OPKG_LOG}"
+if [ "${1:-}" = "update" ]; then
+	: > "${MOCK_OPKG_LISTS}/openwrt_base"
+fi
+exit 0
+OEOF
+	cat > "$_inst_t/etc_init/rpcd" <<'REOF'
+#!/bin/sh
+exit 0
+REOF
+	cat > "$_inst_t/bin/ubus" <<'UBEOF'
+#!/bin/sh
+echo '{"warp-healer":{"instances":{"instance1":{"running":true}}}}'
+UBEOF
+	chmod +x "$_inst_t/bin/curl" "$_inst_t/bin/opkg" "$_inst_t/bin/ubus" "$_inst_t/etc_init/rpcd"
+	sed -e "s#/var/opkg-lists#$_inst_t/opkg-lists#g" \
+	    -e "s#/etc/init.d/rpcd#$_inst_t/etc_init/rpcd#g" \
+	    -e "s#/tmp/luci-#$_inst_t/cache/luci-#g" \
+	    "$INSTALL_SRC" > "$_inst_t/install_test.sh"
+	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
+		sh "$_inst_t/install_test.sh" >/dev/null || fail "install.sh opkg flow failed"
+	grep -q '^update$' "$_inst_t/opkg.log" || fail "install.sh did not run opkg update when opkg-lists was empty"
+	grep -q 'install --force-reinstall .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk .*/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
+		fail "install.sh wrong opkg install order: $(cat "$_inst_t/opkg.log")"
 	fi
 fi
 

@@ -37,8 +37,8 @@
 | `luci-app-warp-healer` | Веб-интерфейс **Службы → WARP-Healer** с live-статусом, пулом RAM, журналом и управлением |
 | `luci-i18n-warp-healer-ru` | Русская локализация LuCI-интерфейса (`.lmo`) |
 
-**Зависимости:** `curl`, `jsonfilter`, `ip-full` (`ip rule ... oif`), а также один из установленных инструментов: `awg` (`amneziawg-tools`) или `wg` (`wireguard-tools`).  
-**Опционально:** `openssl-util` — для генерации динамических QUIC Initial масок `I1` по RFC 9001 (без него используются статические маски).
+**Зависимости:** `curl`, `jsonfilter`, `ip-full` (`ip rule ... oif`), а также один из установленных инструментов: `awg` (`amneziawg-tools` **1.0 / 1.5 / 2.0 / 3.0 / 3.1** — возможности флагов определяются автоматически) или `wg` (`wireguard-tools`).  
+**Опционально:** `openssl-util` — для генерации динамических QUIC Initial масок `I1` по RFC 9001 (на AWG 1.5+, без него используются статические маски).
 
 ---
 
@@ -225,7 +225,8 @@ warp-healer --clear-log                      # Очистка журнала /tm
 sh tools/test_functions.sh
 python3 tools/build_lmo.py --check
 shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
-  rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer rootfs/usr/bin/warp-healer
+  rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer \
+  rootfs/usr/libexec/rpcd/warp-healer rootfs/usr/bin/warp-healer
 ```
 
 Сборка пакетов выполняется автоматически в GitHub Actions (`.github/workflows/build.yml`): `.apk` на базе OpenWrt 25.12 SDK и `.ipk` на базе OpenWrt 21.02 SDK.
@@ -240,7 +241,7 @@ shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
 ## Планы (TODO)
 
 - **Полная поддержка IPv6-эндпоинтов:** сканирование IPv6-подсетей Cloudflare WARP, изоляция probe-маршрутизации, пул и переключение endpoint'ов по IPv6 (сейчас поддерживаются ручные `[IPv6]:port` endpoint'ы через `--use-endpoint`).
-- **Проверка и доводка работы на старых ветках `opkg` (21.02–24.10):** проверка в живой среде на устройствах с прошивками OpenWrt 21.02–24.10 (включая GL.iNet 4.x).
+- **Живое тестирование на прошивках `opkg` (`21.02–24.10` / GL.iNet 4.x):** сборка `.ipk` на OpenWrt 21.02 SDK, BusyBox/LuCI 21.02+ совместимость и `install.sh` (`opkg`) проверены; остаётся прогон на реальном устройстве с прошивкой 21.02–24.10.
 
 ---
 
