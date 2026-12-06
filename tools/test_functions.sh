@@ -1258,19 +1258,34 @@ load _awg_set_profile
 load revert_soft_pendings
 if [ -d /sys/class/net/lo ]; then
 	_g_lock
-	_RST_CALLED=""
 	get_wg_tool() { printf "awg"; }
 	awg_supports_i_tags() { return 0; }
 	awg_supports_padding() { return 0; }
 	awg_supports_random_trailers() { return 0; }
 	log_warp_healer() { :; }
-	awg() { _RST_CALLED="$*"; return 0; }
+	: > "$T/rst_called"
+	awg() { printf "%s" "$*" > "$T/rst_called"; return 0; }
 	printf "4|40|70|<b 0x01>|||||1|16-128\n" > /tmp/warp-healer-soft-pending.lo
 	revert_soft_pendings
+	_RST_CALLED=$(cat "$T/rst_called")
 	case "$_RST_CALLED" in
 		*"set lo "*content-padding-addition\ 16-128*"random-trailers on"*) ;;
-		*) _g_unlock; fail "revert_soft_pendings failed 10-field parse: $_RST_CALLED" ;;
+		*) rm -f "$T/rst_called"; _g_unlock; fail "revert_soft_pendings failed 10-field parse: $_RST_CALLED" ;;
 	esac
+	awg_supports_i_tags() { return 1; }
+	awg_supports_padding() { return 1; }
+	awg_supports_random_trailers() { return 1; }
+	: > "$T/rst_called"
+	printf "6|150|600|<b 0x01>|||||1|16-128\n" > /tmp/warp-healer-soft-pending.lo
+	revert_soft_pendings
+	_RST_CALLED=$(cat "$T/rst_called")
+	case "$_RST_CALLED" in
+		*" i1 "*|*"content-padding-addition"*|*"random-trailers"*)
+			rm -f "$T/rst_called"; _g_unlock; fail "revert_soft_pendings leaked 1.5/3.x flags on AWG 1.0: $_RST_CALLED" ;;
+		"set lo jc 6 jmin 150 jmax 600") ;;
+		*) rm -f "$T/rst_called"; _g_unlock; fail "revert_soft_pendings AWG 1.0 mismatch: $_RST_CALLED" ;;
+	esac
+	rm -f "$T/rst_called"
 	[ ! -f /tmp/warp-healer-soft-pending.lo ] || { _g_unlock; fail "revert_soft_pendings did not remove marker"; }
 	_g_unlock
 	unset -f get_wg_tool awg_supports_i_tags awg_supports_padding awg_supports_random_trailers log_warp_healer awg
