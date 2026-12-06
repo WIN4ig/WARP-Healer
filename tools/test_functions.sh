@@ -1963,7 +1963,7 @@ if [ -f "$INSTALL_SRC" ]; then
 	done
 	_bb_bin=$(command -v busybox 2>/dev/null || true)
 	[ -x "$_bb_bin" ] || _bb_bin="/bin/busybox"
-	for tool in sh awk sed grep sort head wc cut cat cp rm mkdir mktemp sha256sum printf ls; do
+	for tool in sh awk sed grep sort head wc cut cat cp rm mkdir mktemp sha256sum printf ls tr; do
 		tp=$(command -v "$tool" || true)
 		case "$tp" in
 			/*) ln -sf "$tp" "$_inst_t/bin/$tool" ;;
@@ -2047,6 +2047,13 @@ UBEOF
 		WARP_HEALER_RU=1 sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg flow (WARP_HEALER_RU=1) failed"
 	grep -q 'install --force-reinstall .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk .*/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
 		fail "install.sh wrong opkg install order with -ru: $(cat "$_inst_t/opkg.log")"
+
+	: > "$_inst_t/opkg.log"
+	rm -f "$_inst_t/opkg-lists/.wh_installed"
+	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
+		WARP_HEALER_RU="$(printf ' y\r')" sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg flow (CR/space y) failed"
+	grep -q 'luci-i18n-warp-healer-ru_1.1.4-1_all.ipk' "$_inst_t/opkg.log" || \
+		fail "install.sh dropped -ru package on trimmed y: $(cat "$_inst_t/opkg.log")"
 
 	: > "$_inst_t/opkg.log"
 	rm -f "$_inst_t/opkg-lists/.wh_installed"

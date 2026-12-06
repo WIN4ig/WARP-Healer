@@ -70,8 +70,9 @@ if [ -z "$ru_ans" ] && [ -t 1 ]; then
 		read -r ru_ans </dev/tty || ru_ans=""
 	fi
 fi
+ru_ans=$(printf '%s' "$ru_ans" | tr -d '\r\n \t')
 case "$ru_ans" in
-	[yY]|[yY][eE][sS]|1) install_ru="1" ;;
+	[yY]|[yY][eE][sS]|1|у|У|д|Д|да|ДА) install_ru="1" ;;
 esac
 if [ "$install_ru" != "1" ]; then
 	assets=$(printf '%s\n' "$assets" | grep -v '/luci-i18n-warp-healer-ru[-_]') || assets=""
