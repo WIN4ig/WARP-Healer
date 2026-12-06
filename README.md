@@ -1,6 +1,7 @@
 # WARP-Healer
 
 [![Build & Test](https://github.com/WIN4ig/warp-healer/actions/workflows/build.yml/badge.svg)](https://github.com/WIN4ig/warp-healer/actions/workflows/build.yml)
+[![Downloads](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/WIN4ig/warp-healer/badges/downloads.json)](https://github.com/WIN4ig/warp-healer/releases)
 ![OpenWrt](https://img.shields.io/badge/OpenWrt-25.12%2B%20(apk)-00B5E2)
 ![Arch](https://img.shields.io/badge/Arch-noarch-lightgrey)
 ![License](https://img.shields.io/badge/License-MIT-green)
