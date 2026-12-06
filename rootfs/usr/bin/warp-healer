@@ -67,6 +67,8 @@ _AWG_HELP_TEXT=""
 _AWG_HAS_ITAGS=""
 _AWG_HAS_PADDING=""
 _AWG_HAS_RT=""
+_AWG_CPS_BUG=""
+_HTTP_WARNED=0
 _AWG_SET_ERR=""
 _OVR_PAD=""
 _PROBE_ERR=""
@@ -510,10 +512,14 @@ revert_soft_pendings() {
 		IFS='|' read -r p pmin pmax pi1 pi2 pi3 pi4 pi5 prt ppad < "$f" 2>/dev/null || true
 		[ -n "$p" ] || { rm -f "$f"; continue; }
 		if [ "$tool" = "awg" ]; then
-			_awg_set_profile "$iface" "$p" "$pmin" "$pmax" "$pi1" "$pi2" "$pi3" "$pi4" "$pi5" "$prt" "$ppad" >/dev/null 2>&1 || true
+			if awg_has_cps_realloc_bug && { awg_has_dyn_cps "$pi1" "$pi2" "$pi3" "$pi4" "$pi5" || _iface_has_dyn_cps "$iface"; }; then
+				log_warp_healer "$iface: skipped unsafe runtime rollback of pending dynamic CPS profile"
+			else
+				_awg_set_profile "$iface" "$p" "$pmin" "$pmax" "$pi1" "$pi2" "$pi3" "$pi4" "$pi5" "$prt" "$ppad" >/dev/null 2>&1 || true
+				log_warp_healer "$iface: rolled back an unconfirmed profile left by an interrupted pass"
+			fi
 		fi
 		rm -f "$f"
-		log_warp_healer "$iface: rolled back an unconfirmed profile left by an interrupted pass"
 	done
 }
 
@@ -1793,8 +1799,11 @@ curl_test_dev() {
 
 	case "$target" in
 		http://*)
-			log_warp_healer "$dev: plaintext http:// checks are unsupported ('$target'), use https:// or tcp:host:port"
-			return 1
+			url="https://${target#http://}"
+			if [ "${_HTTP_WARNED:-0}" -eq 0 ]; then
+				_HTTP_WARNED=1
+				log_warp_healer "$dev: legacy http:// check '$target' upgraded to https://"
+			fi
 			;;
 		https://*) url="$target" ;;
 		*/*) url="https://$target" ;;
@@ -2175,11 +2184,7 @@ run_parsed_check() {
 			curl_test_dev "$dev" "${item#curl:}"
 			return $?
 			;;
-		http://*)
-			log_warp_healer "$dev: plaintext http:// checks are unsupported ('$item'), use https:// or tcp:host:port"
-			return 1
-			;;
-		https://*)
+		http://*|https://*)
 			curl_test_dev "$dev" "$item"
 			return $?
 			;;
@@ -2517,10 +2522,40 @@ awg_supports_random_trailers() {
 	return 1
 }
 
-# AmneziaWG 1.x kernels (i1-i5 without content-padding-addition) do not reset jp_spec->mod_count
-# on repeat `awg set` calls, causing slab UAF / kernel panic when <r>/<c>/<t> tags are active.
+# Detect AmneziaWG 1.x kernels whose jp_spec_setup does not reset mod_count on repeat
+# `awg set` calls, causing slab UAF / kernel panic on <r>/<c>/<t> CPS tags.
+_awg_kmod_version() {
+	local v="" kr="" ko=""
+	if [ -r /sys/module/amneziawg/version ]; then
+		IFS= read -r v < /sys/module/amneziawg/version 2>/dev/null || true
+	fi
+	if [ -z "$v" ] && [ -d /sys/module/amneziawg ]; then
+		kr=$(uname -r 2>/dev/null || true)
+		[ -n "$kr" ] && [ -r "/lib/modules/$kr/amneziawg.ko" ] && ko="/lib/modules/$kr/amneziawg.ko"
+		if [ -n "$ko" ]; then
+			v=$(tr -cd '\12\40-\176' < "$ko" 2>/dev/null | sed -n 's/.*amneziawg: AmneziaWG \([0-9][0-9.]*\).*/\1/p' | head -n 1)
+		fi
+		[ -z "$v" ] && v=$(dmesg 2>/dev/null | sed -n 's/.*amneziawg: AmneziaWG \([0-9][0-9.]*\).*/\1/p' | head -n 1)
+	fi
+	printf "%s" "$v"
+}
+
 awg_has_cps_realloc_bug() {
-	awg_supports_i_tags && ! awg_supports_padding
+	local ver=""
+	[ -n "$_AWG_CPS_BUG" ] && return "$_AWG_CPS_BUG"
+	ver=$(_awg_kmod_version)
+	if [ -n "$ver" ]; then
+		case "$ver" in
+			1|1.*) _AWG_CPS_BUG=0; return 0 ;;
+			[2-9]*|[1-9][0-9]*) _AWG_CPS_BUG=1; return 1 ;;
+		esac
+	fi
+	if awg_supports_i_tags && ! awg_supports_padding; then
+		_AWG_CPS_BUG=0
+		return 0
+	fi
+	_AWG_CPS_BUG=1
+	return 1
 }
 
 awg_has_dyn_cps() {

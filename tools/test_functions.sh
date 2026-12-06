@@ -1264,9 +1264,19 @@ MOCK_TC="0.030"
 run_parsed_check "$PROBE_IFACE" "tcp:example.com:443" || fail "tcp: domain target must pass"
 run_parsed_check "$PROBE_IFACE" "tcp:149.154.175.100" || fail "tcp: default 443 port must pass"
 load curl_test_dev
-run_parsed_check "$PROBE_IFACE" "http://149.154.175.100/" && fail "plaintext http:// check must be rejected"
-run_parsed_check "$PROBE_IFACE" "curl:http://149.154.175.100/" && fail "curl:http:// check must be rejected"
-unset -f curl _tcp_has_ucode resolve_targets_for_url log_warp_healer dns_forget_host curl_test_dev
+load curl_dev_probe
+_HTTP_WARNED=0
+_URL_SEEN="$T/http_upgrade_urls"
+: > "$_URL_SEEN"
+curl_dev_probe() { printf "%s\n" "$2" >> "$_URL_SEEN"; echo "204 0.050"; }
+MAX_HTTP_MS=3000
+run_parsed_check "$PROBE_IFACE" "http://cp.cloudflare.com/generate_204" || fail "legacy http:// check should upgrade to https://"
+run_parsed_check "$PROBE_IFACE" "curl:http://example.com/test" || fail "curl:http:// check should upgrade to https://"
+grep -qxF "https://cp.cloudflare.com/generate_204" "$_URL_SEEN" || fail "http:// was not upgraded to https://: $(cat "$_URL_SEEN")"
+grep -qxF "https://example.com/test" "$_URL_SEEN" || fail "curl:http:// was not upgraded to https://: $(cat "$_URL_SEEN")"
+grep -q "^http://" "$_URL_SEEN" && fail "plaintext http:// URL was passed to curl: $(cat "$_URL_SEEN")"
+rm -f "$_URL_SEEN"
+unset -f curl _tcp_has_ucode resolve_targets_for_url log_warp_healer dns_forget_host curl_test_dev curl_dev_probe
 
 # Dual-stack curl_dev_probe: IPv4 outage must not be masked by AAAA on IPv4-capable tunnels
 load curl_dev_probe
@@ -1653,6 +1663,7 @@ load _awg_help_has
 load awg_supports_i_tags
 load awg_supports_padding
 load awg_supports_random_trailers
+load _awg_kmod_version
 load awg_has_cps_realloc_bug
 load awg_has_dyn_cps
 load _iface_has_dyn_cps
@@ -1665,6 +1676,7 @@ _reset_awg_caps() {
 	_AWG_HAS_ITAGS=""
 	_AWG_HAS_PADDING=""
 	_AWG_HAS_RT=""
+	_AWG_CPS_BUG=""
 }
 
 # AWG 1.0: jc/jmin/jmax/s1/s2/h1..h4 only
@@ -1975,7 +1987,8 @@ _g_unlock
 unset -f _reset_awg_caps awg setup_probe_iface probe_endpoint_handshake check_iface_strict random_warp_ip pick_candidate_port cleanup_probe_iface backup_initial_awg_once write_status log_warp_healer init_awg_history awg_history_file pick_test_endpoints uci
 
 # --- AWG 1.5 kernel jp_spec realloc guard: 1 awg set per wh_probe netdev + safe live switch ---
-_AWG_HELP_TEXT="" _AWG_HAS_ITAGS="" _AWG_HAS_PADDING="" _AWG_HAS_RT=""
+_AWG_HELP_TEXT="" _AWG_HAS_ITAGS="" _AWG_HAS_PADDING="" _AWG_HAS_RT="" _AWG_CPS_BUG=""
+load _awg_kmod_version
 load awg_has_cps_realloc_bug
 load awg_has_dyn_cps
 load _iface_has_dyn_cps
@@ -2065,6 +2078,15 @@ uci() {
 	esac
 }
 awg_has_cps_realloc_bug || fail "AWG 1.5 must report awg_has_cps_realloc_bug=0"
+# Even when userspace `awg` supports padding, kernel version 1.x must still enable the guard (and 3.x disable it)
+_AWG_CPS_BUG="" _AWG_HAS_PADDING=0
+_awg_kmod_version() { echo "1.0.20251009"; }
+awg_has_cps_realloc_bug || fail "kernel 1.0.20251009 must enable cps realloc guard regardless of tools"
+_AWG_CPS_BUG="" _AWG_HAS_PADDING=1
+_awg_kmod_version() { echo "3.1.20260812"; }
+awg_has_cps_realloc_bug && fail "kernel 3.1.20260812 must disable cps realloc guard even with older tools"
+_AWG_CPS_BUG="" _AWG_HAS_PADDING=""
+load _awg_kmod_version
 awg_has_dyn_cps "<b 0xc000000001><r 32>" || fail "awg_has_dyn_cps missed <r 32>"
 awg_has_dyn_cps "<b 0xc000000001>" && fail "awg_has_dyn_cps misclassified static <b ...>"
 _OVR_JC=4; _OVR_JMIN=40; _OVR_JMAX=70; _OVR_I1="<b 0xc000000001><r 32>"
