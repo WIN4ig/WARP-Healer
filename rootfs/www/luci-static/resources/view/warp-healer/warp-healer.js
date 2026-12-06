@@ -29,7 +29,7 @@ var callWhAction = rpc.declare({
 });
 
 return view.extend({
-	appVersion: '1.1.1',
+	appVersion: '1.1.2',
 	pendingOps: {},
 	pollInFlight: false,
 	lastStatus: null,

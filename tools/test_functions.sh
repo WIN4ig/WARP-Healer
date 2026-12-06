@@ -462,6 +462,7 @@ set -f
 cleanup_all
 set +f
 [ -e "$PSKX" ] && { rm -f "$PSKX"; fail "cleanup_all left a PSK file behind under set -f"; }
+set -f
 
 # --- the AWG sweep must escalate when nothing handshakes, not only when the tunnel is dead ---
 load awg_sweep_needed
@@ -834,6 +835,7 @@ if [ -d /proc ]; then
 	set +f
 	sleep 1
 	kill -0 "$kc_child" 2>/dev/null && { kill -9 "$kc_child" 2>/dev/null; fail "kill_children missed a child while set -f was active"; }
+	set -f
 	kill -0 "$kc_child" 2>/dev/null && fail "kill_children left the child alive"
 else
 	echo "WARN: /proc is missing, the kill_children check was skipped" >&2
@@ -1221,4 +1223,14 @@ if [ -d /sys/class/net/lo ]; then
 	[ ! -f /tmp/warp-healer-soft-pending.lo ] || fail "revert_soft_pendings did not remove marker"
 	unset -f get_wg_tool awg_supports_padding log_warp_healer awg
 fi
+
+load has_pending_action_flags
+rm -f /tmp/warp-healer-trigger.zzact /tmp/warp-healer-drop-queue.zzact
+: > /tmp/warp-healer-drop-queue.zzact
+has_pending_action_flags && fail "drop-queue must not trigger has_pending_action_flags"
+: > /tmp/warp-healer-trigger.zzact
+has_pending_action_flags || fail "has_pending_action_flags missed trigger flag"
+case "$-" in *f*) ;; *) fail "has_pending_action_flags cleared set -f" ;; esac
+rm -f /tmp/warp-healer-trigger.zzact /tmp/warp-healer-drop-queue.zzact
+
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"

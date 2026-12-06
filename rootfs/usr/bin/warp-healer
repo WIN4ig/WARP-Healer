@@ -6,7 +6,7 @@ umask 077
 
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
-APP_VERSION="1.1.1"
+APP_VERSION="1.1.2"
 GH_LATEST_URL="https://github.com/WIN4ig/warp-healer/releases/latest"
 UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
 UPDATE_TTL_S=21600
@@ -68,6 +68,7 @@ _OVR_PAD=""
 _PROBE_ERR=""
 _PROBE_CUR_IFACE=""
 _UCODE_TCP_OK=""
+_IDLE_PID=""
 
 DEFAULT_WARP_SUBNETS="8.6.112 8.34.70 8.34.146 8.35.211 8.39.125 8.39.204 8.39.214 8.47.69 162.159.192 162.159.193 162.159.195 162.159.198 162.159.199 188.114.96 188.114.97 188.114.98 188.114.99"
 PRIMARY_PORTS="2408 500 1701 4500"
@@ -256,15 +257,24 @@ clear_pending_action_flags() {
 }
 
 has_pending_action_flags() {
-	find /tmp -maxdepth 1 -type f \( \
-		-name 'warp-healer-trigger.*' -o \
-		-name 'warp-healer-force-switch.*' -o \
-		-name 'warp-healer-force-switch-node.*' -o \
-		-name 'warp-healer-force-autotune.*' -o \
-		-name 'warp-healer-restore-awg.*' -o \
-		-name 'warp-healer-use-endpoint.*' -o \
-		-name 'warp-healer-recheck' \
-	\) 2>/dev/null | grep -q .
+	local had_f=0 p found=1
+	case "$-" in *f*) had_f=1; set +f ;; esac
+	for p in \
+		/tmp/warp-healer-trigger.* \
+		/tmp/warp-healer-force-switch.* \
+		/tmp/warp-healer-force-switch-node.* \
+		/tmp/warp-healer-force-autotune.* \
+		/tmp/warp-healer-restore-awg.* \
+		/tmp/warp-healer-use-endpoint.* \
+		/tmp/warp-healer-recheck
+	do
+		if [ -f "$p" ]; then
+			found=0
+			break
+		fi
+	done
+	[ "$had_f" -eq 1 ] && set -f
+	return "$found"
 }
 
 drain_orphan_drop_queues() {
@@ -437,7 +447,6 @@ cleanup_probe_iface() {
 	rm -f "$PROBE_KEY_FILE" "$PROBE_TABLE_FILE"
 	PROBE_TABLE=""
 	_PROBE_CUR_IFACE=""
-_UCODE_TCP_OK=""
 }
 
 # Children of a PID, from /proc: "kill $pid" alone leaves its own children behind and a
@@ -497,6 +506,10 @@ cleanup_all() {
 	local had_f=0
 	[ "${_CLEANED_UP:-0}" -eq 1 ] && return 0
 	_CLEANED_UP=1
+	if [ -n "${_IDLE_PID:-}" ]; then
+		kill "$_IDLE_PID" 2>/dev/null || true
+		_IDLE_PID=""
+	fi
 	stop_watchdog
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	if [ "$_CLI_DIAG" -eq 1 ]; then
@@ -526,7 +539,7 @@ cleanup_all() {
 
 trap 'STOP_REQ=1; cleanup_all; exit 143' TERM
 trap 'STOP_REQ=1; cleanup_all; exit 130' INT
-trap '_WAKE_REQ=1' USR1
+trap '_WAKE_REQ=1; [ -n "${_IDLE_PID:-}" ] && kill "$_IDLE_PID" 2>/dev/null || true' USR1
 trap 'cleanup_all' EXIT
 
 # A hung awg/uci/ifup would otherwise hold the lock forever and stop the monitoring
@@ -5678,23 +5691,43 @@ run_daemon_pass() {
 }
 
 daemon_idle_sleep() {
-	local secs="$1" i=0 dq=""
-	while [ "$i" -lt "$secs" ]; do
+	local secs="$1" end_ts left dq="" had_f=0 p=""
+	end_ts=$(( $(date +%s) + secs ))
+	left="$secs"
+	while [ "$left" -gt 0 ]; do
 		[ "$STOP_REQ" -eq 1 ] && return 1
 		if [ "$_WAKE_REQ" -eq 1 ]; then
 			_WAKE_REQ=0
-			dq=$(find /tmp -maxdepth 1 -type f -name 'warp-healer-drop-queue.*' 2>/dev/null || true)
+			dq=""
+			case "$-" in *f*) had_f=1; set +f ;; esac
+			for p in /tmp/warp-healer-drop-queue.*; do
+				[ -f "$p" ] && { dq=1; break; }
+			done
+			[ "$had_f" -eq 1 ] && { set -f; had_f=0; }
 			[ -n "$dq" ] && drain_orphan_drop_queues
-			if has_pending_action_flags; then
-				return 0
-			fi
+			has_pending_action_flags && return 0
 			# If woken solely by drop-endpoint without other flags, keep sleeping
 			[ -n "$dq" ] || return 0
 		elif has_pending_action_flags; then
 			return 0
 		fi
-		sleep 1
-		i=$((i + 1))
+		sleep "$left" &
+		_IDLE_PID=$!
+		if [ "$STOP_REQ" -eq 1 ] || [ "$_WAKE_REQ" -eq 1 ]; then
+			kill "$_IDLE_PID" 2>/dev/null || true
+			wait "$_IDLE_PID" 2>/dev/null || true
+			_IDLE_PID=""
+			continue
+		fi
+		wait "$_IDLE_PID" 2>/dev/null || true
+		kill "$_IDLE_PID" 2>/dev/null || true
+		wait "$_IDLE_PID" 2>/dev/null || true
+		_IDLE_PID=""
+		[ "$STOP_REQ" -eq 1 ] && return 1
+		if [ "$_WAKE_REQ" -eq 0 ] && ! has_pending_action_flags; then
+			return 0
+		fi
+		left=$(( end_ts - $(date +%s) ))
 	done
 	return 0
 }
