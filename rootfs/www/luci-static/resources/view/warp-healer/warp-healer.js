@@ -401,6 +401,9 @@ return view.extend({
 				}, btnSwitchNodeLabel),
 				E('button', {
 					'class': 'cbi-button cbi-button-neutral',
+					'title': isAwg
+						? _('Run 2-stage search for WARP-compatible AWG parameters')
+						: _('Available only for AmneziaWG interfaces'),
 					'disabled': (isBusy || !isAwg) ? 'disabled' : null,
 					'click': ui.createHandlerFn(self, function () {
 						return self.execAction(
@@ -440,6 +443,22 @@ return view.extend({
 
 			var rttLoss = rtt + ((s.rtt_ms && s.loss_pct !== '' && s.loss_pct !== undefined) ? ' (' + s.loss_pct + '%)' : '');
 
+			var awgTitle = isAwg
+				? _('AmneziaWG profile parameters')
+				: _('Standard WireGuard (no AmneziaWG obfuscation)');
+			if (s.awg) {
+				var awgHints = [ _('Jc: junk packet count'), _('J: junk size min-max') ];
+				if (/\bI[2-5]=/.test(s.awg))
+					awgHints.push(_('I1-I5: init signature bytes'));
+				else if (/\bI1=/.test(s.awg))
+					awgHints.push(_('I1: init signature bytes'));
+				if (/\bPad=/.test(s.awg))
+					awgHints.push(_('Pad: random content padding (bytes)'));
+				if (/\bRT=/.test(s.awg))
+					awgHints.push(_('RT: random trailers'));
+				awgTitle = awgHints.join(', ');
+			}
+
 			// dom.append() turns null array entries into a literal "null" text node, so build the list conditionally
 			var statusNodes = [
 				E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Interface / Status')),
@@ -472,7 +491,7 @@ return view.extend({
 						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('Handshake')),
 						E('strong', {}, hs)
 					]),
-					E('div', { 'title': _('Jc: junk packet count, J: junk size min-max, I1-I5: init signature bytes, Pad: random content padding (bytes)') }, [
+					E('div', { 'title': awgTitle }, [
 						E('div', { 'style': 'font-size:11px;opacity:.7;' }, _('AWG profile')),
 						E('strong', {}, s.awg || '—')
 					]),

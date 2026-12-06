@@ -1693,6 +1693,85 @@ case "$_SET_LOG" in
 esac
 rm -f "$_SET_LOG_F"
 
+# format_awg_desc respects installed AWG capabilities (no I1/Pad/RT leakage on 1.0)
+load format_awg_desc
+awg() {
+	echo "Usage: awg set <interface> [jc <v>] [jmin <v>] [jmax <v>] [s1 <v>] [s2 <v>] [h1 <v>] [h2 <v>] [h3 <v>] [h4 <v>]"
+}
+_reset_awg_caps
+[ "$(format_awg_desc 6 150 600 "<b 0x01>" "<r 8>" "1" "" "" "" "16-128")" = "Jc=6 J=150-600" ] || fail "AWG 1.0 format_awg_desc leaked extra fields"
+
+awg() {
+	echo 'Usage: awg set <interface> [jc <v>] [jmin <v>] [jmax <v>] [i1 "<t>"] [i2 "<t>"] [content-padding-addition "<r>"] [random-trailers <on|off>]'
+}
+_reset_awg_caps
+[ "$(format_awg_desc 4 40 70 "<b 0x01>" "" "0" "" "" "" "16-128")" = "Jc=4 J=40-70 I1=8b Pad=16-128" ] || fail "AWG 3.1 format_awg_desc (RT=0) mismatch"
+[ "$(format_awg_desc 4 40 70 "<b 0x01>" "" "1" "" "" "" "16-128")" = "Jc=4 J=40-70 I1=8b Pad=16-128 RT=1" ] || fail "AWG 3.1 format_awg_desc (RT=1) mismatch"
+
+# write_status JSON "awg" field respects AWG version and hides unsupported/stale UCI keys
+if [ -d /sys/class/net/lo ]; then
+	load awg_backup_file
+	load json_esc
+	load format_endpoint
+	load switch_stats_summary
+	load init_iface_cache
+	load cache_tmp_file_for
+	load probes_file_for
+	load pipe_file_to_json_array
+	load rebuild_status_json
+	load write_status
+	_ws_old_status="$STATUS_FILE"
+	STATUS_FILE="$T/ws_status.json"
+	DRY_RUN=0
+	_RUNTIME_ONLY=0
+	wg_sec_cached() { _WG_SEC_CACHE_VAL=""; }
+	get_wg_tool() { printf "awg"; }
+	get_cached_speed_for_iface() { :; }
+	get_speed_age_for_iface() { :; }
+	switch_stats_summary() { printf "0|0|"; }
+	init_iface_cache() { :; }
+	cache_tmp_file_for() { echo "$T/ws_pool"; }
+	probes_file_for() { echo "$T/ws_probes"; }
+	pipe_file_to_json_array() { printf "[]"; }
+	awg_backup_file() { echo "$T/ws_bak"; }
+	_reset_awg_caps
+	awg() {
+		case "$*" in
+			"set --help") echo "Usage: awg set <interface> [jc <v>] [jmin <v>] [jmax <v>] [s1 <v>] [s2 <v>] [h1 <v>] [h2 <v>]" ;;
+			"show lo endpoints") : ;;
+			"show lo latest-handshakes") : ;;
+			"show lo") printf 'interface: lo\n  jc: 6\n  jmin: 150\n  jmax: 600\n' ;;
+		esac
+	}
+	uci() {
+		case "$*" in
+			*awg_i1*) echo "<b 0x01>" ;;
+			*awg_content_padding_addition*) echo "16-128" ;;
+			*awg_random_trailers*) echo "1" ;;
+		esac
+	}
+	write_status lo ok "1.2.3.4:2408" "HEL" "20" "" "All checks OK" "0"
+	grep -q '"awg":"Jc=6 J=150-600"' /tmp/warp-healer-iface.lo.json || fail "AWG 1.0 write_status leaked I1/Pad/RT: $(cat /tmp/warp-healer-iface.lo.json)"
+
+	_reset_awg_caps
+	awg() {
+		case "$*" in
+			"set --help") echo 'Usage: awg set <interface> [jc <v>] [i1 "<t>"] [content-padding-addition "<r>"] [random-trailers <on|off>]' ;;
+			"show lo endpoints") : ;;
+			"show lo latest-handshakes") : ;;
+			"show lo") printf 'interface: lo\n  jc: 4\n  jmin: 40\n  jmax: 70\n  i1: <b 0x01>\n  content padding addition: 16-128\n  random-trailers: off\n' ;;
+		esac
+	}
+	write_status lo ok "1.2.3.4:2408" "HEL" "20" "" "All checks OK" "0"
+	grep -q '"awg":"Jc=4 J=40-70 I1=8b Pad=16-128"' /tmp/warp-healer-iface.lo.json || fail "AWG 3.1 write_status (RT=off) mismatch: $(cat /tmp/warp-healer-iface.lo.json)"
+
+	rm -f /tmp/warp-healer-iface.lo.json "$T/ws_status.json"
+	STATUS_FILE="$_ws_old_status"
+	unset -f wg_sec_cached get_wg_tool get_cached_speed_for_iface get_speed_age_for_iface \
+		switch_stats_summary init_iface_cache cache_tmp_file_for probes_file_for \
+		pipe_file_to_json_array awg_backup_file uci
+fi
+
 # Autotune candidate generation on AWG 1.0 must skip I1/CPS, padding and random-trailers
 _reset_awg_caps
 awg() {
@@ -1723,6 +1802,21 @@ _POLISH_ONLY=0
 run_awg_autotune zz10 zzsect all primary disabled "" zzwg 0 "" && { _g_unlock; fail "expected autotune failure when all probes fail"; }
 [ -s "$_AWG1_SEEN" ] || { _g_unlock; fail "AWG 1.0 autotune generated no candidates"; }
 awk -F'|' '$4 != "" || $5 != "0" || $6 != "" { exit 1 }' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 1.0 autotune leaked I1/RT/Pad: $(cat "$_AWG1_SEEN")"; }
+
+# Autotune on AWG 3.1 must test WARP-compatible Padding (16-128) and keep random-trailers off
+_reset_awg_caps
+awg() {
+	if [ "${2:-}" = "--help" ]; then
+		echo 'Usage: awg set <interface> [jc <v>] [jmin <v>] [jmax <v>] [i1 "<t>"] [content-padding-addition "<r>"] [random-trailers <on|off>]'
+		return 0
+	fi
+}
+: > "$_AWG1_SEEN"
+run_awg_autotune zz31 zzsect all primary disabled "" zzwg 0 "" && { _g_unlock; fail "expected autotune failure on AWG 3.1"; }
+[ -s "$_AWG1_SEEN" ] || { _g_unlock; fail "AWG 3.1 autotune generated no candidates"; }
+awk -F'|' '$5 != "0" { exit 1 }' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune enabled random-trailers against WARP: $(cat "$_AWG1_SEEN")"; }
+grep -q '|16-128$' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune dropped Pad=16-128 candidates"; }
+[ "$(grep -c '|16-128$' "$_AWG1_SEEN")" -ge 2 ] || { _g_unlock; fail "AWG 3.1 autotune should test multiple Pad candidates"; }
 rm -f /tmp/warp-healer-awg-cands "$_AWG1_SEEN" "$T/empty_hist"
 _g_unlock
 unset -f _reset_awg_caps awg setup_probe_iface probe_endpoint_handshake cleanup_probe_iface backup_initial_awg_once write_status log_warp_healer init_awg_history awg_history_file pick_test_endpoints uci

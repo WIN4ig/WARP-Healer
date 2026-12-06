@@ -202,8 +202,35 @@ msgstr "Время с последнего успешного рукопожат
 msgid "Handshake"
 msgstr "Рукопожатие"
 
-msgid "Jc: junk packet count, J: junk size min-max, I1-I5: init signature bytes, Pad: random content padding (bytes)"
-msgstr "Jc: число junk-пакетов, J: размер min-max, I1–I5: init-сигнатуры, Pad: добавка случайного паддинга (байт)"
+msgid "Run 2-stage search for WARP-compatible AWG parameters"
+msgstr "Запустить двухстадийный подбор параметров AWG, совместимых с WARP"
+
+msgid "Available only for AmneziaWG interfaces"
+msgstr "Доступно только для интерфейсов AmneziaWG"
+
+msgid "AmneziaWG profile parameters"
+msgstr "Параметры профиля AmneziaWG"
+
+msgid "Standard WireGuard (no AmneziaWG obfuscation)"
+msgstr "Стандартный WireGuard (без обфускации AmneziaWG)"
+
+msgid "Jc: junk packet count"
+msgstr "Jc: число junk-пакетов"
+
+msgid "J: junk size min-max"
+msgstr "J: размер min-max"
+
+msgid "I1: init signature bytes"
+msgstr "I1: init-сигнатура"
+
+msgid "I1-I5: init signature bytes"
+msgstr "I1–I5: init-сигнатуры"
+
+msgid "Pad: random content padding (bytes)"
+msgstr "Pad: добавка случайного паддинга (байт)"
+
+msgid "RT: random trailers"
+msgstr "RT: случайные хвосты пакетов"
 
 msgid "AWG profile"
 msgstr "Профиль AWG"
