@@ -6,7 +6,7 @@ umask 077
 
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
-APP_VERSION="1.1.8"
+APP_VERSION="1.1.9"
 GH_LATEST_URL="https://github.com/WIN4ig/WARP-Healer/releases/latest"
 UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
 UPDATE_TTL_S=3600
@@ -71,6 +71,10 @@ _AWG_SET_ERR=""
 _OVR_PAD=""
 _PROBE_ERR=""
 _PROBE_CUR_IFACE=""
+_PROBE_MODE="from_uci"
+_PROBE_HAS_DYN_CPS=0
+_PROBE_DEV_APPLIED=0
+_NO_RECORD_SWITCH=0
 _UCODE_TCP_OK=""
 _IDLE_PID=""
 
@@ -450,10 +454,14 @@ cleanup_probe_iface() {
 		ip -4 route flush table "$t" 2>/dev/null || true
 		ip -6 route flush table "$t" 2>/dev/null || true
 	done
+	ip link set dev "$PROBE_IFACE" down 2>/dev/null || true
 	ip link del dev "$PROBE_IFACE" 2>/dev/null || true
 	rm -f "$PROBE_KEY_FILE" "$PROBE_TABLE_FILE"
 	PROBE_TABLE=""
 	_PROBE_CUR_IFACE=""
+	_PROBE_MODE="from_uci"
+	_PROBE_HAS_DYN_CPS=0
+	_PROBE_DEV_APPLIED=0
 }
 
 # Children of a PID, from /proc: "kill $pid" alone leaves its own children behind and a
@@ -1011,7 +1019,7 @@ write_status() {
 	fi
 
 	if [ -n "$iface" ]; then
-		[ -f "$(awg_backup_file "$iface")" ] && has_bak=1
+		[ -s "$(awg_backup_file "$iface")" ] && has_bak=1
 		if [ -d "/sys/class/net/$iface" ]; then
 			tool=$(get_wg_tool "$iface" 2>/dev/null || true)
 			if [ -n "$tool" ]; then
@@ -2509,6 +2517,46 @@ awg_supports_random_trailers() {
 	return 1
 }
 
+# AmneziaWG 1.x kernels (i1-i5 without content-padding-addition) do not reset jp_spec->mod_count
+# on repeat `awg set` calls, causing slab UAF / kernel panic when <r>/<c>/<t> tags are active.
+awg_has_cps_realloc_bug() {
+	awg_supports_i_tags && ! awg_supports_padding
+}
+
+awg_has_dyn_cps() {
+	case "${1:-}${2:-}${3:-}${4:-}${5:-}" in
+		*"<r"*|*"<c"*|*"<t"*) return 0 ;;
+	esac
+	return 1
+}
+
+_iface_has_dyn_cps() {
+	local iface="$1" dump="" v
+	[ -d "/sys/class/net/$iface" ] && dump=$(awg show "$iface" 2>/dev/null || true)
+	for v in i1 i2 i3 i4 i5; do
+		if [ -n "$dump" ] && awg_has_dyn_cps "$(_awg_dump_field "$dump" "$v")"; then
+			return 0
+		fi
+		if awg_has_dyn_cps "$(uci -q get "network.$iface.awg_$v")"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+_probe_awg_unsafe_reuse() {
+	awg_has_cps_realloc_bug && [ "${_PROBE_HAS_DYN_CPS:-0}" -eq 1 ]
+}
+
+_probe_clear_peer() {
+	local tool="${1:-}"
+	if _probe_awg_unsafe_reuse; then
+		[ "${_PROBE_DEV_APPLIED:-0}" -eq 1 ] && ip link set dev "$PROBE_IFACE" down 2>/dev/null || true
+		return 0
+	fi
+	[ -n "$tool" ] && "$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+}
+
 # Set all mutable obfuscation fields supported by the installed awg tool (AWG 1.0 / 1.5 / 2.0 / 3.0 / 3.1).
 _awg_set_profile() {
 	local iface="$1" jc="$2" jmin="$3" jmax="$4" i1="$5" i2="$6" i3="$7" i4="$8" i5="$9" rt="${10:-0}" pad="${11:-}"
@@ -2650,44 +2698,36 @@ backup_initial_awg_once() {
 	afile=$(awg_applied_file "$iface")
 	cur_tuple=$(read_uci_awg_tuple "$iface")
 
-	if [ -f "$bfile" ]; then
+	if [ -s "$bfile" ]; then
 		# Migrate legacy 6-field backup in-place without clobbering original values
 		IFS= read -r raw_bak < "$bfile" 2>/dev/null || true
 		if [ -n "$raw_bak" ] && norm_bak=$(normalize_awg_tuple "$raw_bak") && [ "$raw_bak" != "$norm_bak" ]; then
-			printf "%s\n" "$norm_bak" > "$bfile"
-			chmod 600 "$bfile" 2>/dev/null || true
+			printf "%s\n" "$norm_bak" > "${bfile}.tmp" && chmod 600 "${bfile}.tmp" 2>/dev/null && mv -f "${bfile}.tmp" "$bfile"
 		fi
-		if [ ! -f "$afile" ]; then
+		if [ ! -s "$afile" ]; then
 			# Upgrading from pre-fingerprint v3: preserve existing backup untouched and baseline .applied
-			printf "%s\n" "$cur_tuple" > "$afile"
-			chmod 600 "$afile" 2>/dev/null || true
+			printf "%s\n" "$cur_tuple" > "${afile}.tmp" && chmod 600 "${afile}.tmp" 2>/dev/null && mv -f "${afile}.tmp" "$afile"
 			return 0
 		fi
 		IFS= read -r raw_app < "$afile" 2>/dev/null || true
 		if norm_app=$(normalize_awg_tuple "$raw_app"); then
 			if [ "$raw_app" != "$norm_app" ]; then
-				printf "%s\n" "$norm_app" > "$afile"
-				chmod 600 "$afile" 2>/dev/null || true
+				printf "%s\n" "$norm_app" > "${afile}.tmp" && chmod 600 "${afile}.tmp" 2>/dev/null && mv -f "${afile}.tmp" "$afile"
 			fi
 			if [ "$cur_tuple" != "$norm_app" ]; then
-				printf "%s\n" "$cur_tuple" > "$bfile"
-				chmod 600 "$bfile" 2>/dev/null || true
-				printf "%s\n" "$cur_tuple" > "$afile"
-				chmod 600 "$afile" 2>/dev/null || true
+				printf "%s\n" "$cur_tuple" > "${bfile}.tmp" && chmod 600 "${bfile}.tmp" 2>/dev/null && mv -f "${bfile}.tmp" "$bfile"
+				printf "%s\n" "$cur_tuple" > "${afile}.tmp" && chmod 600 "${afile}.tmp" 2>/dev/null && mv -f "${afile}.tmp" "$afile"
 				log_warp_healer "$iface: detected manual AWG change, updated initial AWG backup"
 			fi
 		else
-			printf "%s\n" "$cur_tuple" > "$afile"
-			chmod 600 "$afile" 2>/dev/null || true
+			printf "%s\n" "$cur_tuple" > "${afile}.tmp" && chmod 600 "${afile}.tmp" 2>/dev/null && mv -f "${afile}.tmp" "$afile"
 			log_warp_healer "$iface: repaired corrupt .applied fingerprint without altering initial backup"
 		fi
 		return 0
 	fi
 
-	printf "%s\n" "$cur_tuple" > "$bfile"
-	chmod 600 "$bfile" 2>/dev/null || true
-	printf "%s\n" "$cur_tuple" > "$afile"
-	chmod 600 "$afile" 2>/dev/null || true
+	printf "%s\n" "$cur_tuple" > "${bfile}.tmp" && chmod 600 "${bfile}.tmp" 2>/dev/null && mv -f "${bfile}.tmp" "$bfile"
+	printf "%s\n" "$cur_tuple" > "${afile}.tmp" && chmod 600 "${afile}.tmp" 2>/dev/null && mv -f "${afile}.tmp" "$afile"
 	log_warp_healer "$iface: saved initial AWG backup to $bfile"
 }
 
@@ -2978,6 +3018,32 @@ _load_probe_static() {
 	_PSC_IFACE="$iface"
 }
 
+_probe_apply_cfg_and_peer() {
+	local tool="$1" err_msg=""
+	shift
+	if [ "${_PROBE_CFG_PROTO:-}" = "amneziawg" ]; then
+		err_msg=$("$tool" set "$PROBE_IFACE" private-key "$PROBE_KEY_FILE" fwmark "$_PROBE_CFG_FW" \
+			${_PROBE_CFG_JC:+jc "$_PROBE_CFG_JC"} ${_PROBE_CFG_JMIN:+jmin "$_PROBE_CFG_JMIN"} ${_PROBE_CFG_JMAX:+jmax "$_PROBE_CFG_JMAX"} \
+			${_PROBE_CFG_S1:+s1 "$_PROBE_CFG_S1"} ${_PROBE_CFG_S2:+s2 "$_PROBE_CFG_S2"} ${_PROBE_CFG_S3:+s3 "$_PROBE_CFG_S3"} ${_PROBE_CFG_S4:+s4 "$_PROBE_CFG_S4"} \
+			${_PROBE_CFG_H1:+h1 "$_PROBE_CFG_H1"} ${_PROBE_CFG_H2:+h2 "$_PROBE_CFG_H2"} ${_PROBE_CFG_H3:+h3 "$_PROBE_CFG_H3"} ${_PROBE_CFG_H4:+h4 "$_PROBE_CFG_H4"} \
+			${_PROBE_CFG_I1:+i1 "$_PROBE_CFG_I1"} ${_PROBE_CFG_I2:+i2 "$_PROBE_CFG_I2"} ${_PROBE_CFG_I3:+i3 "$_PROBE_CFG_I3"} ${_PROBE_CFG_I4:+i4 "$_PROBE_CFG_I4"} ${_PROBE_CFG_I5:+i5 "$_PROBE_CFG_I5"} \
+			${_PROBE_CFG_HPK:+header-protection-key "$_PROBE_CFG_HPK"} \
+			${_PROBE_CFG_PAD:+content-padding-addition "$_PROBE_CFG_PAD"} \
+			${_PROBE_CFG_RA:+rekey-after-time "$_PROBE_CFG_RA"} \
+			${_PROBE_CFG_RT:+rekey-timeout "$_PROBE_CFG_RT"} \
+			${_PROBE_CFG_REJ:+reject-after-time "$_PROBE_CFG_REJ"} \
+			${_PROBE_CFG_KAT:+keepalive-timeout "$_PROBE_CFG_KAT"} \
+			${_PROBE_CFG_MHS:+max-handshake-attempts "$_PROBE_CFG_MHS"} \
+			${_PROBE_CFG_RTR:+random-trailers "$_PROBE_CFG_RTR"} \
+			${_PROBE_CFG_DC:+disable-cookies "$_PROBE_CFG_DC"} \
+			"$@" 2>&1) || { _AWG_SET_ERR="$err_msg"; return 1; }
+	else
+		err_msg=$("$tool" set "$PROBE_IFACE" private-key "$PROBE_KEY_FILE" fwmark "$_PROBE_CFG_FW" "$@" 2>&1) || { _AWG_SET_ERR="$err_msg"; return 1; }
+	fi
+	_PROBE_DEV_APPLIED=1
+	return 0
+}
+
 setup_probe_iface() {
 	local src_iface="$1" mode="${2:-from_uci}" reuse="${3:-0}"
 	local proto tool fwmark mtu err_msg live_dump="" live_dev=""
@@ -2988,7 +3054,9 @@ setup_probe_iface() {
 	tool=$(get_wg_tool "$src_iface") || return 1
 
 	if [ "$reuse" = "1" ] && [ "$mode" = "override" ] && [ "$proto" = "amneziawg" ] && \
-	   [ "$_PROBE_CUR_IFACE" = "$src_iface" ] && [ -d "/sys/class/net/$PROBE_IFACE" ]; then
+	   [ "$_PROBE_CUR_IFACE" = "$src_iface" ] && [ -d "/sys/class/net/$PROBE_IFACE" ] && \
+	   ! _probe_awg_unsafe_reuse && \
+	   ! { awg_has_cps_realloc_bug && awg_has_dyn_cps "$_OVR_I1" "$_OVR_I2" "$_OVR_I3" "$_OVR_I4" "$_OVR_I5"; }; then
 		if _awg_set_profile "$PROBE_IFACE" "$_OVR_JC" "$_OVR_JMIN" "$_OVR_JMAX" \
 			"$_OVR_I1" "$_OVR_I2" "$_OVR_I3" "$_OVR_I4" "$_OVR_I5" "$_OVR_RT" "$_OVR_PAD"; then
 			dns_reset_dev "$PROBE_IFACE"
@@ -3005,6 +3073,7 @@ setup_probe_iface() {
 	_PROBE_ERR=""
 
 	cleanup_probe_iface
+	_PROBE_MODE="$mode"
 	PROBE_TABLE=$(find_free_probe_table) || {
 		log_warp_healer "$src_iface: no free routing table for $PROBE_IFACE (${PROBE_TABLE_BASE}-${PROBE_TABLE_MAX})"
 		return 1
@@ -3021,6 +3090,9 @@ setup_probe_iface() {
 		return 1
 	fi
 
+	_PROBE_CFG_PROTO="$proto"
+	_PROBE_HAS_DYN_CPS=0
+	_PROBE_DEV_APPLIED=0
 	if [ "$proto" = "amneziawg" ]; then
 		live_dev=$(resolve_dev "$src_iface")
 		live_dump=$("$tool" show "$live_dev" 2>/dev/null || "$tool" show "$src_iface" 2>/dev/null || true)
@@ -3076,29 +3148,29 @@ setup_probe_iface() {
 		awg_supports_random_trailers || rtrailers=""
 		_awg_help_has 'disable-cookies' || dcookies=""
 
-		if ! err_msg=$("$tool" set "$PROBE_IFACE" private-key "$PROBE_KEY_FILE" fwmark "$fwmark" \
-			${jc:+jc "$jc"} ${jmin:+jmin "$jmin"} ${jmax:+jmax "$jmax"} \
-			${s1:+s1 "$s1"} ${s2:+s2 "$s2"} ${s3:+s3 "$s3"} ${s4:+s4 "$s4"} \
-			${h1:+h1 "$h1"} ${h2:+h2 "$h2"} ${h3:+h3 "$h3"} ${h4:+h4 "$h4"} \
-			${i1:+i1 "$i1"} ${i2:+i2 "$i2"} ${i3:+i3 "$i3"} ${i4:+i4 "$i4"} ${i5:+i5 "$i5"} \
-			${hpkey:+header-protection-key "$hpkey"} \
-			${pad:+content-padding-addition "$pad"} \
-			${rekey_after:+rekey-after-time "$rekey_after"} \
-			${rekey_to:+rekey-timeout "$rekey_to"} \
-			${reject_after:+reject-after-time "$reject_after"} \
-			${ka_to:+keepalive-timeout "$ka_to"} \
-			${max_hs:+max-handshake-attempts "$max_hs"} \
-			${rtrailers:+random-trailers "$rtrailers"} \
-			${dcookies:+disable-cookies "$dcookies"} 2>&1); then
-			log_warp_healer "$src_iface: probe $tool set failed: $err_msg"
-			cleanup_probe_iface
-			return 1
+		_PROBE_CFG_FW="$fwmark"
+		_PROBE_CFG_JC="$jc"; _PROBE_CFG_JMIN="$jmin"; _PROBE_CFG_JMAX="$jmax"
+		_PROBE_CFG_S1="$s1"; _PROBE_CFG_S2="$s2"; _PROBE_CFG_S3="$s3"; _PROBE_CFG_S4="$s4"
+		_PROBE_CFG_H1="$h1"; _PROBE_CFG_H2="$h2"; _PROBE_CFG_H3="$h3"; _PROBE_CFG_H4="$h4"
+		_PROBE_CFG_I1="$i1"; _PROBE_CFG_I2="$i2"; _PROBE_CFG_I3="$i3"; _PROBE_CFG_I4="$i4"; _PROBE_CFG_I5="$i5"
+		_PROBE_CFG_HPK="$hpkey"; _PROBE_CFG_PAD="$pad"
+		_PROBE_CFG_RA="$rekey_after"; _PROBE_CFG_RT="$rekey_to"; _PROBE_CFG_REJ="$reject_after"
+		_PROBE_CFG_KAT="$ka_to"; _PROBE_CFG_MHS="$max_hs"; _PROBE_CFG_RTR="$rtrailers"; _PROBE_CFG_DC="$dcookies"
+		awg_has_dyn_cps "$i1" "$i2" "$i3" "$i4" "$i5" && _PROBE_HAS_DYN_CPS=1
+
+		if ! _probe_awg_unsafe_reuse; then
+			if ! _probe_apply_cfg_and_peer "$tool"; then
+				log_warp_healer "$src_iface: probe $tool set failed: $_AWG_SET_ERR"
+				cleanup_probe_iface
+				return 1
+			fi
 		fi
 	else
 		fwmark=$(uci -q get "network.$src_iface.fwmark")
 		[ -z "$fwmark" ] && fwmark="0x200000"
-		if ! err_msg=$("$tool" set "$PROBE_IFACE" private-key "$PROBE_KEY_FILE" fwmark "$fwmark" 2>&1); then
-			log_warp_healer "$src_iface: probe $tool set failed: $err_msg"
+		_PROBE_CFG_FW="$fwmark"
+		if ! _probe_apply_cfg_and_peer "$tool"; then
+			log_warp_healer "$src_iface: probe $tool set failed: $_AWG_SET_ERR"
 			cleanup_probe_iface
 			return 1
 		fi
@@ -3139,9 +3211,22 @@ probe_endpoint_handshake() {
 	local ep_fmt hs=0 w=1
 
 	ep_fmt=$(format_endpoint "$ep_host" "$ep_port")
-	dns_reset_dev "$PROBE_IFACE"
-	"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
-	"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" allowed-ips "0.0.0.0/0,::/0" endpoint "$ep_fmt" persistent-keepalive 25 2>/dev/null || return 1
+	if [ "$tool" = "awg" ] && _probe_awg_unsafe_reuse; then
+		# Keep device setup + peer in a single netlink `awg set` on a fresh netdev so
+		# jp_spec_setup runs only once and cannot corrupt mods[] on repeat awg set calls.
+		if [ "${_PROBE_DEV_APPLIED:-0}" -eq 1 ]; then
+			setup_probe_iface "$_PROBE_CUR_IFACE" "${_PROBE_MODE:-from_uci}" 0 || return 1
+		fi
+		dns_reset_dev "$PROBE_IFACE"
+		if ! _probe_apply_cfg_and_peer "$tool" peer "$PROBE_PEER_PUB" allowed-ips "0.0.0.0/0,::/0" endpoint "$ep_fmt" persistent-keepalive 25; then
+			log_warp_healer "${_PROBE_CUR_IFACE:-$PROBE_IFACE}: probe $tool set failed: $_AWG_SET_ERR"
+			return 1
+		fi
+	else
+		dns_reset_dev "$PROBE_IFACE"
+		"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+		"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" allowed-ips "0.0.0.0/0,::/0" endpoint "$ep_fmt" persistent-keepalive 25 2>/dev/null || return 1
+	fi
 	/bin/ping -4 -I "$PROBE_IFACE" -c 1 -W 1 1.1.1.1 >/dev/null 2>&1 || true
 
 	while [ "$w" -le "$max_wait" ]; do
@@ -3199,7 +3284,8 @@ apply_endpoint_runtime() {
 	listen_port=$(uci -q get "network.$iface.listen_port")
 	[ -z "$listen_port" ] && listen_port=$(uci -q get "$wg_sec.listen_port")
 
-	if [ -n "$tool" ] && [ -n "$live_pub" ] && [ -d "/sys/class/net/$iface" ]; then
+	if [ -n "$tool" ] && [ -n "$live_pub" ] && [ -d "/sys/class/net/$iface" ] && \
+	   ! { [ "$tool" = "awg" ] && awg_has_cps_realloc_bug && _iface_has_dyn_cps "$iface"; }; then
 		old_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk -v p="$live_pub" '$1==p {print $2; exit}')
 		if "$tool" set "$iface" listen-port 0 peer "$live_pub" remove 2>/dev/null; then
 			peer_removed=1
@@ -3324,7 +3410,8 @@ apply_awg_params() {
 		_save_awg_uci_state "$iface" "$wg_sec" "$ep_host" "$ep_port" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"
 	fi
 
-	if [ -d "/sys/class/net/$iface" ]; then
+	if [ -d "/sys/class/net/$iface" ] && \
+	   ! { awg_has_cps_realloc_bug && { awg_has_dyn_cps "$i1" "$i2" "$i3" "$i4" "$i5" || _iface_has_dyn_cps "$iface"; }; }; then
 		if _awg_set_profile "$iface" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"; then
 			live_ok=1
 			# Force a fresh handshake so Jc/Jmin/Jmax/I1-I5 are exercised on initiation, not an old session
@@ -3391,16 +3478,19 @@ apply_awg_params_soft() {
 	[ -d "/sys/class/net/$iface" ] || return 1
 	tool=$(get_wg_tool "$iface") || return 1
 	[ "$tool" = "awg" ] || return 1
+	afile=$(awg_applied_file "$iface")
+	[ -s "$afile" ] || return 1
+	IFS='|' read -r oj ojmin ojmax oi1 oi2 oi3 oi4 oi5 ort opad < "$afile" 2>/dev/null || true
+	[ -n "$oj" ] || return 1
+	[ "$opad" = "0" ] && opad=""
+	if awg_has_cps_realloc_bug && { awg_has_dyn_cps "$i1" "$i2" "$i3" "$i4" "$i5" || awg_has_dyn_cps "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" || _iface_has_dyn_cps "$iface"; }; then
+		return 1
+	fi
 	hs0=$("$tool" show "$iface" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
 	case "$hs0" in ''|*[!0-9]*) hs0=0 ;; esac
 	[ "$hs0" -gt 0 ] || return 1
 	now=$(date +%s)
 	left=$(soft_wait_window $((now - hs0))) || return 1
-	afile=$(awg_applied_file "$iface")
-	[ -f "$afile" ] || return 1
-	IFS='|' read -r oj ojmin ojmax oi1 oi2 oi3 oi4 oi5 ort opad < "$afile" 2>/dev/null || true
-	[ -n "$oj" ] || return 1
-	[ "$opad" = "0" ] && opad=""
 	pend="/tmp/warp-healer-soft-pending.$iface"
 	pend_line=$(format_awg_tuple "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort" "$opad")
 	printf "%s\n" "$pend_line" > "$pend" 2>/dev/null || true
@@ -3609,6 +3699,7 @@ switch_stats_file_for() {
 record_switch() {
 	local iface="$1" reason="${2:-endpoint}" ep="${3:-}" f now last=""
 	[ "$DRY_RUN" -eq 1 ] && return 0
+	[ "${_NO_RECORD_SWITCH:-0}" -eq 1 ] && return 0
 	[ -n "$ep" ] || return 0
 	f=$(switch_stats_file_for "$iface")
 	[ -f "$f" ] && last=$(awk -F'|' 'END { print $3 }' "$f" 2>/dev/null)
@@ -3725,7 +3816,8 @@ try_rebind_udp_port() {
 	log_warp_healer "$iface: trying local UDP port rebind before endpoint scan"
 	since=$(date +%s)
 	cfg_lp=$(uci -q get "network.${iface}.listen_port" 2>/dev/null || true)
-	if [ -z "$cfg_lp" ] && "$tool" set "$iface" listen-port 0 >/dev/null 2>&1; then
+	if [ -z "$cfg_lp" ] && ! { [ "$tool" = "awg" ] && awg_has_cps_realloc_bug && _iface_has_dyn_cps "$iface"; } && \
+	   "$tool" set "$iface" listen-port 0 >/dev/null 2>&1; then
 		# Force immediate handshake packet from the new ephemeral UDP port
 		if get_trace_colo "$dev" 2 >/dev/null 2>&1 && check_iface_strict "$iface" "$section" "$logic" 1 0; then
 			_finish_rebind_ok "$iface" "$tool" "$dev" "via local UDP port rebind"
@@ -3955,7 +4047,7 @@ target_recovery() {
 		eh="$_EP_HOST"
 		ep_p="$_EP_PORT"
 		endpoint_is_damped "$iface" "$ep" && continue
-		"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+		_probe_clear_peer "$tool"
 		probed=$((probed + 1))
 		probe_endpoint_handshake "$tool" "$eh" "$ep_p" 4 || continue
 		hs=1
@@ -3968,7 +4060,7 @@ target_recovery() {
 		fi
 		_SWITCH_REASON="target"
 		log_warp_healer "$iface: $ep satisfies the checks on the probe, trying it live"
-		"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+		_probe_clear_peer "$tool"
 		_PROBE_USE_CHECKS=0
 		cleanup_probe_iface
 		if apply_endpoint_runtime "$iface" "$wg_sec" "$eh" "$ep_p" && \
@@ -4048,6 +4140,8 @@ eval_awg_profile() {
 
 	if [ "$reinit" -eq 1 ]; then
 		setup_probe_iface "$iface" "override" "1" || return 1
+	elif _probe_awg_unsafe_reuse || { awg_has_cps_realloc_bug && awg_has_dyn_cps "$_OVR_I1" "$_OVR_I2" "$_OVR_I3" "$_OVR_I4" "$_OVR_I5"; }; then
+		setup_probe_iface "$iface" "override" "0" || return 1
 	else
 		"$tool" set "$PROBE_IFACE" jc "$_OVR_JC" jmin "$_OVR_JMIN" jmax "$_OVR_JMAX" 2>/dev/null || return 1
 	fi
@@ -4056,7 +4150,11 @@ eval_awg_profile() {
 		ecmp_try=0
 		while [ "$ecmp_try" -le 2 ]; do
 			[ "$STOP_REQ" -eq 1 ] && return 1
-			"$tool" set "$PROBE_IFACE" listen-port 0 peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+			if _probe_awg_unsafe_reuse; then
+				_probe_clear_peer "$tool"
+			else
+				"$tool" set "$PROBE_IFACE" listen-port 0 peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+			fi
 			probe_endpoint_handshake "$tool" "$ep_host" "$ep_port" || return 1
 
 			probe_colo=$(get_trace_colo "$PROBE_IFACE" 2 || true)
@@ -4362,11 +4460,17 @@ EOF
 		for ep in $ep_pool; do
 			[ "$STOP_REQ" -eq 1 ] && break
 			[ "$(date +%s)" -ge "$deadline" ] && break
+			if [ "$manual_mode" -eq 1 ] && [ "$keep_cur_ep" -eq 0 ] && [ "$ep" = "$orig_ep" ] && \
+			   [ "$_OVR_JC" = "$orig_jc" ] && [ "$_OVR_JMIN" = "$orig_jmin" ] && [ "$_OVR_JMAX" = "$orig_jmax" ] && \
+			   [ "$_OVR_I1" = "$orig_i1" ] && [ "$_OVR_I2" = "$orig_i2" ] && [ "$_OVR_I3" = "$orig_i3" ] && \
+			   [ "$_OVR_I4" = "$orig_i4" ] && [ "$_OVR_I5" = "$orig_i5" ] && [ "$_OVR_RT" = "$orig_rt" ] && [ "$_OVR_PAD" = "$orig_pad" ]; then
+				continue
+			fi
 			split_endpoint "$ep" || continue
 			ep_host="$_EP_HOST"
 			ep_port="$_EP_PORT"
 
-			"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+			_probe_clear_peer "$tool"
 			probe_endpoint_handshake "$tool" "$ep_host" "$ep_port" || continue
 
 			local pcolo
@@ -4397,7 +4501,7 @@ EOF
 				ex_ext=0
 				[ "$ex_n" -ge 3 ] && ex_ext=1
 				ex_p=$(pick_candidate_port "$_RAND_SEQ" "$ex_ext")
-				"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+				_probe_clear_peer "$tool"
 				probe_endpoint_handshake "$tool" "$ex_h" "$ex_p" || continue
 				ex_colo=$(get_trace_colo "$PROBE_IFACE" 2 || true)
 				[ -z "$ex_colo" ] && continue
@@ -4465,7 +4569,9 @@ EOF
 	if ! eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" 1 1 2; then
 		log_warp_healer "$iface: AWG baseline failed repeatability check on probe${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}, verifying live interface"
 		cleanup_probe_iface
+		[ "$draft_ep" = "$orig_ep" ] && _NO_RECORD_SWITCH=1
 		if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
+			_NO_RECORD_SWITCH=0
 			save_awg_history "$iface" "$(format_awg_tuple "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad")"
 			final_colo=$(get_trace_colo "$live_dev" 1 || true)
 			local live_pm="" live_loss="0"
@@ -4477,6 +4583,7 @@ EOF
 			return 0
 		fi
 		log_warp_healer "$iface: Stage 1 AWG failed live verification, rolling back to pre-autotune profile"
+		_NO_RECORD_SWITCH=0
 		rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad" || true
 		return 1
 	fi
@@ -4504,7 +4611,8 @@ EOF
 			fi
 		fi
 
-		if [ "$has_itags" -eq 1 ] && [ -n "$best_i1" ] && [ "$(date +%s)" -lt "$s2_deadline" ]; then
+		if [ "$has_itags" -eq 1 ] && [ -n "$best_i1" ] && [ "$(date +%s)" -lt "$s2_deadline" ] && \
+		   ! { [ "${_POLISH_ONLY:-0}" -eq 1 ] && awg_has_cps_realloc_bug && ! awg_has_dyn_cps "$best_i1"; }; then
 			# Shorten I1 only. Removing it entirely hands DPI a plain-looking init packet, and a
 			# WARP probe handshake passes without I1 even when the real path gets blocked later.
 			for try_i1 in "<b 0xc000000001><r 32>" "<b 0x000100282112a442><r 16>"; do
@@ -4585,9 +4693,18 @@ EOF
 	if [ "$improved" -eq 1 ]; then
 		log_warp_healer "$iface: Stage 2 ideal AWG ready ($(format_awg_desc "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_rt" "$best_i3" "$best_i4" "$best_i5" "$best_pad"), RTT=${base_rtt}ms, ${base_spd}kbps), applying to $iface"
 		if ! apply_awg_params_soft "$iface" "$wg_sec" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad"; then
-			improved=0
-			best_jc="$draft_jc"; best_jmin="$draft_jmin"; best_jmax="$draft_jmax"
-			best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"; best_pad="$draft_pad"
+			if [ "${_POLISH_ONLY:-0}" -eq 0 ] && awg_has_cps_realloc_bug && \
+			   { awg_has_dyn_cps "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" || _iface_has_dyn_cps "$iface"; }; then
+				if ! apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad"; then
+					improved=0
+					best_jc="$draft_jc"; best_jmin="$draft_jmin"; best_jmax="$draft_jmax"
+					best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"; best_pad="$draft_pad"
+				fi
+			else
+				improved=0
+				best_jc="$draft_jc"; best_jmin="$draft_jmin"; best_jmax="$draft_jmax"
+				best_i1="$draft_i1"; best_i2="$draft_i2"; best_i3="$draft_i3"; best_i4="$draft_i4"; best_i5="$draft_i5"; best_rt="$draft_rt"; best_pad="$draft_pad"
+			fi
 		fi
 		[ "$_RUNTIME_ONLY" -eq 1 ] && rt_suffix=" (runtime only)"
 	else
@@ -4595,7 +4712,10 @@ EOF
 	fi
 
 	# Always verify on the live interface regardless of whether Stage 2 changed anything
+	[ "$draft_ep" = "$orig_ep" ] && [ "$improved" -eq 0 ] && _NO_RECORD_SWITCH=1
+	[ "$draft_ep" = "$orig_ep" ] && [ "$improved" -eq 1 ] && [ -z "${_SWITCH_REASON:-}" ] && _SWITCH_REASON="awg"
 	if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
+		_NO_RECORD_SWITCH=0
 		final_colo=$(get_trace_colo "$live_dev" 1 || true)
 		local live_pm="" live_loss="0"
 		live_pm=$(ping_metrics_dev "$live_dev" "1.1.1.1" || true)
@@ -4637,6 +4757,7 @@ EOF
 		return 0
 	fi
 
+	_NO_RECORD_SWITCH=0
 	if [ "$improved" -eq 1 ]; then
 		log_warp_healer "$iface: optimized AWG failed live verification, rolling back to Stage 1 AWG profile"
 		apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad" || true
@@ -4683,7 +4804,7 @@ try_cached_endpoints() {
 		c_h="$_EP_HOST"
 		c_p="$_EP_PORT"
 
-		"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+		_probe_clear_peer "$tool"
 		if ! probe_endpoint_handshake "$tool" "$c_h" "$c_p" 4; then
 			log_warp_healer "Cache probe ($iface): $c_ep no handshake, pruning from pool"
 			record_probe_result "$iface" "$c_ep" "$c_colo" "no_hs" "" ""
@@ -4727,7 +4848,7 @@ try_cached_endpoints() {
 restore_initial_awg() {
 	local iface="$1" wg_sec="$2" bfile line
 	bfile=$(awg_backup_file "$iface")
-	[ -f "$bfile" ] || return 1
+	[ -s "$bfile" ] || return 1
 
 	IFS= read -r line < "$bfile" || return 1
 	parse_awg_tuple "$line" || return 1
@@ -5413,7 +5534,7 @@ process_section() {
 						log_warp_healer "Probe $((attempt+1))/$round_max ($iface): ${ep_fmt} no handshake"
 						record_probe_result "$iface" "$ep_fmt" "" "no_hs" ""
 						_NO_HS_PROBES=$((_NO_HS_PROBES + 1))
-						"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+						_probe_clear_peer "$tool"
 						attempt=$((attempt + 1))
 						consec_no_hs=$((consec_no_hs + 1))
 						if [ -z "$best_cand_ep" ] && [ "$consec_no_hs" -ge 8 ]; then
@@ -5428,7 +5549,7 @@ process_section() {
 					log_warp_healer "Probe $((attempt+1))/$round_max ($iface): ${ep_fmt} no handshake"
 					record_probe_result "$iface" "$ep_fmt" "" "no_hs" ""
 					_NO_HS_PROBES=$((_NO_HS_PROBES + 1))
-					"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+					_probe_clear_peer "$tool"
 					attempt=$((attempt + 1))
 					consec_no_hs=$((consec_no_hs + 1))
 					if [ -z "$best_cand_ep" ] && [ "$consec_no_hs" -ge 8 ]; then
@@ -5457,7 +5578,7 @@ process_section() {
 				if [ "$?" -ne 0 ]; then
 					log_warp_healer "Probe $((attempt+1))/$round_max ($iface): ${ep_fmt} colo='${probe_colo:-?}' rejected by $node_mode"
 					record_probe_result "$iface" "$ep_fmt" "$probe_colo" "node_reject" ""
-					"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+					_probe_clear_peer "$tool"
 					if [ "$node_skips" -lt 40 ] && [ -z "$best_cand_ep" ]; then
 						node_skips=$((node_skips + 1))
 					else
@@ -5504,7 +5625,7 @@ process_section() {
 					best_score="$p_score"
 					if { [ "$p_rtt" -gt 45 ] || [ "$p_loss" -gt 0 ]; } && [ $((round_max - attempt - 1)) -ge 2 ]; then
 						bonus_left=2
-						"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+						_probe_clear_peer "$tool"
 						attempt=$((attempt + 1))
 						continue
 					fi
@@ -5524,7 +5645,7 @@ process_section() {
 				log_warp_healer "Probe $((attempt+1))/$round_max ($iface): ${ep_fmt}${probe_colo:+ (colo=$probe_colo)} failed strict check${_CHK_LAST_FAIL:+ on '$_CHK_LAST_FAIL'}"
 			fi
 
-			"$tool" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true
+			_probe_clear_peer "$tool"
 			attempt=$((attempt + 1))
 			[ -n "$best_cand_ep" ] && { bonus_left=$((bonus_left - 1)); [ "$bonus_left" -le 0 ] && break; }
 		done

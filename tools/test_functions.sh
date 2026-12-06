@@ -537,6 +537,7 @@ rm -f "$CD"
 load target_recovery
 load budget_window_secs
 load rand_u32
+_probe_clear_peer() { "$1" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true; }
 setup_probe_iface() { return 0; }
 pick_test_endpoints() { echo "1.1.1.1:443 2.2.2.2:443 3.3.3.3:443"; }
 endpoint_is_damped() { return 1; }
@@ -566,6 +567,10 @@ rm -f "$TBF"
 
 # --- eval_awg_profile: a damped colo must not spin forever (it used to re-handshake forever) --
 load eval_awg_profile
+awg_has_cps_realloc_bug() { return 1; }
+awg_has_dyn_cps() { return 1; }
+_probe_awg_unsafe_reuse() { return 1; }
+_probe_clear_peer() { "$1" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true; }
 setup_probe_iface() { return 0; }
 probe_endpoint_handshake() { return 0; }
 get_trace_colo() { echo HEL; }
@@ -767,6 +772,11 @@ load rand_hex_bytes
 awg_supports_i_tags() { return 0; }
 awg_supports_padding() { return 1; }
 awg_supports_random_trailers() { return 0; }
+awg_has_cps_realloc_bug() { return 1; }
+awg_has_dyn_cps() { return 1; }
+_iface_has_dyn_cps() { return 1; }
+_probe_awg_unsafe_reuse() { return 1; }
+_probe_clear_peer() { :; }
 backup_initial_awg_once() { :; }
 write_status() { :; }
 log_warp_healer() { :; }
@@ -1643,6 +1653,11 @@ load _awg_help_has
 load awg_supports_i_tags
 load awg_supports_padding
 load awg_supports_random_trailers
+load awg_has_cps_realloc_bug
+load awg_has_dyn_cps
+load _iface_has_dyn_cps
+load _probe_awg_unsafe_reuse
+load _probe_clear_peer
 load _awg_set_profile
 
 _reset_awg_caps() {
@@ -1835,6 +1850,8 @@ awg() {
 load run_awg_autotune
 _AWG1_SEEN="$T/awg1_cands"
 : > "$_AWG1_SEEN"
+_probe_clear_peer() { :; }
+_iface_has_dyn_cps() { return 1; }
 setup_probe_iface() {
 	printf "%s|%s|%s|%s|%s|%s\n" "$_OVR_JC" "$_OVR_JMIN" "$_OVR_JMAX" "$_OVR_I1" "$_OVR_RT" "$_OVR_PAD" >> "$_AWG1_SEEN"
 	return 1
@@ -1875,6 +1892,10 @@ grep -q '|16-128$' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune dropped 
 
 # Stage 2 must preserve Pad=10-20 instead of deleting content-padding-addition
 load eval_awg_profile
+awg_has_cps_realloc_bug() { return 1; }
+awg_has_dyn_cps() { return 1; }
+_probe_awg_unsafe_reuse() { return 1; }
+_probe_clear_peer() { "$1" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true; }
 load is_polish_acceptable
 load apply_awg_params
 load apply_awg_params_soft
@@ -1952,6 +1973,142 @@ unset -f resolve_dev eval_awg_profile verify_live_after_switch get_trace_colo pi
 rm -f /tmp/warp-healer-awg-cands "$_AWG1_SEEN" "$T/empty_hist"
 _g_unlock
 unset -f _reset_awg_caps awg setup_probe_iface probe_endpoint_handshake check_iface_strict random_warp_ip pick_candidate_port cleanup_probe_iface backup_initial_awg_once write_status log_warp_healer init_awg_history awg_history_file pick_test_endpoints uci
+
+# --- AWG 1.5 kernel jp_spec realloc guard: 1 awg set per wh_probe netdev + safe live switch ---
+_AWG_HELP_TEXT="" _AWG_HAS_ITAGS="" _AWG_HAS_PADDING="" _AWG_HAS_RT=""
+load awg_has_cps_realloc_bug
+load awg_has_dyn_cps
+load _iface_has_dyn_cps
+load _probe_awg_unsafe_reuse
+load _probe_clear_peer
+load _probe_apply_cfg_and_peer
+load setup_probe_iface
+load probe_endpoint_handshake
+load cleanup_probe_iface
+load apply_endpoint_runtime
+load apply_awg_params_soft
+load try_rebind_udp_port
+load backup_initial_awg_once
+load read_uci_awg_tuple
+load normalize_awg_tuple
+load soft_wait_window
+load format_endpoint
+load split_endpoint
+_PROBE_LOG="$T/awg15_probe.log"
+: > "$_PROBE_LOG"
+PROBE_IFACE="zz15_probe"
+PROBE_TABLE=""
+PROBE_TABLE_FILE="$T/zz15_probe.table"
+PROBE_KEY_FILE="$T/zz15_probe.key"
+PROBE_PEER_PUB="zzpeerpub"
+PROBE_V4="172.16.0.2"
+PROBE_V6=""
+_AWG_DYN_SETS=0
+_PROBE_CUR_IFACE=""
+_PROBE_MODE="from_uci"
+_PROBE_HAS_DYN_CPS=0
+_PROBE_DEV_APPLIED=0
+STOP_REQ=0
+_NO_UCI_COMMIT=0
+awg() {
+	if [ "${2:-}" = "--help" ]; then
+		echo 'Usage: awg set <interface> [jc <v>] [jmin <v>] [jmax <v>] [s1 <v>] [s2 <v>] [h1 <v>] [h2 <v>] [h3 <v>] [h4 <v>] [i1 "<t>"]'
+		return 0
+	fi
+	if [ "${1:-}" = "show" ] && [ "${3:-}" = "latest-handshakes" ]; then
+		printf "%s\t%s\n" "$PROBE_PEER_PUB" "1700000000"
+		return 0
+	fi
+	if [ "${1:-}" = "show" ]; then
+		echo "  i1: <b 0xc000000001><r 32>"
+		return 0
+	fi
+	if [ "${1:-}" = "set" ] && [ "${2:-}" = "$PROBE_IFACE" ]; then
+		printf "awg %s\n" "$*" >> "$_PROBE_LOG"
+		return 0
+	fi
+	if [ "${1:-}" = "set" ] && [ "${2:-}" = "zz15live" ]; then
+		fail "awg set must not mutate live AWG 1.5 iface with dynamic CPS: $*"
+	fi
+	return 0
+}
+ip() {
+	printf "ip %s\n" "$*" >> "$_PROBE_LOG"
+	return 0
+}
+sleep() { :; }
+ping() { return 0; }
+get_wg_proto() { echo "amneziawg"; }
+get_wg_tool() { echo "awg"; }
+resolve_mtu() { echo "1280"; }
+resolve_dev() { echo "$1"; }
+ensure_probe_account() { PROBE_PRIV="priv"; return 0; }
+find_free_probe_table() { echo "55601"; }
+dns_reset_dev() { :; }
+log_warp_healer() { :; }
+network_has_pending_changes() { return 0; }
+_load_probe_static() {
+	_PSC_FWMARK="0x200000"; _PSC_S1="0"; _PSC_S2="0"; _PSC_S3=""; _PSC_S4=""
+	_PSC_H1="1"; _PSC_H2="2"; _PSC_H3="3"; _PSC_H4="4"; _PSC_PAD=""
+	_PSC_HPK=""; _PSC_REKEY_AFTER=""; _PSC_REKEY_TO=""; _PSC_REJECT_AFTER=""
+	_PSC_KA_TO=""; _PSC_MAX_HS=""; _PSC_DCOOKIES=""
+	return 0
+}
+uci() {
+	case "$*" in
+		*"network.zz15live.awg_i1"*) echo "<b 0xc000000001><r 32>" ;;
+		*"network.zz15live.awg_jc"*) echo "4" ;;
+		*"network.zz15live.awg_jmin"*) echo "40" ;;
+		*"network.zz15live.awg_jmax"*) echo "70" ;;
+		*"zzwg.public_key"*) echo "$PROBE_PEER_PUB" ;;
+		*) return 0 ;;
+	esac
+}
+awg_has_cps_realloc_bug || fail "AWG 1.5 must report awg_has_cps_realloc_bug=0"
+awg_has_dyn_cps "<b 0xc000000001><r 32>" || fail "awg_has_dyn_cps missed <r 32>"
+awg_has_dyn_cps "<b 0xc000000001>" && fail "awg_has_dyn_cps misclassified static <b ...>"
+_OVR_JC=4; _OVR_JMIN=40; _OVR_JMAX=70; _OVR_I1="<b 0xc000000001><r 32>"
+_OVR_I2=""; _OVR_I3=""; _OVR_I4=""; _OVR_I5=""; _OVR_RT=0; _OVR_PAD=""
+setup_probe_iface zz15live override 0 || fail "setup_probe_iface AWG 1.5 failed"
+[ "$_PROBE_DEV_APPLIED" -eq 0 ] || fail "setup_probe_iface should defer awg set until probe_endpoint_handshake on AWG 1.5 dyn CPS"
+[ "$(grep -c "^awg set $PROBE_IFACE " "$_PROBE_LOG" || true)" -eq 0 ] || fail "expected 0 awg set calls before first probe_endpoint_handshake"
+probe_endpoint_handshake awg 162.159.192.10 2408 1 || fail "first probe_endpoint_handshake AWG 1.5 failed"
+[ "$(grep -c "^awg set $PROBE_IFACE " "$_PROBE_LOG" || true)" -eq 1 ] || fail "expected 1 awg set call on first endpoint: $(cat "$_PROBE_LOG")"
+grep -q "awg set $PROBE_IFACE .*i1 <b 0xc000000001><r 32> .*peer $PROBE_PEER_PUB .*endpoint 162.159.192.10:2408" "$_PROBE_LOG" || \
+	fail "first probe_endpoint_handshake did not combine device + peer in one awg set: $(cat "$_PROBE_LOG")"
+_probe_clear_peer awg
+grep -q "peer $PROBE_PEER_PUB remove" "$_PROBE_LOG" && fail "_probe_clear_peer ran peer remove on AWG 1.5 dyn CPS"
+probe_endpoint_handshake awg 162.159.192.11 500 1 || fail "second probe_endpoint_handshake AWG 1.5 failed"
+[ "$(grep -c "^ip link add dev $PROBE_IFACE " "$_PROBE_LOG" || true)" -eq 2 ] || fail "second endpoint did not create fresh probe netdev: $(cat "$_PROBE_LOG")"
+[ "$(grep -c "^awg set $PROBE_IFACE " "$_PROBE_LOG" || true)" -eq 2 ] || fail "second endpoint made wrong number of awg set calls: $(cat "$_PROBE_LOG")"
+[ "$(grep -c "ip link del dev $PROBE_IFACE" "$_PROBE_LOG")" -ge 2 ] || fail "second endpoint did not tear down previous probe netdev"
+cleanup_probe_iface
+grep -q "ip link set dev $PROBE_IFACE down" "$_PROBE_LOG" || fail "cleanup_probe_iface did not bring probe link down before delete"
+
+# Live interface checks for AWG 1.5 + <r>: soft apply refused, runtime endpoint/rebind skip `awg set` and cleanly bail when UCI pending
+awg_applied_file() { echo "$T/zz15_applied"; }
+awg_backup_file() { echo "$T/zz15_backup"; }
+: > "$T/zz15_backup"
+backup_initial_awg_once zz15live
+[ -s "$T/zz15_backup" ] || fail "backup_initial_awg_once did not repair 0-byte backup"
+printf "4|40|70|<b 0xc000000001><r 32>|||||0\n" > "$T/zz15_applied"
+apply_awg_params_soft zz15live zzwg 4 40 70 "<b 0xc000000001><r 32>" "" "" "" "" 0 "" && fail "apply_awg_params_soft must refuse dyn CPS on AWG 1.5"
+apply_endpoint_runtime zz15live zzwg 162.159.192.10 2408 && fail "apply_endpoint_runtime should refuse live awg set & bail when network UCI pending"
+network_has_pending_changes() { return 1; }
+ifdown() { printf "ifdown %s\n" "$*" >> "$_PROBE_LOG"; }
+ifup() { printf "ifup %s\n" "$*" >> "$_PROBE_LOG"; return 0; }
+sleep_interruptible() { return 0; }
+apply_endpoint_runtime zz15live zzwg 162.159.192.10 2408 || fail "apply_endpoint_runtime via ifup failed"
+grep -q "ifup zz15live" "$_PROBE_LOG" || fail "apply_endpoint_runtime did not fall back to ifup on AWG 1.5 dyn CPS"
+_RLF="$T/zz15_rebind.ts"
+rebind_cooldown_file() { echo "$_RLF"; }
+ifup() { return 1; }
+try_rebind_udp_port zz15live zzsect all awg zz15live && fail "try_rebind_udp_port should fail cleanly when ifup fails instead of awg set listen-port 0"
+
+rm -f "$_PROBE_LOG" "$PROBE_TABLE_FILE" "$PROBE_KEY_FILE" "$T/zz15_applied" "$T/zz15_backup" "$_RLF"
+unset -f awg ip sleep ping get_wg_proto get_wg_tool resolve_mtu resolve_dev ensure_probe_account find_free_probe_table dns_reset_dev log_warp_healer network_has_pending_changes _load_probe_static uci awg_applied_file awg_backup_file rebind_cooldown_file ifdown ifup sleep_interruptible
+unset -f _probe_apply_cfg_and_peer setup_probe_iface probe_endpoint_handshake cleanup_probe_iface apply_endpoint_runtime apply_awg_params_soft try_rebind_udp_port backup_initial_awg_once format_endpoint split_endpoint
+PROBE_IFACE="wh_probe"
 
 # Mocked opkg/.ipk flow check for install.sh (OpenWrt 21.02-24.10 compatibility)
 INSTALL_SRC="$(dirname "$0")/../install.sh"
