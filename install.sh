@@ -143,8 +143,21 @@ else
 		opkg update || true
 	fi
 	if ! opkg install --force-reinstall "$@"; then
-		opkg update && opkg install --force-reinstall "$@"
+		opkg update || true
+		opkg install --force-reinstall "$@"
 	fi
+fi
+
+if [ "$PKG_MGR" = "apk" ]; then
+	apk info -e warp-healer >/dev/null 2>&1 || {
+		echo "warp-healer: core package failed to install" >&2
+		exit 1
+	}
+else
+	opkg status warp-healer 2>/dev/null | grep -q '^Status:.*installed' || {
+		echo "warp-healer: core package failed to install (check opkg feeds / dependencies: ip, curl, jsonfilter)" >&2
+		exit 1
+	}
 fi
 
 # the package's postinst already enables and restarts the service; only the LuCI cache

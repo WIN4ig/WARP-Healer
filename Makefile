@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=warp-healer
-PKG_VERSION:=1.1.7
+PKG_VERSION:=1.1.8
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=WARP-Healer contributors
@@ -22,8 +22,8 @@ define Package/warp-healer
   TITLE:=WARP tunnel healer for AmneziaWG/WireGuard
   URL:=https://github.com/WIN4ig/WARP-Healer
   # awg/wg tools themselves come from the AmneziaWG / WireGuard feeds;
-  # ip-full is required because the probe interface needs `ip rule ... oif`.
-  DEPENDS:=+curl +jsonfilter +ip-full
+  # ip (ip-tiny or ip-full) is required because the probe interface needs `ip rule ... oif`.
+  DEPENDS:=+curl +jsonfilter +ip
   # openssl-util is optional (only the QUIC I1 mask generator needs it)
   PKGARCH:=all
 endef

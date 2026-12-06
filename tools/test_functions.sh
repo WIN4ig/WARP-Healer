@@ -1520,7 +1520,27 @@ process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "process_section 
 	_ps_cleanup_files; _g_unlock
 	fail "single-node switch-node wrong outcome: state=$_PS_STATE searched=$_PS_SEARCHED"
 }
-case "$_PS_MSG" in *"No other node found; kept current"*) ;; *) _ps_cleanup_files; _g_unlock; fail "single-node switch-node message wrong: $_PS_MSG" ;; esac
+case "$_PS_MSG" in *"No other node found; kept current"*) ;; *) _ps_cleanup_files; _g_unlock; fail "single-node switch-node message wrong: $_ps_MSG" ;; esac
+
+# 7) Smart startup grace: skips immediately when handshake > 0, waits in starting when handshake = 0
+_ps_reset_state
+IFACE_UP_GRACE_S=60
+iface_uptime_s() { echo "5"; }
+awg() {
+	if [ "${3:-}" = "latest-handshakes" ]; then printf 'peerX\t1700000000\n'; else printf 'peerX\t1.2.3.4:2408\n'; fi
+}
+check_iface_strict() { return 0; }
+get_trace_colo() { echo "HEL"; }
+process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "smart startup with live hs failed"; }
+[ "$_PS_STATE" = "ok" ] || { _ps_cleanup_files; _g_unlock; fail "smart startup skipped check despite live handshake: $_PS_STATE"; }
+_ps_reset_state
+IFACE_UP_GRACE_S=60
+awg() {
+	if [ "${3:-}" = "latest-handshakes" ]; then printf 'peerX\t0\n'; else printf 'peerX\t1.2.3.4:2408\n'; fi
+}
+process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "smart startup with zero hs failed"; }
+[ "$_PS_STATE" = "starting" ] || { _ps_cleanup_files; _g_unlock; fail "smart startup did not enter starting when hs=0: $_PS_STATE"; }
+unset -f iface_uptime_s
 
 _ps_cleanup_files
 unset -f _ps_cleanup_files _ps_reset_state stop_watchdog start_watchdog config_get config_list_foreach \
@@ -1984,9 +2004,22 @@ CEOF
 	cat > "$_inst_t/bin/opkg" <<'OEOF'
 #!/bin/sh
 echo "$*" >> "${MOCK_OPKG_LOG}"
-if [ "${1:-}" = "update" ]; then
-	: > "${MOCK_OPKG_LISTS}/openwrt_base"
-fi
+case "${1:-}" in
+	update)
+		[ "${MOCK_OPKG_FAIL_UPDATE:-0}" = "1" ] && exit 4
+		: > "${MOCK_OPKG_LISTS}/openwrt_base"
+		exit 0
+		;;
+	install)
+		[ "${MOCK_OPKG_FAIL_INSTALL:-0}" = "1" ] && exit 255
+		: > "${MOCK_OPKG_LISTS}/.wh_installed"
+		exit 0
+		;;
+	status)
+		[ "${2:-}" = "warp-healer" ] && [ -f "${MOCK_OPKG_LISTS}/.wh_installed" ] && echo "Status: install ok installed"
+		exit 0
+		;;
+esac
 exit 0
 OEOF
 	cat > "$_inst_t/etc_init/rpcd" <<'REOF'
@@ -2009,10 +2042,18 @@ UBEOF
 		fail "install.sh default mode should omit -ru package: $(cat "$_inst_t/opkg.log")"
 
 	: > "$_inst_t/opkg.log"
+	rm -f "$_inst_t/opkg-lists/.wh_installed"
 	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
 		WARP_HEALER_RU=1 sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg flow (WARP_HEALER_RU=1) failed"
 	grep -q 'install --force-reinstall .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk .*/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk$' "$_inst_t/opkg.log" || \
 		fail "install.sh wrong opkg install order with -ru: $(cat "$_inst_t/opkg.log")"
+
+	: > "$_inst_t/opkg.log"
+	rm -f "$_inst_t/opkg-lists/.wh_installed"
+	if PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
+		MOCK_OPKG_FAIL_UPDATE=1 MOCK_OPKG_FAIL_INSTALL=1 sh "$_inst_t/install_test.sh" </dev/null >/dev/null 2>&1; then
+		fail "install.sh exited 0 even when opkg update and opkg install failed"
+	fi
 	fi
 fi
 

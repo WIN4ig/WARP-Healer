@@ -6,7 +6,7 @@ umask 077
 
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
-APP_VERSION="1.1.7"
+APP_VERSION="1.1.8"
 GH_LATEST_URL="https://github.com/WIN4ig/WARP-Healer/releases/latest"
 UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
 UPDATE_TTL_S=3600
@@ -689,18 +689,9 @@ load_main_config() {
 	config_get DELAY_AVG "$MAIN_SEC" delay_avg 150
 	config_get MAX_HTTP_MS "$MAIN_SEC" max_http_ms 3000
 	config_get MIN_SPEED_KBPS "$MAIN_SEC" min_speed_kbps 500
-	config_get MAX_SWITCHES_HOUR "$MAIN_SEC" max_switches_hour 4
-	config_get MANUAL_GRACE_S "$MAIN_SEC" manual_grace_s 600
-	config_get CONFIRM_DELAY_S "$MAIN_SEC" confirm_delay_s 15
-	config_get IFACE_UP_GRACE_S "$MAIN_SEC" iface_up_grace_s 60
 
 	case "$TIMEOUT_S" in ''|*[!0-9]*) TIMEOUT_S=120 ;; esac
 	[ "$TIMEOUT_S" -lt 10 ] && TIMEOUT_S=120
-	case "$MAX_SWITCHES_HOUR" in ''|*[!0-9]*) MAX_SWITCHES_HOUR=4 ;; esac
-	case "$MANUAL_GRACE_S" in ''|*[!0-9]*) MANUAL_GRACE_S=600 ;; esac
-	case "$CONFIRM_DELAY_S" in ''|*[!0-9]*) CONFIRM_DELAY_S=15 ;; esac
-	case "$IFACE_UP_GRACE_S" in ''|*[!0-9]*) IFACE_UP_GRACE_S=60 ;; esac
-	[ "$CONFIRM_DELAY_S" -lt 5 ] && CONFIRM_DELAY_S=5
 }
 
 load_warp_subnets
@@ -3134,7 +3125,7 @@ setup_probe_iface() {
 	}
 	[ -n "$PROBE_V6" ] && ip -6 route replace default dev "$PROBE_IFACE" table "$PROBE_TABLE" 2>/dev/null || true
 	if ! ip -4 rule add oif "$PROBE_IFACE" lookup "$PROBE_TABLE" pref 50 2>/dev/null; then
-		log_warp_healer "$src_iface: probe ip rule add failed (ip-full installed?)"
+		log_warp_healer "$src_iface: probe ip rule add failed (ip-tiny / ip-full installed?)"
 		cleanup_probe_iface
 		return 1
 	fi
@@ -3474,6 +3465,7 @@ _commit_verified_switch() {
 	record_switch "$iface" "$_SWITCH_REASON" "$ep_fmt"
 	case "$_SWITCH_REASON" in
 		use-endpoint|force-switch|switch-node) mark_manual_grace "$iface" ;;
+		*) clear_manual_grace "$iface" ;;
 	esac
 	: > "/tmp/warp-healer-polish.$iface"
 	save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
@@ -4955,20 +4947,27 @@ process_section() {
 		return 0
 	fi
 
-	# Startup / ifup handshake grace: skip checks for the first IFACE_UP_GRACE_S (capped at 2 rounds)
-	local up_grace_f="/tmp/warp-healer-upgrace.${iface}" up_s="" up_g=0
+	# Smart startup handshake grace: only wait (<= 60s, max 2 quick rounds) while no live handshake exists yet
+	local up_grace_f="/tmp/warp-healer-upgrace.${iface}" up_s="" up_g=0 up_hs=0
 	if [ "$is_manual_trigger" -eq 0 ] && [ "$is_manual_action" -eq 0 ] && [ "${IFACE_UP_GRACE_S:-60}" -gt 0 ] 2>/dev/null; then
 		up_s=$(iface_uptime_s "$iface" || true)
 		if [ -n "$up_s" ] && [ "$up_s" -lt "$IFACE_UP_GRACE_S" ] 2>/dev/null; then
-			[ -f "$up_grace_f" ] && up_g=$(cat "$up_grace_f" 2>/dev/null || true)
-			case "$up_g" in ''|*[!0-9]*) up_g=0 ;; esac
-			if [ "$up_g" -lt 2 ]; then
-				up_g=$((up_g + 1))
-				printf "%s\n" "$up_g" > "$up_grace_f" 2>/dev/null || true
-				_NEED_FAST_CONFIRM=1
-				log_warp_healer "$iface: interface just started (uptime ${up_s}s < ${IFACE_UP_GRACE_S}s), skipping checks for handshake grace"
-				write_status "$iface" "starting" "$cur_ep" "$cur_colo" "" "" "Interface starting (handshake grace)"
-				return 0
+			up_hs=$("$tool" show "$iface" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
+			case "$up_hs" in ''|*[!0-9]*) up_hs=0 ;; esac
+			if [ "$up_hs" -gt 0 ]; then
+				rm -f "$up_grace_f" 2>/dev/null || true
+			else
+				[ -f "$up_grace_f" ] && up_g=$(cat "$up_grace_f" 2>/dev/null || true)
+				case "$up_g" in ''|*[!0-9]*) up_g=0 ;; esac
+				if [ "$up_g" -lt 2 ]; then
+					up_g=$((up_g + 1))
+					printf "%s\n" "$up_g" > "$up_grace_f" 2>/dev/null || true
+					_NEED_FAST_CONFIRM=1
+					_FAST_CONFIRM_WAIT=10
+					log_warp_healer "$iface: interface just started (uptime ${up_s}s < ${IFACE_UP_GRACE_S}s, no handshake yet), skipping checks"
+					write_status "$iface" "starting" "$cur_ep" "$cur_colo" "" "" "Interface starting (handshake grace)"
+					return 0
+				fi
 			fi
 		else
 			rm -f "$up_grace_f" 2>/dev/null || true
@@ -5805,6 +5804,7 @@ run_daemon_pass() {
 		pass=$((pass + 1))
 		_PASS_NUM="$pass"
 		_NEED_FAST_CONFIRM=0
+		_FAST_CONFIRM_WAIT="$CONFIRM_DELAY_S"
 		_PROCESSED_IFACES=""
 		if [ "$DRY_RUN" -eq 0 ]; then
 			_PASS_ACTION_LIST=$(find /tmp -maxdepth 1 -type f \( \
@@ -5840,8 +5840,11 @@ run_daemon_pass() {
 		fi
 		if [ "$_NEED_FAST_CONFIRM" -eq 1 ] && [ "$_FAST_CONFIRM_USED" -eq 0 ] && [ "$STOP_REQ" -eq 0 ]; then
 			_FAST_CONFIRM_USED=1
-			log_warp_healer "Fast recheck in ${CONFIRM_DELAY_S}s to confirm failure"
-			sleep_interruptible "$CONFIRM_DELAY_S" || break
+			local _fc_wait="${_FAST_CONFIRM_WAIT:-$CONFIRM_DELAY_S}"
+			[ "${TIMEOUT_S:-120}" -lt "$_fc_wait" ] && _fc_wait="$TIMEOUT_S"
+			[ "$_fc_wait" -lt 5 ] && _fc_wait=5
+			log_warp_healer "Fast recheck in ${_fc_wait}s to confirm status"
+			sleep_interruptible "$_fc_wait" || break
 			continue
 		fi
 		_NEED_FAST_CONFIRM=0
