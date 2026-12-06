@@ -48,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh 
 Установка конкретной версии:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh -s v1.1.2
+curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh -s v1.1.3
 ```
 
 Установщик загружает три `.apk` пакета из GitHub Releases, **строго проверяет контрольные суммы по `SHA256SUMS`** (fail-closed при расхождении или ошибке загрузки сумм), устанавливает пакеты, перезапускает `rpcd` и сбрасывает кэш LuCI. Существующий `/etc/config/warp-healer` при обновлении сохраняется.

@@ -1436,6 +1436,38 @@ process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "process_section 
 }
 case "$_PS_MSG" in *"Checks fail on this path; tunnel kept"*) ;; *) _ps_cleanup_files; _g_unlock; fail "fallback message wrong: $_PS_MSG" ;; esac
 
+# 6) switch-node with single-node include keeps current node without searching
+_ps_reset_state
+: > "/tmp/warp-healer-force-switch-node.${_ps_if}"
+_ps_nm="include"
+_ps_nodes="HEL"
+config_get() {
+	case "$3" in
+		iface) eval "$1=\"\$_ps_if\"" ;;
+		check_logic) eval "$1=\"all\"" ;;
+		attempts) eval "$1=\"0\"" ;;
+		port_mode) eval "$1=\"primary\"" ;;
+		node_mode) eval "$1=\"\$_ps_nm\"" ;;
+		awg_autotune) eval "$1=\"0\"" ;;
+		*) eval "$1=\"\${4:-}\"" ;;
+	esac
+}
+config_list_foreach() {
+	if [ "$2" = "nodes" ]; then
+		_collect_node "$_ps_nodes"
+	fi
+}
+get_trace_colo() { echo "HEL"; }
+check_iface_strict() { return 0; }
+load _collect_node
+load normalize_nodes
+process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "process_section single-node switch-node returned error"; }
+[ "$_PS_STATE" = "ok" ] && [ "$_PS_SEARCHED" -eq 0 ] || {
+	_ps_cleanup_files; _g_unlock
+	fail "single-node switch-node wrong outcome: state=$_PS_STATE searched=$_PS_SEARCHED"
+}
+case "$_PS_MSG" in *"No other node found; kept current"*) ;; *) _ps_cleanup_files; _g_unlock; fail "single-node switch-node message wrong: $_PS_MSG" ;; esac
+
 _ps_cleanup_files
 unset -f _ps_cleanup_files _ps_reset_state stop_watchdog start_watchdog config_get config_list_foreach \
 	get_wg_section get_wg_proto get_wg_tool resolve_dev section_has_checks awg drain_drop_queue \

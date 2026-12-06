@@ -34,7 +34,7 @@ var callWhAction = rpc.declare({
 });
 
 return view.extend({
-	appVersion: '1.1.2',
+	appVersion: '1.1.3',
 	pendingOps: {},
 	ifaceProtoMap: {},
 	pollInFlight: false,
@@ -701,6 +701,18 @@ return view.extend({
 		s.addremove = true;
 		s.anonymous = true;
 		s.sortable = true;
+		s.handleModalSave = function (modalMap, ev) {
+			if (modalMap && Array.isArray(modalMap.children) && modalMap.section) {
+				for (var si = 0; si < modalMap.children.length; si++) {
+					var opts = modalMap.children[si].children || [];
+					for (var oi = 0; oi < opts.length; oi++) {
+						if (typeof opts[oi].triggerValidation === 'function')
+							opts[oi].triggerValidation(modalMap.section);
+					}
+				}
+			}
+			return form.GridSection.prototype.handleModalSave.apply(this, arguments);
+		};
 
 		o = s.option(form.ListValue, 'iface', _('Interface'));
 		o.optional = false;
@@ -745,7 +757,8 @@ return view.extend({
 		o.optional = false;
 		o.rmempty = false;
 		o.validate = function (section_id, value) {
-			var vals = Array.isArray(value) ? value : (value ? [value] : []);
+			var elem = this.getUIElement(section_id);
+			var vals = elem ? elem.getValue() : (Array.isArray(value) ? value : (value ? [value] : []));
 			vals = vals.map(function (v) { return String(v).trim(); }).filter(Boolean);
 			if (!vals.length)
 				return _('Add at least one check target.');
@@ -767,7 +780,8 @@ return view.extend({
 		o.placeholder = 'HEL';
 		o.rmempty = true;
 		o.validate = function (section_id, value) {
-			var vals = Array.isArray(value) ? value : (value ? [value] : []);
+			var elem = this.getUIElement(section_id);
+			var vals = elem ? elem.getValue() : (Array.isArray(value) ? value : (value ? [value] : []));
 			for (var i = 0; i < vals.length; i++) {
 				var v = String(vals[i]).trim();
 				if (v && !/^[A-Za-z0-9_-]{2,8}$/.test(v))
