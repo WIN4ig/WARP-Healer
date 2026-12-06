@@ -9,7 +9,7 @@ LOCK_MODE=""
 APP_VERSION="1.1.3"
 GH_LATEST_URL="https://github.com/WIN4ig/warp-healer/releases/latest"
 UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
-UPDATE_TTL_S=21600
+UPDATE_TTL_S=3600
 STATUS_FILE="/tmp/warp-healer-status.json"
 LOG_FILE="/tmp/warp-healer-log.txt"
 SUBNETS_FILE="/etc/warp-healer.subnets"
@@ -943,8 +943,8 @@ refresh_latest_version() {
 	if [ -f "$UPDATE_CACHE_FILE" ]; then
 		IFS='|' read -r ts prev_ver < "$UPDATE_CACHE_FILE" 2>/dev/null || true
 		case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
-		ttl=3600
-		[ -n "$prev_ver" ] && ttl="${UPDATE_TTL_S:-21600}"
+		ttl=1800
+		[ -n "$prev_ver" ] && ttl="${UPDATE_TTL_S:-3600}"
 		[ "$ts" -gt 0 ] && [ "$((now - ts))" -lt "$ttl" ] && return 0
 	fi
 	eff_url=$(curl -sIL -o /dev/null -w '%{url_effective}' --connect-timeout 3 --max-time 5 "$GH_LATEST_URL" 2>/dev/null || true)
@@ -962,8 +962,8 @@ refresh_latest_version() {
 		printf "%s|%s\n" "$now" "$tag" > "$UPDATE_CACHE_FILE" 2>/dev/null && chmod 600 "$UPDATE_CACHE_FILE" 2>/dev/null || true
 		[ "$tag" != "$prev_ver" ] && rebuild_status_json
 	elif [ -n "$prev_ver" ]; then
-		# Keep previous known tag on transient failure and retry after 1h
-		printf "%s|%s\n" "$((now - (${UPDATE_TTL_S:-21600} - 3600)))" "$prev_ver" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+		# Keep previous known tag on transient failure and retry after half TTL
+		printf "%s|%s\n" "$((now - (${UPDATE_TTL_S:-3600} / 2)))" "$prev_ver" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
 	else
 		printf "%s|\n" "$now" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
 	fi

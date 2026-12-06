@@ -50,7 +50,7 @@ define Package/warp-healer/postinst
 [ -n "$${IPKG_INSTROOT}" ] || {
 	# an upgrade must not switch a service the user disabled back on
 	was="$$(cat /tmp/warp-healer-was-enabled 2>/dev/null || echo 1)"
-	rm -f /tmp/warp-healer-was-enabled
+	rm -f /tmp/warp-healer-was-enabled /tmp/warp-healer-latest-version
 	if [ "$$was" = "1" ]; then
 		/etc/init.d/warp-healer enable
 		/etc/init.d/warp-healer restart
