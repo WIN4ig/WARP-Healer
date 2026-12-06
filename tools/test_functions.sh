@@ -1173,6 +1173,8 @@ PROBE_IFACE=wh_probe
 load _tcp_has_ucode
 _UCODE_TCP_OK=""
 ucode() { return 1; }
+# load() defines _tcp_has_ucode at runtime; static mock follows below
+# shellcheck disable=SC2218
 _tcp_has_ucode && fail "_tcp_has_ucode must fall back when socket module fails"
 [ "$_UCODE_TCP_OK" = "1" ] || fail "_tcp_has_ucode must cache fallback state"
 unset -f ucode
