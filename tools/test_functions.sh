@@ -230,6 +230,21 @@ parse_awg_tuple "5|60|220|i1|i2|i3|i4|i5|0" || fail "9-field tuple rejected"
 [ "$_T_I5" = "i5" ] && [ "$_T_RT" = "0" ] || fail "9-field tuple parsed wrong"
 parse_awg_tuple "a|b" && fail "garbage tuple accepted"
 [ "$(normalize_awg_tuple "4|40|70|i1||on")" = "4|40|70|i1|||||1" ] || fail "6->9 normalization"
+# Range and syntax validation
+parse_awg_tuple "||||||||0" || fail "empty junk tuple (unconfigured UCI) rejected"
+parse_awg_tuple "0|0|0||||||off" || fail "zero boundary tuple rejected"
+parse_awg_tuple "128|1280|1280||||||1|1280" || fail "upper boundary tuple rejected"
+parse_awg_tuple "129|40|70||||||0" && fail "jc > 128 accepted"
+parse_awg_tuple "-1|40|70||||||0" && fail "negative jc accepted"
+parse_awg_tuple "abc|40|70||||||0" && fail "non-numeric jc accepted"
+parse_awg_tuple "4|100|50||||||0" && fail "jmin > jmax accepted"
+parse_awg_tuple "4|40||||||0" && fail "jmin without jmax accepted"
+parse_awg_tuple "4|40|1281||||||0" && fail "jmax > 1280 accepted"
+parse_awg_tuple "4|40|70||||||bogus" && fail "invalid random-trailers accepted"
+parse_awg_tuple "4|40|70||||||1|200-100" && fail "pad min > max accepted"
+parse_awg_tuple "4|40|70||||||1|10-1281" && fail "pad > 1280 accepted"
+parse_awg_tuple "4|40|70||||||1|-5" && fail "negative pad accepted"
+parse_awg_tuple "4|40|70||||||1|abc" && fail "non-numeric pad accepted"
 
 # --- IATA node filter --------------------------------------------------------
 load node_status
@@ -1262,6 +1277,173 @@ has_pending_action_flags && { _g_unlock; fail "drop-queue must not trigger has_p
 has_pending_action_flags || { _g_unlock; fail "has_pending_action_flags missed trigger flag"; }
 case "$-" in *f*) ;; *) _g_unlock; fail "has_pending_action_flags cleared set -f" ;; esac
 rm -f /tmp/warp-healer-trigger.zzact /tmp/warp-healer-drop-queue.zzact
+_g_unlock
+
+# --- process_section stubbed integration flows -------------------------------
+load is_safe_name
+load process_section
+
+_g_lock
+_ps_if="zzps$$"
+_ps_cleanup_files() {
+	rm -f \
+		"/tmp/warp-healer-awg-fail-${_ps_if}" \
+		"/tmp/warp-healer-awg-cooldown-${_ps_if}" \
+		"/tmp/warp-healer-search-backoff-${_ps_if}" \
+		"/tmp/warp-healer-target-budget-${_ps_if}" \
+		"/tmp/warp-healer-upgrace.${_ps_if}" \
+		"/tmp/warp-healer-iface.${_ps_if}.json" \
+		"/tmp/warp-healer-trigger.${_ps_if}" \
+		"/tmp/warp-healer-force-switch.${_ps_if}" \
+		"/tmp/warp-healer-force-switch.__ALL__" \
+		"/tmp/warp-healer-force-switch-node.${_ps_if}" \
+		"/tmp/warp-healer-force-switch-node.__ALL__" \
+		"/tmp/warp-healer-force-autotune.${_ps_if}" \
+		"/tmp/warp-healer-force-autotune.__ALL__" \
+		"/tmp/warp-healer-restore-awg.${_ps_if}" \
+		"/tmp/warp-healer-polish.${_ps_if}" \
+		"/tmp/warp-healer-use-endpoint.${_ps_if}" \
+		"/tmp/warp-healer-drop-queue.${_ps_if}"
+}
+_ps_reset_state() {
+	_ps_cleanup_files
+	_PROCESSED_IFACES=""
+	DRY_RUN=0
+	STOP_REQ=0
+	_PASS_NUM=1
+	_PASS_HAS_ALL_TR=0
+	_PASS_HAS_ALL_ACT=0
+	_PASS_ACTION_LIST=""
+	IFACE_UP_GRACE_S=0
+	MAX_SWITCHES_HOUR=3
+	_SPEED_FAILED=0
+	_LAST_SPEED_KBPS=""
+	_CHK_LAST_FAIL=""
+	_TARGET_NO_HS=0
+	_TARGET_NO_WORK=0
+	_PROBE_ERR=""
+	_PS_STATE=""
+	_PS_MSG=""
+	_PS_SAVED=0
+	_PS_VERIFIED=0
+	_PS_SEARCHED=0
+	_PS_TARGET_REC=0
+}
+
+stop_watchdog() { :; }
+start_watchdog() { :; }
+config_get() {
+	case "$3" in
+		iface) eval "$1=\"\$_ps_if\"" ;;
+		check_logic) eval "$1=\"all\"" ;;
+		attempts) eval "$1=\"0\"" ;;
+		port_mode) eval "$1=\"primary\"" ;;
+		node_mode) eval "$1=\"disabled\"" ;;
+		awg_autotune) eval "$1=\"0\"" ;;
+		*) eval "$1=\"\${4:-}\"" ;;
+	esac
+}
+config_list_foreach() { :; }
+get_wg_section() { echo "$_ps_if"; }
+get_wg_proto() { echo "amneziawg"; }
+get_wg_tool() { echo "awg"; }
+resolve_dev() { echo "$_ps_if"; }
+section_has_checks() { return 0; }
+awg() { printf 'peerX\t1.2.3.4:2408\n'; }
+drain_drop_queue() { :; }
+refresh_status_pool_json() { :; }
+clear_manual_grace() { :; }
+should_run_periodic_speed() { return 1; }
+ping_metrics_dev() { echo "15|0"; }
+get_cached_speed_for_iface() { echo "25000"; }
+speed_or_cached() { echo "25000"; }
+speed_floor_for_check() { echo ""; }
+log_warp_healer() { :; }
+node_status() { return 0; }
+normalize_nodes() { echo ""; }
+save_good_endpoint() { _PS_SAVED=$((_PS_SAVED + 1)); }
+mark_verified() { _PS_VERIFIED=$((_PS_VERIFIED + 1)); }
+write_status() { _PS_STATE="$2"; _PS_MSG="$7"; }
+sleep_interruptible() { return 0; }
+restore_verified() { return 1; }
+target_recovery() { _PS_TARGET_REC=$((_PS_TARGET_REC + 1)); return 1; }
+cleanup_probe_iface() { :; }
+setup_probe_iface() { _PS_SEARCHED=$((_PS_SEARCHED + 1)); return 1; }
+
+# 1) Healthy path -> status ok, saved + verified, no search
+_ps_reset_state
+check_iface_strict() { return 0; }
+get_trace_colo() { echo "HEL"; }
+try_rebind_udp_port() { return 1; }
+hourly_switch_limit_reached() { return 1; }
+manual_grace_remaining() { echo "0"; }
+process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "process_section healthy path returned error"; }
+[ "$_PS_STATE" = "ok" ] && [ "$_PS_SAVED" -eq 1 ] && [ "$_PS_VERIFIED" -eq 1 ] && [ "$_PS_SEARCHED" -eq 0 ] || {
+	_ps_cleanup_files; _g_unlock
+	fail "process_section healthy path wrong outcome: state=$_PS_STATE saved=$_PS_SAVED verified=$_PS_VERIFIED searched=$_PS_SEARCHED"
+}
+
+# 2) Dead transport -> UDP rebind recovery clears fail/backoff and skips search
+_ps_reset_state
+: > "/tmp/warp-healer-awg-fail-${_ps_if}"
+check_iface_strict() { return 1; }
+get_trace_colo() { return 1; }
+try_rebind_udp_port() { _PS_STATE="ok"; _PS_MSG="Recovered via UDP port rebind"; return 0; }
+process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "process_section rebind recovery returned error"; }
+[ "$_PS_STATE" = "ok" ] && [ "$_PS_SEARCHED" -eq 0 ] && [ ! -f "/tmp/warp-healer-awg-fail-${_ps_if}" ] || {
+	_ps_cleanup_files; _g_unlock
+	fail "process_section rebind recovery wrong outcome: state=$_PS_STATE searched=$_PS_SEARCHED"
+}
+
+# 3) Dead transport ignores hourly_switch_limit_reached and still enters search
+_ps_reset_state
+check_iface_strict() { return 1; }
+get_trace_colo() { return 1; }
+try_rebind_udp_port() { return 1; }
+hourly_switch_limit_reached() { return 0; }
+ps_rc=0
+process_section "cfg0" || ps_rc=$?
+[ "$ps_rc" -ne 0 ] && [ "$_PS_SEARCHED" -eq 1 ] && [ "$_PS_STATE" = "error" ] || {
+	_ps_cleanup_files; _g_unlock
+	fail "process_section dead transport blocked by hourly limit: rc=$ps_rc searched=$_PS_SEARCHED state=$_PS_STATE"
+}
+
+# 4) Target failure with active manual_grace keeps tunnel in fallback without target_recovery or search
+_ps_reset_state
+_CHK_LAST_FAIL="ntc.party"
+check_iface_strict() { return 1; }
+get_trace_colo() { echo "HEL"; }
+manual_grace_remaining() { echo "600"; }
+hourly_switch_limit_reached() { return 1; }
+process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "process_section manual grace returned error"; }
+[ "$_PS_STATE" = "fallback" ] && [ "$_PS_TARGET_REC" -eq 0 ] && [ "$_PS_SEARCHED" -eq 0 ] || {
+	_ps_cleanup_files; _g_unlock
+	fail "process_section manual grace wrong outcome: state=$_PS_STATE target_rec=$_PS_TARGET_REC searched=$_PS_SEARCHED"
+}
+case "$_PS_MSG" in *"Manual selection grace active"*) ;; *) _ps_cleanup_files; _g_unlock; fail "manual grace message wrong: $_PS_MSG" ;; esac
+
+# 5) Target failure without grace -> target_recovery attempted, then fallback kept
+_ps_reset_state
+_CHK_LAST_FAIL="ntc.party"
+check_iface_strict() { return 1; }
+get_trace_colo() { echo "HEL"; }
+manual_grace_remaining() { echo "0"; }
+hourly_switch_limit_reached() { return 1; }
+process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "process_section fallback path returned error"; }
+[ "$_PS_STATE" = "fallback" ] && [ "$_PS_TARGET_REC" -eq 1 ] && [ "$_PS_SEARCHED" -eq 0 ] || {
+	_ps_cleanup_files; _g_unlock
+	fail "process_section fallback wrong outcome: state=$_PS_STATE target_rec=$_PS_TARGET_REC searched=$_PS_SEARCHED"
+}
+case "$_PS_MSG" in *"Checks fail on this path; tunnel kept"*) ;; *) _ps_cleanup_files; _g_unlock; fail "fallback message wrong: $_PS_MSG" ;; esac
+
+_ps_cleanup_files
+unset -f _ps_cleanup_files _ps_reset_state stop_watchdog start_watchdog config_get config_list_foreach \
+	get_wg_section get_wg_proto get_wg_tool resolve_dev section_has_checks awg drain_drop_queue \
+	refresh_status_pool_json clear_manual_grace should_run_periodic_speed ping_metrics_dev \
+	get_cached_speed_for_iface speed_or_cached speed_floor_for_check log_warp_healer node_status \
+	normalize_nodes save_good_endpoint mark_verified write_status sleep_interruptible restore_verified \
+	target_recovery cleanup_probe_iface setup_probe_iface check_iface_strict get_trace_colo \
+	try_rebind_udp_port hourly_switch_limit_reached manual_grace_remaining
 _g_unlock
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"

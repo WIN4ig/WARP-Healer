@@ -5,7 +5,6 @@
 'require rpc';
 'require ui';
 'require poll';
-'require tools.widgets as widgets';
 
 var pinginfo = _('Used only to verify if Internet access is available (simple ping)');
 
@@ -21,6 +20,12 @@ var callWhLog = rpc.declare({
 	expect: { 'log': '' }
 });
 
+var callWhIfaces = rpc.declare({
+	object: 'warp-healer',
+	method: 'ifaces',
+	expect: { 'interfaces': [] }
+});
+
 var callWhAction = rpc.declare({
 	object: 'warp-healer',
 	method: 'action',
@@ -31,18 +36,29 @@ var callWhAction = rpc.declare({
 return view.extend({
 	appVersion: '1.1.2',
 	pendingOps: {},
+	ifaceProtoMap: {},
 	pollInFlight: false,
 	lastStatus: null,
 	lastLog: '',
 	lastBusyKey: '',
 
 	load: function () {
+		var self = this;
 		return Promise.all([
 			uci.load('warp-healer'),
-			uci.load('network'),
+			callWhIfaces().catch(function () { return []; }),
 			callWhStatus().catch(function () { return null; }),
 			callWhLog().catch(function () { return ''; })
-		]);
+		]).then(function (res) {
+			var map = {};
+			var list = Array.isArray(res[1]) ? res[1] : [];
+			for (var i = 0; i < list.length; i++) {
+				if (list[i] && list[i].iface)
+					map[list[i].iface] = list[i].proto || '';
+			}
+			self.ifaceProtoMap = map;
+			return res;
+		});
 	},
 
 	isNewerVersion: function (latest, current) {
@@ -339,7 +355,7 @@ return view.extend({
 			var pendingThis = self.pendingOps[s.iface] || null;
 			var isBusy = (s.state === 'searching' || s.state === 'autotune' || !!pendingThis);
 			var activeAction = pendingThis ? pendingThis.action : (s.state === 'autotune' ? 'autotune' : (s.state === 'searching' ? 'switch' : ''));
-			var ifProto = uci.get('network', s.iface, 'proto');
+			var ifProto = self.ifaceProtoMap[s.iface] || '';
 			var isAwg = (ifProto === 'amneziawg');
 
 			var btnCheckLabel = (activeAction === 'trigger') ? _('Testing...') : _('Test tunnel');
@@ -686,13 +702,25 @@ return view.extend({
 		s.anonymous = true;
 		s.sortable = true;
 
-		o = s.option(widgets.NetworkSelect, 'iface', _('Interface'));
-		o.nocreate = true;
+		o = s.option(form.ListValue, 'iface', _('Interface'));
 		o.optional = false;
+		o.rmempty = false;
+		var ifaceNames = Object.keys(this.ifaceProtoMap).sort();
+		var cfgSections = uci.sections(conf, 'interface') || [];
+		for (var ci = 0; ci < cfgSections.length; ci++) {
+			var cfgIf = cfgSections[ci].iface;
+			if (cfgIf && ifaceNames.indexOf(cfgIf) === -1)
+				ifaceNames.push(cfgIf);
+		}
+		for (var ii = 0; ii < ifaceNames.length; ii++) {
+			var ifName = ifaceNames[ii];
+			var ifP = this.ifaceProtoMap[ifName];
+			o.value(ifName, ifP ? (ifName + ' (' + ifP + ')') : ifName);
+		}
 		o.validate = function (section_id, value) {
 			if (!value)
 				return _('Interface must be selected.');
-			var proto = uci.get('network', value, 'proto');
+			var proto = self.ifaceProtoMap[value];
 			if (proto !== 'amneziawg' && proto !== 'wireguard')
 				return _('Selected interface must use AmneziaWG or WireGuard protocol.');
 			// the modal's NamedSection knows only its own row, so read the rows from the shared data

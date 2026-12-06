@@ -2448,10 +2448,10 @@ format_awg_tuple() {
 }
 
 parse_awg_tuple() {
-	local line="$1" nf f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 extra
+	local line="$1" nf f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 extra pad_min pad_max
 	_T_JC=""; _T_JMIN=""; _T_JMAX=""; _T_I1=""; _T_I2=""
 	_T_I3=""; _T_I4=""; _T_I5=""; _T_RT="0"; _T_PAD=""
-	nf=$(printf "%s\n" "$line" | awk -F'|' '{print NF; exit}')
+	nf=$(printf "%s\n" "$line" | awk -F'|' 'NR==1{n=NF} END{print (NR==1 ? n : 0)}')
 	[ "$nf" = "6" ] || [ "$nf" = "9" ] || [ "$nf" = "10" ] || return 1
 
 	IFS='|' read -r f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 extra <<EOF
@@ -2464,9 +2464,35 @@ EOF
 		# Backward compatibility with legacy 6-field backup/history format
 		_T_I3=""; _T_I4=""; _T_I5=""; _T_RT="${f6:-0}"; _T_PAD=""
 	fi
-	[ "$_T_RT" = "on" ] && _T_RT="1"
-	[ "$_T_RT" != "1" ] && _T_RT="0"
-	[ "$_T_PAD" = "0" ] && _T_PAD=""
+
+	if [ -n "$_T_JC" ]; then
+		case "$_T_JC" in *[!0-9]*) return 1 ;; esac
+		[ "$_T_JC" -le 128 ] || return 1
+	fi
+	if [ -n "$_T_JMIN" ] || [ -n "$_T_JMAX" ]; then
+		[ -n "$_T_JMIN" ] && [ -n "$_T_JMAX" ] || return 1
+		case "$_T_JMIN$_T_JMAX" in *[!0-9]*) return 1 ;; esac
+		[ "$_T_JMIN" -le 1280 ] && [ "$_T_JMAX" -le 1280 ] && [ "$_T_JMIN" -le "$_T_JMAX" ] || return 1
+	fi
+	case "$_T_RT" in
+		""|0|off) _T_RT="0" ;;
+		1|on) _T_RT="1" ;;
+		*) return 1 ;;
+	esac
+	case "$_T_PAD" in
+		""|0) _T_PAD="" ;;
+		*-*)
+			pad_min="${_T_PAD%%-*}"
+			pad_max="${_T_PAD#*-}"
+			[ -n "$pad_min" ] && [ -n "$pad_max" ] || return 1
+			case "$pad_min$pad_max" in *[!0-9]*) return 1 ;; esac
+			[ "$pad_min" -le 1280 ] && [ "$pad_max" -le 1280 ] && [ "$pad_min" -le "$pad_max" ] || return 1
+			;;
+		*)
+			case "$_T_PAD" in *[!0-9]*) return 1 ;; esac
+			[ "$_T_PAD" -le 1280 ] || return 1
+			;;
+	esac
 	return 0
 }
 

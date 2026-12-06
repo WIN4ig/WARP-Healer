@@ -2,9 +2,9 @@
 	"luci-app-warp-healer": {
 		"description": "Grant UCI and ubus access for luci-app-warp-healer",
 		"read": {
-			"uci": [ "warp-healer", "network" ],
+			"uci": [ "warp-healer" ],
 			"ubus": {
-				"warp-healer": [ "status", "log" ]
+				"warp-healer": [ "status", "log", "ifaces" ]
 			}
 		},
 		"write": {

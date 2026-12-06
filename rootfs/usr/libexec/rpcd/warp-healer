@@ -29,6 +29,7 @@ if (ARGV[0] == 'list') {
 		status: {},
 		log: {},
 		diag: {},
+		ifaces: {},
 		action: {
 			op: 'string',
 			iface: 'string',
@@ -75,6 +76,26 @@ if (ARGV[0] == 'call') {
 	if (method == 'diag') {
 		let r = run_capture(['--diag']);
 		printf('%J\n', { report: r.out });
+		exit(0);
+	}
+
+	if (method == 'ifaces') {
+		let items = [];
+		let seen = {};
+		let p = popen('/sbin/uci -q show network 2>/dev/null', 'r');
+		if (p) {
+			let raw = p.read('all') ?? '';
+			p.close();
+			for (let line in split(raw, '\n')) {
+				let clean = replace(line, /\r$/, '');
+				let m = match(clean, /^network\.([A-Za-z0-9_.-]+)\.proto='?(amneziawg|wireguard)'?$/);
+				if (m && is_safe_name(m[1]) && !seen[m[1]]) {
+					seen[m[1]] = true;
+					push(items, { iface: m[1], proto: m[2] });
+				}
+			}
+		}
+		printf('%J\n', { interfaces: items });
 		exit(0);
 	}
 
