@@ -61,6 +61,13 @@ sums_url="$(printf '%s\n' "$assets" | head -n 1 | sed 's#/[^/]*$#/SHA256SUMS#')"
 
 install_ru="0"
 ru_ans="${WARP_HEALER_RU:-}"
+if [ -z "$ru_ans" ]; then
+	if [ "$PKG_MGR" = "apk" ]; then
+		apk info -e luci-i18n-warp-healer-ru >/dev/null 2>&1 && ru_ans="1" || true
+	else
+		opkg status luci-i18n-warp-healer-ru 2>/dev/null | grep -q '^Status:.*installed' && ru_ans="1" || true
+	fi
+fi
 if [ -z "$ru_ans" ] && [ -t 1 ]; then
 	if [ -t 0 ]; then
 		printf "Install Russian LuCI localization (luci-i18n-warp-healer-ru)? [y/N]: "
@@ -70,7 +77,8 @@ if [ -z "$ru_ans" ] && [ -t 1 ]; then
 		read -r ru_ans </dev/tty || ru_ans=""
 	fi
 fi
-ru_ans=$(printf '%s' "$ru_ans" | tr -d '\r\n \t')
+_esc=$(printf '\033')
+ru_ans=$(printf '%s' "$ru_ans" | sed "s/${_esc}\\[[0-9;?]*[A-Za-z]//g" | tr -d '\000-\040\177')
 case "$ru_ans" in
 	[yY]|[yY][eE][sS]|1|у|У|д|Д|да|ДА) install_ru="1" ;;
 esac

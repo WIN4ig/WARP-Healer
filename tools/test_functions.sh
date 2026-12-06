@@ -2017,6 +2017,7 @@ case "${1:-}" in
 		;;
 	status)
 		[ "${2:-}" = "warp-healer" ] && [ -f "${MOCK_OPKG_LISTS}/.wh_installed" ] && echo "Status: install ok installed"
+		[ "${2:-}" = "luci-i18n-warp-healer-ru" ] && [ -f "${MOCK_OPKG_LISTS}/.ru_installed" ] && echo "Status: install ok installed"
 		exit 0
 		;;
 esac
@@ -2051,9 +2052,18 @@ UBEOF
 	: > "$_inst_t/opkg.log"
 	rm -f "$_inst_t/opkg-lists/.wh_installed"
 	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
-		WARP_HEALER_RU="$(printf ' y\r')" sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg flow (CR/space y) failed"
+		WARP_HEALER_RU="$(printf '\033[I y\r')" sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg flow (CR/CSI y) failed"
 	grep -q 'luci-i18n-warp-healer-ru_1.1.4-1_all.ipk' "$_inst_t/opkg.log" || \
 		fail "install.sh dropped -ru package on trimmed y: $(cat "$_inst_t/opkg.log")"
+
+	: > "$_inst_t/opkg.log"
+	rm -f "$_inst_t/opkg-lists/.wh_installed"
+	: > "$_inst_t/opkg-lists/.ru_installed"
+	PATH="$_inst_t/bin" TMPDIR="$_inst_t" MOCK_DL="$_inst_t/dl" MOCK_OPKG_LOG="$_inst_t/opkg.log" MOCK_OPKG_LISTS="$_inst_t/opkg-lists" \
+		sh "$_inst_t/install_test.sh" </dev/null >/dev/null || fail "install.sh opkg upgrade with existing -ru failed"
+	grep -q 'luci-i18n-warp-healer-ru_1.1.4-1_all.ipk' "$_inst_t/opkg.log" || \
+		fail "install.sh did not auto-upgrade existing -ru package: $(cat "$_inst_t/opkg.log")"
+	rm -f "$_inst_t/opkg-lists/.ru_installed"
 
 	: > "$_inst_t/opkg.log"
 	rm -f "$_inst_t/opkg-lists/.wh_installed"
