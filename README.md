@@ -1,7 +1,7 @@
 # WARP-Healer
 
-[![Build & Test](https://github.com/WIN4ig/warp-healer/actions/workflows/build.yml/badge.svg)](https://github.com/WIN4ig/warp-healer/actions/workflows/build.yml)
-[![Downloads](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/WIN4ig/warp-healer/badges/downloads.json)](https://github.com/WIN4ig/warp-healer/releases)
+[![Build & Test](https://github.com/WIN4ig/WARP-Healer/actions/workflows/build.yml/badge.svg)](https://github.com/WIN4ig/WARP-Healer/actions/workflows/build.yml)
+[![Downloads](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/WIN4ig/WARP-Healer/badges/downloads.json)](https://github.com/WIN4ig/WARP-Healer/releases)
 ![OpenWrt](https://img.shields.io/badge/OpenWrt-25.12%2B%20(apk)-00B5E2)
 ![Arch](https://img.shields.io/badge/Arch-noarch-lightgrey)
 ![License](https://img.shields.io/badge/License-MIT-green)
@@ -47,13 +47,13 @@
 ### Автоматическая установка (рекомендуется)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
 ```
 
 Установка конкретной версии:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh -s v1.1.3
+curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh -s v1.1.3
 ```
 
 Установщик загружает три `.apk` пакета из GitHub Releases, **строго проверяет контрольные суммы по `SHA256SUMS`** (fail-closed при расхождении или ошибке загрузки сумм), устанавливает пакеты, перезапускает `rpcd` и сбрасывает кэш LuCI. Существующий `/etc/config/warp-healer` при обновлении сохраняется.

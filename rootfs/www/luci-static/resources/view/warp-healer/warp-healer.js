@@ -92,7 +92,7 @@ return view.extend({
 		];
 		if (this.isNewerVersion(latestVer, curVer)) {
 			nodes.push(E('a', {
-				'href': 'https://github.com/WIN4ig/warp-healer/releases/latest',
+				'href': 'https://github.com/WIN4ig/WARP-Healer/releases/latest',
 				'target': '_blank',
 				'rel': 'noopener noreferrer',
 				'title': _('Open latest release on GitHub'),

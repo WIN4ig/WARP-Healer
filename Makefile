@@ -20,7 +20,7 @@ define Package/warp-healer
   SECTION:=net
   CATEGORY:=Network
   TITLE:=WARP tunnel healer for AmneziaWG/WireGuard
-  URL:=https://github.com/WIN4ig/warp-healer
+  URL:=https://github.com/WIN4ig/WARP-Healer
   # awg/wg tools themselves come from the AmneziaWG / WireGuard feeds;
   # ip-full is required because the probe interface needs `ip rule ... oif`.
   DEPENDS:=+curl +jsonfilter +ip-full
@@ -86,7 +86,7 @@ define Package/luci-app-warp-healer
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI interface for WARP-Healer
-  URL:=https://github.com/WIN4ig/warp-healer
+  URL:=https://github.com/WIN4ig/WARP-Healer
   DEPENDS:=+warp-healer +luci-base +ucode +ucode-mod-fs
   PKGARCH:=all
 endef
@@ -119,7 +119,7 @@ define Package/luci-i18n-warp-healer-ru
   CATEGORY:=LuCI
   SUBMENU:=9. Translations
   TITLE:=Russian translation for luci-app-warp-healer
-  URL:=https://github.com/WIN4ig/warp-healer
+  URL:=https://github.com/WIN4ig/WARP-Healer
   DEPENDS:=+luci-app-warp-healer
   PKGARCH:=all
 endef

@@ -1,14 +1,14 @@
 #!/bin/sh
 # WARP-Healer: install or update in one command (OpenWrt 25.12+, apk).
 #
-#   curl -fsSL https://raw.githubusercontent.com/WIN4ig/warp-healer/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
 #   sh install.sh              # same, from a local copy: latest release
 #   sh install.sh v1.0.0       # pin a release tag
 #
 # The current configuration in /etc/config/warp-healer is never overwritten.
 set -eu
 
-REPO="WIN4ig/warp-healer"
+REPO="WIN4ig/WARP-Healer"
 TAG="${1:-}"
 # lookups are written to accept both "name.apk" and "./name.apk" (older releases, plain sha256sum)
 SUM_AWK='{ p = $2; sub(/^\.\//, "", p); if (p == n || p == "*" n) { print $1; exit } }'

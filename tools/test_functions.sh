@@ -744,9 +744,9 @@ if [ -f "$MAKEFILE_PATH" ] && [ -f "$JS_VIEW_PATH" ]; then
 fi
 load parse_release_tag_url
 load get_cached_latest_version
-[ "$(parse_release_tag_url 'https://github.com/WIN4ig/warp-healer/releases/tag/v1.0.8')" = "1.0.8" ] || fail "tag URL parse failed"
-[ "$(parse_release_tag_url 'https://github.com/WIN4ig/warp-healer/releases/tag/v1.2.0?foo=1')" = "1.2.0" ] || fail "tag URL with query failed"
-[ -z "$(parse_release_tag_url 'https://github.com/WIN4ig/warp-healer/releases')" ] || fail "non-tag URL returned tag"
+[ "$(parse_release_tag_url 'https://github.com/WIN4ig/WARP-Healer/releases/tag/v1.0.8')" = "1.0.8" ] || fail "tag URL parse failed"
+[ "$(parse_release_tag_url 'https://github.com/WIN4ig/WARP-Healer/releases/tag/v1.2.0?foo=1')" = "1.2.0" ] || fail "tag URL with query failed"
+[ -z "$(parse_release_tag_url 'https://github.com/WIN4ig/WARP-Healer/releases')" ] || fail "non-tag URL returned tag"
 UPDATE_CACHE_FILE="$T/latest.ver"
 printf "1700000000|1.0.9\n" > "$UPDATE_CACHE_FILE"
 [ "$(get_cached_latest_version)" = "1.0.9" ] || fail "get_cached_latest_version failed"
