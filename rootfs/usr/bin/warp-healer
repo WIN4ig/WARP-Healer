@@ -5691,7 +5691,7 @@ run_daemon_pass() {
 }
 
 daemon_idle_sleep() {
-	local secs="$1" end_ts left dq="" had_f=0 p=""
+	local secs="$1" end_ts left dq="" had_f=0 p="" _wrc=0
 	end_ts=$(( $(date +%s) + secs ))
 	left="$secs"
 	while [ "$left" -gt 0 ]; do
@@ -5719,9 +5719,12 @@ daemon_idle_sleep() {
 			_IDLE_PID=""
 			continue
 		fi
-		wait "$_IDLE_PID" 2>/dev/null || true
-		kill "$_IDLE_PID" 2>/dev/null || true
-		wait "$_IDLE_PID" 2>/dev/null || true
+		_wrc=0
+		wait "$_IDLE_PID" 2>/dev/null || _wrc=$?
+		if [ "$_wrc" -gt 128 ]; then
+			kill "$_IDLE_PID" 2>/dev/null || true
+			wait "$_IDLE_PID" 2>/dev/null || true
+		fi
 		_IDLE_PID=""
 		[ "$STOP_REQ" -eq 1 ] && return 1
 		if [ "$_WAKE_REQ" -eq 0 ] && ! has_pending_action_flags; then

@@ -195,6 +195,8 @@ warp-healer --drop-endpoint <iface> <ip:port># Удаление endpoint из RA
 warp-healer --clear-log                      # Очистка журнала /tmp/warp-healer-log.txt
 ```
 
+> **Примечание:** в режиме демона (`--daemon`) ожидание работает событийно по `SIGUSR1` — штатные команды (`--trigger`, `--force-*`, `hotplug`, кнопки LuCI) посылают его автоматически. При ручном создании флага через `touch` без сигнала он будет обработан на следующем плановом проходе (через `timeout`) либо сразу после `kill -USR1 <pid>`.
+
 ### Файлы диагностики в RAM (`/tmp`)
 
 - `/tmp/warp-healer-status.json` — сводный JSON для LuCI (`state`, `endpoint`, `colo`, `rtt_ms`, `loss_pct`, `speed_kbps`, `speed_age_s`, `persisted`, `switches_24h`, `last_switch_ts`, `last_switch_reason`, `pool`, `probes`).

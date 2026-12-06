@@ -34,7 +34,20 @@ bad_name ".."
 
 T=/tmp/warp-healer-test.$$
 mkdir -p "$T"
-trap 'rm -rf "$T"' EXIT
+_GLOCK=/tmp/warp-healer-test-global.lock
+_g_locked=0
+_g_lock() {
+	while ! mkdir "$_GLOCK" 2>/dev/null; do
+		[ -n "$(find "$_GLOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rm -rf "$_GLOCK" 2>/dev/null || true
+		sleep 0.05 2>/dev/null || sleep 1
+	done
+	_g_locked=1
+}
+_g_unlock() {
+	[ "${_g_locked:-0}" -eq 1 ] && rmdir "$_GLOCK" 2>/dev/null || true
+	_g_locked=0
+}
+trap '_g_unlock; rm -rf "$T"' EXIT
 
 # --- endpoint validation / endpoint formatting -------------------------------
 load is_valid_ipv6
@@ -90,17 +103,18 @@ load dns_path_id
 load dns_cache_get
 load dns_cache_put
 DNS_TTL_S=60
-DC=/tmp/warp-healer-dns.zzdev
+ZZDEV="zzdev.$$"
+DC=/tmp/warp-healer-dns."$ZZDEV"
 rm -f "$DC"
-dns_cache_put zzdev ntc.party A 1.2.3.4
-[ "$(dns_cache_get zzdev ntc.party A)" = "1.2.3.4" ] || fail "dns cache miss"
-[ -z "$(dns_cache_get zzdev ntc.party AAAA)" ] || fail "dns cache ignores qtype"
-[ -z "$(dns_cache_get zzdev other.party A)" ] || fail "dns cache ignores host"
+dns_cache_put "$ZZDEV" ntc.party A 1.2.3.4
+[ "$(dns_cache_get "$ZZDEV" ntc.party A)" = "1.2.3.4" ] || fail "dns cache miss"
+[ -z "$(dns_cache_get "$ZZDEV" ntc.party AAAA)" ] || fail "dns cache ignores qtype"
+[ -z "$(dns_cache_get "$ZZDEV" other.party A)" ] || fail "dns cache ignores host"
 printf "ntc.party|A|9.9.9.9|1000000000\n" > "$DC"
-dns_cache_get zzdev ntc.party A && fail "expired dns entry used"
-dns_cache_put zzdev other.party A 5.6.7.8
+dns_cache_get "$ZZDEV" ntc.party A && fail "expired dns entry used"
+dns_cache_put "$ZZDEV" other.party A 5.6.7.8
 grep -q 'ntc.party' "$DC" && fail "expired dns entry not pruned"
-[ "$(dns_cache_get zzdev other.party A)" = "5.6.7.8" ] || fail "dns cache store"
+[ "$(dns_cache_get "$ZZDEV" other.party A)" = "5.6.7.8" ] || fail "dns cache store"
 
 # negative marker: an unresolvable host is not asked again for DNS_NEG_TTL_S
 load resolve_all_in_dev
@@ -109,46 +123,46 @@ load dns_mark_resolver_down
 DNS_NEG_TTL_S=10
 DNS_DOWN_TTL_S=15
 printf "dead.example|NEG|-|%s\n" "$(date +%s)" > "$DC"
-out=$(resolve_all_in_dev zzdev dead.example) || true
+out=$(resolve_all_in_dev "$ZZDEV" dead.example) || true
 [ -z "$out" ] || fail "negative cache ignored for dead.example"
 printf "old.example|NEG|-|1000000000\n" > "$DC"
-dns_cache_get zzdev old.example NEG && fail "stale NEG marker honoured"
+dns_cache_get "$ZZDEV" old.example NEG && fail "stale NEG marker honoured"
 
 # NEG_AAAA marker: an IPv4-only domain caches the missing AAAA answer for DNS_NA_TTL_S
 load resolve_qtype_in_dev
 DNS_NA_TTL_S=300
 printf "ipv4only.example|NEG_AAAA|-|%s|\n" "$(date +%s)" > "$DC"
 resolve_doh_in_dev() { fail "resolve_doh_in_dev must not be called when NEG_AAAA is cached"; }
-resolve_qtype_in_dev zzdev ipv4only.example AAAA && fail "expected failure from cached NEG_AAAA"
+resolve_qtype_in_dev "$ZZDEV" ipv4only.example AAAA && fail "expected failure from cached NEG_AAAA"
 unset -f resolve_doh_in_dev
 
 # resolver-down marker: no DNS at all for DNS_DOWN_TTL_S after a connection failure
-dns_mark_resolver_down zzdev
-dns_resolver_down zzdev || fail "resolver-down marker not detected"
-printf "%s\n" "$(( $(date +%s) - 60 ))" > /tmp/warp-healer-dns-down.zzdev
-dns_resolver_down zzdev && fail "stale resolver-down marker honoured"
+dns_mark_resolver_down "$ZZDEV"
+dns_resolver_down "$ZZDEV" || fail "resolver-down marker not detected"
+printf "%s\n" "$(( $(date +%s) - 60 ))" > /tmp/warp-healer-dns-down."$ZZDEV"
+dns_resolver_down "$ZZDEV" && fail "stale resolver-down marker honoured"
 
 # an endpoint switch must drop the markers of the previous dead path, keeping positive answers
 load dns_reset_dev
 printf "host.a|A|1.2.3.4|%s\nhost.b|NEG|-|%s\n" "$(date +%s)" "$(date +%s)" > "$DC"
-dns_mark_resolver_down zzdev
+dns_mark_resolver_down "$ZZDEV"
 # load() defines it at runtime; the only static definition is the stub far below
 # shellcheck disable=SC2218
-dns_reset_dev zzdev
-[ -f /tmp/warp-healer-dns-down.zzdev ] && fail "dns-down marker survived the endpoint switch"
+dns_reset_dev "$ZZDEV"
+[ -f /tmp/warp-healer-dns-down."$ZZDEV" ] && fail "dns-down marker survived the endpoint switch"
 grep -q 'host.b' "$DC" && fail "NEG row survived the endpoint switch"
-[ "$(dns_cache_get zzdev host.a A)" = "1.2.3.4" ] || fail "positive dns answer lost on reset"
+[ "$(dns_cache_get "$ZZDEV" host.a A)" = "1.2.3.4" ] || fail "positive dns answer lost on reset"
 
 # markers are also bound to the endpoint that produced them, so a forgotten reset cannot block
 printf "pathed.host|NEG|-|%s|8.8.8.8:1\n" "$(date +%s)" > "$DC"
-dns_cache_get zzdev pathed.host NEG && fail "NEG from another path accepted"
+dns_cache_get "$ZZDEV" pathed.host NEG && fail "NEG from another path accepted"
 printf "samepath.host|NEG|-|%s|\n" "$(date +%s)" > "$DC"
-dns_cache_get zzdev samepath.host NEG >/dev/null || fail "NEG for the current path rejected"
-printf "%s|9.9.9.9:1\n" "$(date +%s)" > /tmp/warp-healer-dns-down.zzdev
-dns_resolver_down zzdev && fail "dns-down marker from another path accepted"
-printf "%s|\n" "$(date +%s)" > /tmp/warp-healer-dns-down.zzdev
-dns_resolver_down zzdev || fail "dns-down marker for the current path rejected"
-rm -f /tmp/warp-healer-dns-down.zzdev "$DC"
+dns_cache_get "$ZZDEV" samepath.host NEG >/dev/null || fail "NEG for the current path rejected"
+printf "%s|9.9.9.9:1\n" "$(date +%s)" > /tmp/warp-healer-dns-down."$ZZDEV"
+dns_resolver_down "$ZZDEV" && fail "dns-down marker from another path accepted"
+printf "%s|\n" "$(date +%s)" > /tmp/warp-healer-dns-down."$ZZDEV"
+dns_resolver_down "$ZZDEV" || fail "dns-down marker for the current path rejected"
+rm -f /tmp/warp-healer-dns-down."$ZZDEV" "$DC"
 
 # --- JSON escaping -----------------------------------------------------------
 load json_esc
@@ -264,17 +278,18 @@ check_iface_strict wan6 sec all 1 0 || fail "check_iface_strict failed on the li
 load get_cached_speed_for_iface
 load get_speed_age_for_iface
 
-SF=/tmp/warp-healer-speed.zztest
+ZZTEST="zztest.$$"
+SF=/tmp/warp-healer-speed."$ZZTEST"
 rm -f "$SF"
 printf "%s|%s|%s\n" "8.47.69.40:4500" "12345" "$(( $(date +%s) - 42 ))" > "$SF"
-[ "$(get_cached_speed_for_iface zztest "8.47.69.40:4500")" = "12345" ] || fail "cached speed not read back"
-[ -z "$(get_cached_speed_for_iface zztest "1.1.1.1:1")" ] || fail "cached speed is not endpoint-keyed"
-age=$(get_speed_age_for_iface zztest "8.47.69.40:4500")
+[ "$(get_cached_speed_for_iface "$ZZTEST" "8.47.69.40:4500")" = "12345" ] || fail "cached speed not read back"
+[ -z "$(get_cached_speed_for_iface "$ZZTEST" "1.1.1.1:1")" ] || fail "cached speed is not endpoint-keyed"
+age=$(get_speed_age_for_iface "$ZZTEST" "8.47.69.40:4500")
 [ -n "$age" ] && [ "$age" -ge 40 ] && [ "$age" -le 60 ] || fail "unexpected speed age: $age"
-[ -z "$(get_speed_age_for_iface zztest "1.1.1.1:1")" ] || fail "speed age is not endpoint-keyed"
+[ -z "$(get_speed_age_for_iface "$ZZTEST" "1.1.1.1:1")" ] || fail "speed age is not endpoint-keyed"
 printf "%s|%s\n" "8.47.69.40:4500" "12345" > "$SF"
-[ "$(get_cached_speed_for_iface zztest "8.47.69.40:4500")" = "12345" ] || fail "legacy 2-field speed cache broke"
-[ -z "$(get_speed_age_for_iface zztest "8.47.69.40:4500")" ] || fail "legacy cache must have no age"
+[ "$(get_cached_speed_for_iface "$ZZTEST" "8.47.69.40:4500")" = "12345" ] || fail "legacy 2-field speed cache broke"
+[ -z "$(get_speed_age_for_iface "$ZZTEST" "8.47.69.40:4500")" ] || fail "legacy cache must have no age"
 rm -f "$SF"
 
 # --- endpoint switch: never ifdown/ifup (nor write UCI) over the user's pending changes ---
@@ -395,7 +410,7 @@ load damped_file_for
 load damp_endpoint
 load endpoint_is_damped
 
-DX=zzdamp
+DX="zzdamp.$$"
 rm -f "$(damped_file_for $DX)"
 endpoint_is_damped $DX "1.1.1.1:443" && fail "unknown endpoint reported as damped"
 damp_endpoint $DX "1.1.1.1:443"
@@ -416,7 +431,7 @@ load record_switch
 load switch_stats_summary
 load switch_stats_file_for
 
-SWX=zzsw
+SWX="zzsw.$$"
 SWF=$(switch_stats_file_for $SWX)
 rm -f "$SWF"
 record_switch $SWX endpoint ""
@@ -456,12 +471,14 @@ WATCHDOG_PID=""
 _PENDING_IFUP=""
 LOG_FILE="$T/zz.log"
 STATUS_FILE="$T/zz.json"
-PSKX=/tmp/warp-healer-psk.zztest
+PSKX=/tmp/warp-healer-psk."$ZZTEST"
+_g_lock
 : > "$PSKX"
 set -f
 cleanup_all
 set +f
-[ -e "$PSKX" ] && { rm -f "$PSKX"; fail "cleanup_all left a PSK file behind under set -f"; }
+[ -e "$PSKX" ] && { rm -f "$PSKX"; _g_unlock; fail "cleanup_all left a PSK file behind under set -f"; }
+_g_unlock
 set -f
 
 # --- the AWG sweep must escalate when nothing handshakes, not only when the tunnel is dead ---
@@ -511,12 +528,13 @@ endpoint_is_damped() { return 1; }
 cleanup_probe_iface() { :; }
 awg() { return 0; }
 record_probe_result() { :; }
-TBF=/tmp/warp-healer-target-budget-zztarget
+ZZTGT="zztarget.$$"
+TBF=/tmp/warp-healer-target-budget-"$ZZTGT"
 _BUDGET_WAS="$TBF"
 probe_endpoint_handshake() { return 1; }
 rm -f "$TBF"
 _TARGET_NO_HS=0
-target_recovery zztarget zzsect all disabled "" zzwg primary awg "9.9.9.9:443" && fail "target_recovery with no handshake reported success"
+target_recovery "$ZZTGT" zzsect all disabled "" zzwg primary awg "9.9.9.9:443" && fail "target_recovery with no handshake reported success"
 [ "$_TARGET_NO_HS" -eq 1 ] || fail "target_recovery did not record the zero-handshake evidence"
 probe_endpoint_handshake() { return 0; }
 get_trace_colo() { echo HEL; }
@@ -526,7 +544,7 @@ check_iface_strict() { return 1; }
 rm -f "$TBF"
 _TARGET_NO_HS=0
 _TARGET_NO_WORK=0
-target_recovery zztarget zzsect all disabled "" zzwg primary awg "9.9.9.9:443" && fail "target_recovery with failing checks reported success"
+target_recovery "$ZZTGT" zzsect all disabled "" zzwg primary awg "9.9.9.9:443" && fail "target_recovery with failing checks reported success"
 [ "$_TARGET_NO_HS" -eq 0 ] || fail "target_recovery flagged a profile problem although endpoints handshook"
 [ "$_TARGET_NO_WORK" -eq 1 ] || fail "target_recovery did not record that no endpoint passed the checks"
 rm -f "$TBF"
@@ -569,7 +587,8 @@ load soft_wait_window
 [ "$(soft_wait_window 120)" = "55" ] || fail "120 s into the session: wrong wait window"
 soft_wait_window 121 && fail "a session past 120 s must not be polished"
 
-if [ -d /sys/class/net/lo ]; then
+if [ -d /proc ] && [ -d /sys/class/net/lo ]; then
+	_g_lock
 	load _save_awg_uci_state
 	load apply_awg_params_soft
 	load format_awg_desc
@@ -610,6 +629,7 @@ if [ -d /sys/class/net/lo ]; then
 	apply_awg_params_soft lo dummy 4 40 70 "<b 0x04>" "" "" "" "" 0 && fail "soft apply succeeded although awg set failed"
 	[ ! -f /tmp/warp-healer-soft-pending.lo ] || { rm -f /tmp/warp-healer-soft-pending.lo; fail "failed soft apply left pending file behind"; }
 	rm -f "$T/applied" "$T/hs" "$T/sets"
+	_g_unlock
 else
 	echo "WARN: /sys/class/net is missing, the soft-apply checks were skipped" >&2
 fi
@@ -621,16 +641,17 @@ load enqueue_drop_endpoint
 load drain_drop_queue
 LOCK_DIR="$T/droplock"
 DRY_RUN=0
+ZZQ="zzq.$$"
 cache_tmp_file_for() { echo "$T/drop.pool.$1"; }
-printf '%s\n' '1.1.1.1:2408|HEL|10|0|0' '2.2.2.2:500|ARN|20|0|0' '3.3.3.3:4500|FRA|30|0|0' > "$T/drop.pool.zzq"
-rm -f /tmp/warp-healer-drop-queue.zzq*
-enqueue_drop_endpoint zzq "1.1.1.1:2408" || fail "enqueue_drop_endpoint failed for first endpoint"
-enqueue_drop_endpoint zzq "3.3.3.3:4500" || fail "enqueue_drop_endpoint failed for second endpoint"
-[ "$(wc -l < /tmp/warp-healer-drop-queue.zzq | tr -d ' ')" = "2" ] || fail "drop queue lost an entry"
-drain_drop_queue zzq || fail "drain_drop_queue failed"
-[ ! -f /tmp/warp-healer-drop-queue.zzq ] || fail "drain_drop_queue left queue file behind"
-[ "$(wc -l < "$T/drop.pool.zzq" | tr -d ' ')" = "1" ] || fail "drop queue did not prune both endpoints"
-[ "$(cut -d'|' -f1 "$T/drop.pool.zzq")" = "2.2.2.2:500" ] || fail "drop queue removed wrong endpoint"
+printf '%s\n' '1.1.1.1:2408|HEL|10|0|0' '2.2.2.2:500|ARN|20|0|0' '3.3.3.3:4500|FRA|30|0|0' > "$T/drop.pool.$ZZQ"
+rm -f /tmp/warp-healer-drop-queue."$ZZQ"*
+enqueue_drop_endpoint "$ZZQ" "1.1.1.1:2408" || fail "enqueue_drop_endpoint failed for first endpoint"
+enqueue_drop_endpoint "$ZZQ" "3.3.3.3:4500" || fail "enqueue_drop_endpoint failed for second endpoint"
+[ "$(wc -l < /tmp/warp-healer-drop-queue."$ZZQ" | tr -d ' ')" = "2" ] || fail "drop queue lost an entry"
+drain_drop_queue "$ZZQ" || fail "drain_drop_queue failed"
+[ ! -f /tmp/warp-healer-drop-queue."$ZZQ" ] || fail "drain_drop_queue left queue file behind"
+[ "$(wc -l < "$T/drop.pool.$ZZQ" | tr -d ' ')" = "1" ] || fail "drop queue did not prune both endpoints"
+[ "$(cut -d'|' -f1 "$T/drop.pool.$ZZQ")" = "2.2.2.2:500" ] || fail "drop queue removed wrong endpoint"
 
 load read_reg_cooldown
 load record_reg_failure
@@ -660,40 +681,42 @@ _SPEED_MIN_OVERRIDE=""
 log_warp_healer() { :; }
 get_cached_speed_for_iface() { printf "%s" "${_MOCK_SPD:-}"; }
 get_speed_age_for_iface() { printf "%s" "${_MOCK_AGE:-}"; }
-rm -f /tmp/warp-healer-speedbase.zzs /tmp/warp-healer-speedcheck.zzs
+ZZS="zzs.$$"
+ZZS2="zzs2.$$"
+rm -f /tmp/warp-healer-speedbase."$ZZS" /tmp/warp-healer-speedcheck."$ZZS"
 _MOCK_SPD=""; _MOCK_AGE=""
-should_run_periodic_speed zzs 1.1.1.1:443 0 || fail "missing cached/check speed must trigger measurement"
-speed_check_mark zzs 1.1.1.1:443
-should_run_periodic_speed zzs 1.1.1.1:443 0 && fail "fresh speedcheck marker must skip extra download"
-should_run_periodic_speed zzs 2.2.2.2:443 0 || fail "switched endpoint must trigger speed measurement"
-printf "1.1.1.1:443|%s\n" "$(( $(date +%s) - 905 ))" > /tmp/warp-healer-speedcheck.zzs
-should_run_periodic_speed zzs 1.1.1.1:443 0 || fail "expired speedcheck marker must trigger periodic check"
-printf "1.1.1.1:443|%s\n" "$(date +%s)" > /tmp/warp-healer-speedcheck.zzs
-should_run_periodic_speed zzs 1.1.1.1:443 1 || fail "manual trigger must always check speed"
+should_run_periodic_speed "$ZZS" 1.1.1.1:443 0 || fail "missing cached/check speed must trigger measurement"
+speed_check_mark "$ZZS" 1.1.1.1:443
+should_run_periodic_speed "$ZZS" 1.1.1.1:443 0 && fail "fresh speedcheck marker must skip extra download"
+should_run_periodic_speed "$ZZS" 2.2.2.2:443 0 || fail "switched endpoint must trigger speed measurement"
+printf "1.1.1.1:443|%s\n" "$(( $(date +%s) - 905 ))" > /tmp/warp-healer-speedcheck."$ZZS"
+should_run_periodic_speed "$ZZS" 1.1.1.1:443 0 || fail "expired speedcheck marker must trigger periodic check"
+printf "1.1.1.1:443|%s\n" "$(date +%s)" > /tmp/warp-healer-speedcheck."$ZZS"
+should_run_periodic_speed "$ZZS" 1.1.1.1:443 1 || fail "manual trigger must always check speed"
 
 # Hybrid floor: fast link gets min(baseline/5, 2000), slow link keeps min_speed_kbps
-speed_baseline_update zzs 1.1.1.1:443 50000
-[ "$(speed_baseline_get zzs 1.1.1.1:443)" = "50000" ] || fail "initial baseline wrong"
-speed_baseline_update zzs 1.1.1.1:443 10000
-[ "$(speed_baseline_get zzs 1.1.1.1:443)" = "40000" ] || fail "EWMA baseline smoothing wrong: $(speed_baseline_get zzs 1.1.1.1:443)"
-[ "$(speed_floor_for_check zzs 1.1.1.1:443 1)" = "2000" ] || fail "fast link hybrid floor should cap at 2000 kbps"
-[ "$(speed_floor_for_check zzs 1.1.1.1:443 0)" = "500" ] || fail "probe floor should stay at min_speed_kbps"
-speed_baseline_update zzs2 9.9.9.9:443 3000
-[ "$(speed_floor_for_check zzs2 9.9.9.9:443 1)" = "600" ] || fail "3 Mbps link floor should be 600 kbps (20%)"
-rm -f /tmp/warp-healer-speedbase.zzs2
+speed_baseline_update "$ZZS" 1.1.1.1:443 50000
+[ "$(speed_baseline_get "$ZZS" 1.1.1.1:443)" = "50000" ] || fail "initial baseline wrong"
+speed_baseline_update "$ZZS" 1.1.1.1:443 10000
+[ "$(speed_baseline_get "$ZZS" 1.1.1.1:443)" = "40000" ] || fail "EWMA baseline smoothing wrong: $(speed_baseline_get "$ZZS" 1.1.1.1:443)"
+[ "$(speed_floor_for_check "$ZZS" 1.1.1.1:443 1)" = "2000" ] || fail "fast link hybrid floor should cap at 2000 kbps"
+[ "$(speed_floor_for_check "$ZZS" 1.1.1.1:443 0)" = "500" ] || fail "probe floor should stay at min_speed_kbps"
+speed_baseline_update "$ZZS2" 9.9.9.9:443 3000
+[ "$(speed_floor_for_check "$ZZS2" 9.9.9.9:443 1)" = "600" ] || fail "3 Mbps link floor should be 600 kbps (20%)"
+rm -f /tmp/warp-healer-speedbase."$ZZS2"
 
 # Busy tunnel bypasses 1 MB probe; collapsed idle tunnel fails hybrid check
 _SC_CALLS=0
 speed_kbps_dev() { _SC_CALLS=$((_SC_CALLS + 1)); echo "$_MOCK_DL"; }
 iface_live_rx_kbps() { echo "$_MOCK_RX"; }
 _MOCK_RX=2500; _MOCK_DL=100; _LAST_SPEED_KBPS=""
-speed_test_dev zzdev zzs 1.1.1.1:443 1 || fail "active live traffic >= 2000 kbps must pass without probe"
+speed_test_dev "$ZZDEV" "$ZZS" 1.1.1.1:443 1 || fail "active live traffic >= 2000 kbps must pass without probe"
 [ "$_SC_CALLS" -eq 0 ] || fail "live traffic bypass still ran speed_kbps_dev"
 _MOCK_RX=10; _MOCK_DL=900; _LAST_SPEED_KBPS=""
-speed_test_dev zzdev zzs 1.1.1.1:443 1 && fail "collapsed 900 kbps (<2000 on 40 Mbps baseline) should fail"
+speed_test_dev "$ZZDEV" "$ZZS" 1.1.1.1:443 1 && fail "collapsed 900 kbps (<2000 on 40 Mbps baseline) should fail"
 _MOCK_RX=10; _MOCK_DL=3500; _LAST_SPEED_KBPS=""
-speed_test_dev zzdev zzs 1.1.1.1:443 1 || fail "3500 kbps (>= 2000) should pass without flapping"
-rm -f /tmp/warp-healer-speedbase.zzs /tmp/warp-healer-speedcheck.zzs
+speed_test_dev "$ZZDEV" "$ZZS" 1.1.1.1:443 1 || fail "3500 kbps (>= 2000) should pass without flapping"
+rm -f /tmp/warp-healer-speedbase."$ZZS" /tmp/warp-healer-speedcheck."$ZZS"
 
 # --- version sync & GitHub latest tag parsing ------------------------------------------------
 MAKEFILE_PATH="$(dirname "$0")/../Makefile"
@@ -759,12 +782,14 @@ uci() {
 	esac
 }
 _POLISH_ONLY=1
+_g_lock
 RC=0
 run_awg_autotune zz zzsect all primary disabled "" zzwg 1 "9.9.9.9:443" || RC=$?
-[ "$RC" -eq 1 ] || fail "polish with a different draft returned $RC instead of 1"
-[ "$APPLY_CALLS" -eq 0 ] || fail "polish rekeyed the tunnel with a different profile"
+[ "$RC" -eq 1 ] || { _g_unlock; fail "polish with a different draft returned $RC instead of 1"; }
+[ "$APPLY_CALLS" -eq 0 ] || { _g_unlock; fail "polish rekeyed the tunnel with a different profile"; }
 _POLISH_ONLY=0
 rm -f /tmp/warp-healer-awg-cands "$T/hist"
+_g_unlock
 
 # --- the probe config cache must not freeze an empty profile --------------------------------
 load _load_probe_static
@@ -1095,18 +1120,19 @@ fi
 load switch_stats_file_for
 load count_auto_switches_hour
 load hourly_switch_limit_reached
-SWF=$(switch_stats_file_for zzhcap)
+ZZHC="zzhcap.$$"
+SWF=$(switch_stats_file_for "$ZZHC")
 rm -f "$SWF"
 NOW_S=$(date +%s)
 printf "%s|search|1.1.1.1:2408\n%s|force-switch|1.1.1.2:2408\n%s|fallback|1.1.1.3:2408\n%s|search|1.1.1.4:2408\n%s|target|1.1.1.5:2408\n" \
 	"$((NOW_S - 4000))" "$((NOW_S - 100))" "$((NOW_S - 200))" "$((NOW_S - 300))" "$((NOW_S - 50))" > "$SWF"
-[ "$(count_auto_switches_hour zzhcap)" = "3" ] || fail "expected 3 auto switches in last hour, got $(count_auto_switches_hour zzhcap)"
+[ "$(count_auto_switches_hour "$ZZHC")" = "3" ] || fail "expected 3 auto switches in last hour, got $(count_auto_switches_hour "$ZZHC")"
 MAX_SWITCHES_HOUR=3
-hourly_switch_limit_reached zzhcap || fail "hourly_switch_limit_reached should trigger at 3/3"
+hourly_switch_limit_reached "$ZZHC" || fail "hourly_switch_limit_reached should trigger at 3/3"
 MAX_SWITCHES_HOUR=4
-hourly_switch_limit_reached zzhcap && fail "hourly_switch_limit_reached should not trigger at 3/4"
+hourly_switch_limit_reached "$ZZHC" && fail "hourly_switch_limit_reached should not trigger at 3/4"
 MAX_SWITCHES_HOUR=0
-hourly_switch_limit_reached zzhcap && fail "hourly_switch_limit_reached must disable at 0"
+hourly_switch_limit_reached "$ZZHC" && fail "hourly_switch_limit_reached must disable at 0"
 rm -f "$SWF"
 
 load manual_grace_file_for
@@ -1115,11 +1141,12 @@ load manual_grace_remaining
 load clear_manual_grace
 DRY_RUN=0
 MANUAL_GRACE_S=600
-mark_manual_grace zzmgr
-rem_mg=$(manual_grace_remaining zzmgr) || fail "expected active manual grace"
+ZZMG="zzmgr.$$"
+mark_manual_grace "$ZZMG"
+rem_mg=$(manual_grace_remaining "$ZZMG") || fail "expected active manual grace"
 [ "$rem_mg" -gt 550 ] || fail "expected ~600s remaining grace, got $rem_mg"
-clear_manual_grace zzmgr
-manual_grace_remaining zzmgr >/dev/null && fail "clear_manual_grace did not clear"
+clear_manual_grace "$ZZMG"
+manual_grace_remaining "$ZZMG" >/dev/null && fail "clear_manual_grace did not clear"
 
 load _ping_burst_parse
 PING_BIN="mock_ping"
@@ -1209,6 +1236,7 @@ unset -f curl _tcp_has_ucode resolve_targets_for_url log_warp_healer dns_forget_
 
 load revert_soft_pendings
 if [ -d /sys/class/net/lo ]; then
+	_g_lock
 	_RST_CALLED=""
 	get_wg_tool() { printf "awg"; }
 	awg_supports_padding() { return 0; }
@@ -1218,19 +1246,22 @@ if [ -d /sys/class/net/lo ]; then
 	revert_soft_pendings
 	case "$_RST_CALLED" in
 		*"set lo "*content-padding-addition\ 16-128*"random-trailers on"*) ;;
-		*) fail "revert_soft_pendings failed 10-field parse: $_RST_CALLED" ;;
+		*) _g_unlock; fail "revert_soft_pendings failed 10-field parse: $_RST_CALLED" ;;
 	esac
-	[ ! -f /tmp/warp-healer-soft-pending.lo ] || fail "revert_soft_pendings did not remove marker"
+	[ ! -f /tmp/warp-healer-soft-pending.lo ] || { _g_unlock; fail "revert_soft_pendings did not remove marker"; }
+	_g_unlock
 	unset -f get_wg_tool awg_supports_padding log_warp_healer awg
 fi
 
 load has_pending_action_flags
+_g_lock
 rm -f /tmp/warp-healer-trigger.zzact /tmp/warp-healer-drop-queue.zzact
 : > /tmp/warp-healer-drop-queue.zzact
-has_pending_action_flags && fail "drop-queue must not trigger has_pending_action_flags"
+has_pending_action_flags && { _g_unlock; fail "drop-queue must not trigger has_pending_action_flags"; }
 : > /tmp/warp-healer-trigger.zzact
-has_pending_action_flags || fail "has_pending_action_flags missed trigger flag"
-case "$-" in *f*) ;; *) fail "has_pending_action_flags cleared set -f" ;; esac
+has_pending_action_flags || { _g_unlock; fail "has_pending_action_flags missed trigger flag"; }
+case "$-" in *f*) ;; *) _g_unlock; fail "has_pending_action_flags cleared set -f" ;; esac
 rm -f /tmp/warp-healer-trigger.zzact /tmp/warp-healer-drop-queue.zzact
+_g_unlock
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"
