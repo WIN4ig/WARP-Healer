@@ -207,7 +207,7 @@ warp-healer --clear-log                      # Очистка журнала /tm
 
 ### Файлы диагностики в RAM (`/tmp`)
 
-- `/tmp/warp-healer-status.json` — сводный JSON для LuCI (`state`, `endpoint`, `colo`, `rtt_ms`, `loss_pct`, `speed_kbps`, `speed_age_s`, `persisted`, `switches_24h`, `last_switch_ts`, `last_switch_reason`, `pool`, `probes`).
+- `/tmp/warp-healer-status.json` — сводный JSON для LuCI (`state`, `endpoint`, `colo`, `rtt_ms`, `loss_pct`, `speed_kbps`, `speed_age_s`, `switches_24h`, `last_switch_ts`, `last_switch_reason`, `pool`, `probes`).
 - `/tmp/warp-healer-log.txt` — кольцевой журнал событий демона (авторотация до 500 строк).
 - `/tmp/warp-healer-good.<iface>` — RAM-пул проверенных endpoint'ов (до 8 записей, сортировка по потерям и RTT).
 

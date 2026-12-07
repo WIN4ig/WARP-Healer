@@ -169,6 +169,27 @@ load json_esc
 
 [ "$(json_esc 'a"b\c')" = 'a\"b\\c' ] || fail "json_esc quote/backslash"
 [ "$(json_esc "$(printf 'a\tb')")" = "a b" ] || fail "json_esc tab"
+# Fast-path equivalence against full tr|tr|sed across safe, control, UTF-8, and metachar inputs
+_je_legacy() {
+	printf "%s" "$1" | tr -d '\000-\010\013-\037\177' | tr '\t\r\n' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+for _je_s in \
+	"" \
+	"awg10" \
+	"162.159.192.10:2408" \
+	"Jc=6 J=40-120 I1=28b" \
+	"Best partial match active (5/8 checks)" \
+	"a\"b\"c" \
+	"a\\b\\\\c" \
+	"$(printf 'line1\nline2\r\t\001\177end')" \
+	"$(printf '\033[31mred\033[0m')" \
+	"Привет мир" \
+	'$(id)' \
+	"a&b;c<d>e'f\`g"
+do
+	[ "$(json_esc "$_je_s")" = "$(_je_legacy "$_je_s")" ] || fail "json_esc mismatch on: $_je_s"
+done
+unset -f _je_legacy
 
 json_valid() {
 	if command -v jsonfilter >/dev/null 2>&1; then
@@ -471,6 +492,7 @@ printf "%s|endpoint\n" "$(date +%s)" > "$SWF"
 rm -f "$SWF"
 
 # --- cleanup: a leftover PSK file must go even though the daemon runs with set -f -----------
+load _rm_f
 load stop_watchdog
 load revert_soft_pendings
 load cleanup_all
@@ -761,6 +783,8 @@ printf "1700000000|1.0.9\n" > "$UPDATE_CACHE_FILE"
 rm -f "$UPDATE_CACHE_FILE"
 
 # --- polish mode: a different draft profile must not rekey the healthy tunnel --------------
+load _gen_dyn_i1_mask
+load _gen_awg_tier_tuple
 load run_awg_autotune
 load format_awg_desc
 load format_awg_tuple
@@ -1361,6 +1385,10 @@ _g_unlock
 
 # --- process_section stubbed integration flows -------------------------------
 load is_safe_name
+load _setup_search_probe
+load _apply_and_verify_candidate
+load _fb_pool_add
+load _select_best_of_worst
 load process_section
 
 _g_lock
@@ -1582,7 +1610,7 @@ unset -f _ps_cleanup_files _ps_reset_state stop_watchdog start_watchdog config_g
 	refresh_status_pool_json clear_manual_grace should_run_periodic_speed ping_metrics_dev \
 	get_cached_speed_for_iface speed_or_cached speed_floor_for_check log_warp_healer node_status \
 	normalize_nodes save_good_endpoint mark_verified write_status sleep_interruptible restore_verified \
-	target_recovery cleanup_probe_iface setup_probe_iface check_iface_strict get_trace_colo \
+	target_recovery cleanup_probe_iface setup_probe_iface _setup_search_probe _apply_and_verify_candidate _fb_pool_add _select_best_of_worst check_iface_strict get_trace_colo \
 	try_rebind_udp_port hourly_switch_limit_reached manual_grace_remaining _collect_node normalize_nodes
 _g_unlock
 
@@ -1901,7 +1929,7 @@ run_awg_autotune zz10 zzsect all disabled "" zzwg 0 "" && { _g_unlock; fail "exp
 [ -s "$_AWG1_SEEN" ] || { _g_unlock; fail "AWG 1.0 autotune generated no candidates"; }
 awk -F'|' '$4 != "" || $5 != "0" || $6 != "" { exit 1 }' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 1.0 autotune leaked I1/RT/Pad: $(cat "$_AWG1_SEEN")"; }
 
-# Autotune on AWG 3.1 must test WARP-compatible Padding (16-128) and keep random-trailers off
+# Autotune on AWG 3.1 must test dynamically generated Padding ranges and keep random-trailers off
 _reset_awg_caps
 awg() {
 	if [ "${2:-}" = "--help" ]; then
@@ -1913,8 +1941,8 @@ awg() {
 run_awg_autotune zz31 zzsect all disabled "" zzwg 0 "" && { _g_unlock; fail "expected autotune failure on AWG 3.1"; }
 [ -s "$_AWG1_SEEN" ] || { _g_unlock; fail "AWG 3.1 autotune generated no candidates"; }
 awk -F'|' '$5 != "0" { exit 1 }' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune enabled random-trailers against WARP: $(cat "$_AWG1_SEEN")"; }
-grep -q '|16-128$' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune dropped Pad=16-128 candidates"; }
-[ "$(grep -c '|16-128$' "$_AWG1_SEEN")" -ge 2 ] || { _g_unlock; fail "AWG 3.1 autotune should test multiple Pad candidates"; }
+grep -Eq '\|[0-9]+-[0-9]+$' "$_AWG1_SEEN" || { _g_unlock; fail "AWG 3.1 autotune dropped generated Pad candidates: $(cat "$_AWG1_SEEN")"; }
+[ "$(grep -Ec '\|[0-9]+-[0-9]+$' "$_AWG1_SEEN")" -ge 2 ] || { _g_unlock; fail "AWG 3.1 autotune should test multiple Pad candidates: $(cat "$_AWG1_SEEN")"; }
 
 # Stage 2 must preserve Pad=10-20 instead of deleting content-padding-addition
 load eval_awg_profile
@@ -2309,5 +2337,466 @@ UBEOF
 	fi
 	fi
 fi
+
+# --- dynamic AWG generation, escalated search probe, and smart switch-node ----
+load _gen_dyn_i1_mask
+load _gen_awg_tier_tuple
+load _setup_search_probe
+load _apply_and_verify_candidate
+load _fb_pool_add
+load _select_best_of_worst
+load eval_partial_checks_dev
+load _eval_check_item
+load parse_awg_tuple
+load format_awg_tuple
+load format_awg_desc
+load rand_u32
+load rand_hex_bytes
+load pick_word
+load nth_word
+load shuffle_words
+load split_endpoint
+load format_endpoint
+load awg_sweep_needed
+load run_awg_autotune
+load process_section
+_RAND_SEQ=0
+I1_HOSTS="www.apple.com"
+PRIMARY_PORTS="2408 500 1701 4500"
+EXTENDED_PORTS="854 859"
+DEFAULT_WARP_SUBNETS="8.6.112 162.159.195 162.159.198"
+WARP_SUBNETS="$DEFAULT_WARP_SUBNETS"
+PROBE_IFACE="wh_probe"
+awg_supports_i_tags() { return 0; }
+awg_supports_padding() { return 1; }
+awg_supports_random_trailers() { return 0; }
+gen_i1_dns() { return 1; }
+gen_i1_stun() { printf '<b 0x000100182112a442><r 12>'; }
+gen_i1_sip() { return 1; }
+gen_i1_quic() { return 1; }
+
+for _tier in light medium heavy max; do
+	_gt=$(_gen_awg_tier_tuple "$_tier" 1 1 "" 0 1)
+	parse_awg_tuple "$_gt" || fail "generated $_tier tuple invalid: $_gt"
+	[ "$_T_RT" = "0" ] || fail "generated $_tier tuple enabled RT=1: $_gt"
+	[ -n "$_T_I1" ] || fail "generated $_tier tuple missing I1: $_gt"
+	[ "$_T_JMIN" -le "$_T_JMAX" ] && [ "$_T_JMAX" -le 1280 ] || fail "generated $_tier bounds wrong: $_gt"
+done
+_gt_max=$(_gen_awg_tier_tuple "max" 1 0 "" 0 0)
+parse_awg_tuple "$_gt_max" || fail "max tuple invalid: $_gt_max"
+[ "$_T_JC" -ge 10 ] && [ "$_T_JMIN" -ge 260 ] || fail "max tier not aggressive enough: $_gt_max"
+
+# Search probe uses override+heavy when autotune!=0 (even if live had tiny params) and from_uci when autotune=0
+_SSP_MODES=""
+_SSP_TIERS=""
+setup_probe_iface() { _SSP_MODES="$_SSP_MODES $2"; _SSP_TIERS="$_SSP_TIERS ${_OVR_JC:-none}"; return 0; }
+log_warp_healer() { :; }
+_OVR_JC=""
+_setup_search_probe "zzssp" "amneziawg" "2" "heavy" || fail "_setup_search_probe escalated failed"
+[ "$_SEARCH_ESC_USED" -eq 1 ] || fail "_setup_search_probe did not mark escalated"
+case "$_SSP_MODES" in *" override"*) ;; *) fail "_setup_search_probe did not use override mode: $_SSP_MODES" ;; esac
+[ "${_OVR_JC:-0}" -ge 8 ] && [ "${_OVR_JMIN:-0}" -ge 200 ] || fail "_setup_search_probe did not generate heavy Jc/Jmin: $_OVR_JC/$_OVR_JMIN"
+_setup_search_probe "zzssp" "amneziawg" "0" "heavy" || fail "_setup_search_probe autotune=0 failed"
+[ "$_SEARCH_ESC_USED" -eq 0 ] || fail "_setup_search_probe escalated when awg_autotune=0"
+case "$_SSP_MODES" in *" from_uci"*) ;; *) fail "_setup_search_probe did not use from_uci when autotune=0: $_SSP_MODES" ;; esac
+
+# _apply_and_verify_candidate tries escalated AWG only when live transport failed (no trace)
+_AVC_AWG_APPLIED=0
+_AVC_HIST=""
+resolve_dev() { echo "$1"; }
+apply_endpoint_runtime() { return 0; }
+backup_initial_awg_once() { :; }
+save_awg_history() { _AVC_HIST="$2"; }
+apply_awg_params() { _AVC_AWG_APPLIED=$((_AVC_AWG_APPLIED + 1)); return 0; }
+_SEARCH_ESC_USED=1
+_SEARCH_ESC_TUPLE="8|200|600|<b 0x000100182112a442><r 24>|||||0"
+_AVC_CALL=0
+verify_live_after_switch() { _AVC_CALL=$((_AVC_CALL + 1)); [ "$_AVC_CALL" -ge 2 ]; }
+get_trace_colo() { return 1; }
+_apply_and_verify_candidate "zzavc" "zzavc" "cfg0" "all" "exclude" "DME" "8.6.112.1" "2408" || fail "_apply_and_verify_candidate failed escalated recovery"
+[ "$_AVC_AWG_APPLIED" -eq 1 ] && [ "$_AVC_HIST" = "$_SEARCH_ESC_TUPLE" ] || fail "_apply_and_verify_candidate did not apply/save escalated AWG"
+
+# When live trace works (tunnel up, only check failed), do not apply escalated AWG
+_AVC_AWG_APPLIED=0
+verify_live_after_switch() { return 1; }
+get_trace_colo() { echo "HEL"; return 0; }
+if _apply_and_verify_candidate "zzavc" "zzavc" "cfg0" "all" "exclude" "DME" "8.6.112.1" "2408"; then
+	fail "_apply_and_verify_candidate succeeded despite verify failure"
+fi
+[ "$_AVC_AWG_APPLIED" -eq 0 ] || fail "_apply_and_verify_candidate overwrote AWG when live tunnel was already up"
+
+# Stage 1 logging must not leak stale _CHK_LAST_FAIL when handshake fails
+_g_lock
+_S1_LOGS=""
+log_warp_healer() { _S1_LOGS="${_S1_LOGS}
+$1"; }
+init_awg_history() { :; }
+awg_history_file() { echo "$T/s1_hist"; }
+pick_test_endpoints() { echo "9.9.9.9:2408"; }
+setup_probe_iface() { return 0; }
+cleanup_probe_iface() { :; }
+_probe_awg_unsafe_reuse() { return 1; }
+_probe_clear_peer() { :; }
+write_status() { :; }
+uci() { return 1; }
+probe_endpoint_handshake() { return 1; }
+random_warp_ip() { echo "162.159.192.1"; }
+pick_candidate_port() { echo "500"; }
+_CHK_LAST_FAIL="api.telegram.org"
+_POLISH_ONLY=0
+run_awg_autotune zz zzsect all disabled "" zzwg 0 "9.9.9.9:2408" && { _g_unlock; fail "run_awg_autotune with no handshake succeeded"; }
+case "$_S1_LOGS" in
+	*"did not pass strict check on 'api.telegram.org'"*) _g_unlock; fail "Stage 1 leaked stale _CHK_LAST_FAIL: $_S1_LOGS" ;;
+	*"no handshake"*) ;;
+	*) _g_unlock; fail "Stage 1 did not log no handshake: $_S1_LOGS" ;;
+esac
+_g_unlock
+
+# Smart switch-node: skips 5/6 port rotation spam, escalates Round 2 to heavy, stops after Round 2,
+# and avoids false auto_awg_sweep when endpoints handshook (node_reject)
+_g_lock
+_SN_IF="zzsn$$"
+_SN_LOG=""
+_SN_PROBED=""
+_SN_SWEEPS=0
+_SN_TIERS=""
+rm -f "/tmp/warp-healer-force-switch-node.${_SN_IF}" "/tmp/warp-healer-awg-fail-${_SN_IF}" \
+	"/tmp/warp-healer-awg-cooldown-${_SN_IF}" "/tmp/warp-healer-search-backoff-${_SN_IF}" \
+	"/tmp/warp-healer-iface.${_SN_IF}.json" "/tmp/warp-healer-probes.${_SN_IF}" \
+	"/tmp/warp-healer-cache.${_SN_IF}" "/tmp/warp-healer-good.${_SN_IF}"
+: > "/tmp/warp-healer-force-switch-node.${_SN_IF}"
+_PROCESSED_IFACES=""; DRY_RUN=0; STOP_REQ=0; _PASS_NUM=1; _PASS_HAS_ALL_TR=0; _PASS_HAS_ALL_ACT=0
+_PASS_ACTION_LIST=""; IFACE_UP_GRACE_S=0; MAX_SWITCHES_HOUR=3
+config_get() {
+	case "$3" in
+		iface) eval "$1=\"\$_SN_IF\"" ;;
+		node_mode) eval "$1=\"exclude\"" ;;
+		awg_autotune) eval "$1=\"2\"" ;;
+		*) eval "$1=\"\${4:-}\"" ;;
+	esac
+}
+config_list_foreach() { [ "$2" = "nodes" ] && _collect_node "DME"; }
+load _collect_node
+load normalize_nodes
+get_wg_section() { echo "$_SN_IF"; }
+get_wg_proto() { echo "amneziawg"; }
+get_wg_tool() { echo "awg"; }
+resolve_dev() { echo "$_SN_IF"; }
+section_has_checks() { return 0; }
+stop_watchdog() { :; }
+start_watchdog() { :; }
+awg() { printf 'peerX\t162.159.192.10:2408\n'; }
+drain_drop_queue() { :; }
+refresh_status_pool_json() { :; }
+clear_manual_grace() { :; }
+should_run_periodic_speed() { return 1; }
+ping_metrics_dev() { echo "30|0"; }
+get_cached_speed_for_iface() { echo "50000"; }
+speed_or_cached() { echo "50000"; }
+speed_floor_for_check() { echo ""; }
+log_warp_healer() { _SN_LOG="${_SN_LOG}
+$1"; }
+node_status() { [ "$1" != "DME" ] && [ "$1" != "HEL" ]; }
+save_good_endpoint() { :; }
+mark_verified() { :; }
+write_status() { _SN_STATE="$2"; _SN_MSG="$7"; }
+sleep_interruptible() { return 0; }
+restore_verified() { return 1; }
+cleanup_probe_iface() { :; }
+setup_probe_iface() { _SN_TIERS="$_SN_TIERS ${_OVR_JC:-from_uci}"; return 0; }
+init_iface_cache() { :; }
+cache_tmp_file_for() { echo "$T/sn_cache"; }
+reset_probes_log() { :; }
+record_probe_result() { :; }
+_probe_clear_peer() { :; }
+check_iface_strict() { return 1; }
+try_cached_endpoints() { return 1; }
+auto_awg_sweep() { _SN_SWEEPS=$((_SN_SWEEPS + 1)); return 1; }
+# Make get_trace_colo deterministic by tracking last probed IP
+probe_endpoint_handshake() {
+	_SN_LAST_IP="$2"
+	_SN_PROBED="$_SN_PROBED $2:$3"
+	case "$2" in
+		162.159.198.*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+get_trace_colo() {
+	[ "$1" = "$_SN_IF" ] && { echo "HEL"; return 0; }
+	case "$_SN_LAST_IP" in
+		162.159.192.*) echo "HEL" ;;
+		*) echo "DME" ;;
+	esac
+}
+process_section "cfg0" || { _g_unlock; fail "smart switch-node process_section returned error"; }
+[ "$_SN_SWEEPS" -eq 0 ] || { _g_unlock; fail "smart switch-node triggered false auto_awg_sweep despite live handshakes ($_SN_SWEEPS)"; }
+# With live tunnel working, port rotation on current IP (162.159.192.10) is skipped in favor of unique subnets
+_cur_ip_cnt=$(printf '%s\n' $_SN_PROBED | grep -c '^162\.159\.192\.10:' || true)
+[ "$_cur_ip_cnt" -eq 0 ] || { _g_unlock; fail "switch-node probed current IP $_cur_ip_cnt times despite working live tunnel (expected 0): $_SN_PROBED"; }
+# Must have run at least 2 setup_probe_iface calls (Round 1 heavy + Round 2 max escalation)
+_tier_cnt=$(printf '%s\n' $_SN_TIERS | wc -l | tr -d ' ')
+[ "$_tier_cnt" -ge 2 ] || { _g_unlock; fail "switch-node did not escalate probe AWG for Round 2: $_SN_TIERS"; }
+rm -f "/tmp/warp-healer-force-switch-node.${_SN_IF}" "/tmp/warp-healer-awg-fail-${_SN_IF}" \
+	"/tmp/warp-healer-awg-cooldown-${_SN_IF}" "/tmp/warp-healer-search-backoff-${_SN_IF}" \
+	"/tmp/warp-healer-iface.${_SN_IF}.json" "/tmp/warp-healer-probes.${_SN_IF}" \
+	"/tmp/warp-healer-cache.${_SN_IF}" "/tmp/warp-healer-good.${_SN_IF}"
+_g_unlock
+
+# Stage 1 -> Stage 2 must polish strictly on wh_probe in RAM and transfer to live ONLY once after Stage 2
+_g_lock
+_RAM_APPLY_LOG=""
+_RAM_VERIFY_CALLS=0
+awg_supports_i_tags() { return 1; }
+awg_supports_padding() { return 1; }
+awg_supports_random_trailers() { return 0; }
+awg_has_cps_realloc_bug() { return 1; }
+awg_has_dyn_cps() { return 1; }
+_probe_awg_unsafe_reuse() { return 1; }
+_probe_clear_peer() { :; }
+load is_polish_acceptable
+uci() { return 1; }
+awg() { :; }
+resolve_dev() { echo "zzram"; }
+init_awg_history() { :; }
+awg_history_file() { echo "$T/empty_ram_hist"; }
+pick_test_endpoints() { echo "9.9.9.9:2408"; }
+setup_probe_iface() { return 0; }
+cleanup_probe_iface() { :; }
+probe_endpoint_handshake() { return 0; }
+get_trace_colo() { echo "HEL"; }
+node_status() { return 0; }
+check_iface_strict() { return 0; }
+backup_initial_awg_once() { :; }
+write_status() { :; }
+log_warp_healer() { :; }
+sleep_interruptible() { return 0; }
+soak_confirmed() { return 0; }
+save_awg_history() { :; }
+verify_live_after_switch() { _RAM_VERIFY_CALLS=$((_RAM_VERIFY_CALLS + 1)); return 0; }
+ping_metrics_dev() { echo "25|0"; }
+speed_kbps_dev() { echo "50000"; }
+eval_awg_profile() {
+	# Stage 2 sees polish steps in RAM before any live apply
+	[ -z "$_RAM_APPLY_LOG" ] || fail "live interface modified before Stage 2 finished: $_RAM_APPLY_LOG"
+	_EVAL_RTT_MS=25
+	_EVAL_SPEED_KBPS=50000
+	return 0
+}
+apply_awg_params_soft() { return 1; }
+apply_awg_params() { _RAM_APPLY_LOG="${_RAM_APPLY_LOG} jc=$5"; return 0; }
+_POLISH_ONLY=0
+STOP_REQ=0
+run_awg_autotune zzram zzsect all disabled "" zzwg 0 "1.2.3.4:2408" || { _g_unlock; fail "RAM-only Stage 1->2 failed"; }
+_apply_cnt=$(printf '%s\n' $_RAM_APPLY_LOG | wc -l | tr -d ' ')
+[ "$_apply_cnt" -eq 1 ] || { _g_unlock; fail "Stage 1->2 applied $_apply_cnt times instead of 1: $_RAM_APPLY_LOG"; }
+rm -f /tmp/warp-healer-awg-cands
+_g_unlock
+
+# Best-of-worst partial check evaluation and selector
+_g_lock
+_BOW_IF="zzbow$$"
+_BOW_MSG=""
+_BOW_EP="1.1.1.1:2408"
+config_list_foreach() {
+	if [ "$2" = "checks" ]; then
+		_eval_check_item "a.example"
+		_eval_check_item "b.example"
+		_eval_check_item "c.example"
+	fi
+}
+check_or_group() {
+	case "$_BOW_CUR:$2" in
+		1.1.1.1:2408:a.example) return 0 ;;
+		1.1.1.1:2408:*) return 1 ;;
+		2.2.2.2:500:a.example|2.2.2.2:500:b.example) return 0 ;;
+		2.2.2.2:500:*) return 1 ;;
+		*) return 1 ;;
+	esac
+}
+resolve_dev() { echo "$_BOW_IF"; }
+get_wg_tool() { echo "awg"; }
+awg() { printf 'peerX\t%s\n' "$_BOW_CUR"; }
+apply_endpoint_runtime() { _BOW_CUR="$3:$4"; return 0; }
+commit_endpoint_uci() { :; }
+record_switch() { _BOW_REC="$2:$3"; }
+save_good_endpoint() { :; }
+rollback_live_endpoint() { _BOW_CUR="$3"; return 0; }
+get_trace_colo() { echo "HEL"; }
+node_status() { return 0; }
+normalize_nodes() { echo ""; }
+ping_metrics_dev() { echo "30|0"; }
+speed_or_cached() { echo "50000"; }
+log_warp_healer() { :; }
+write_status() { _BOW_EP="$3"; _BOW_MSG="$7"; }
+STOP_REQ=0
+_BOW_CUR="1.1.1.1:2408"
+_part=$(eval_partial_checks_dev "$_BOW_IF" "cfg0")
+[ "$_part" = "1|3" ] || { _g_unlock; fail "eval_partial_checks_dev wrong count on 1.1.1.1: $_part"; }
+_FB_POOL=""
+_fb_pool_add "2.2.2.2:500" "HEL" "28" "0" "60000" "20"
+_fb_pool_add "3.3.3.3:1701" "HEL" "50" "0" "30000" "40"
+_BOW_REC=""
+_select_best_of_worst "$_BOW_IF" "cfg0" "wg" "1.1.1.1:2408" "0" "" "1" "disabled" "" || { _g_unlock; fail "_select_best_of_worst did not pick 2/3 candidate over 1/3 current"; }
+[ "$_BOW_EP" = "2.2.2.2:500" ] && [ "$_BOW_REC" = "fallback-best:2.2.2.2:500" ] || { _g_unlock; fail "_select_best_of_worst wrong winner: ep=$_BOW_EP rec=$_BOW_REC"; }
+case "$_BOW_MSG" in *"Best partial match active (2/3 checks)"*) ;; *) _g_unlock; fail "_select_best_of_worst wrong status msg: $_BOW_MSG" ;; esac
+_g_unlock
+
+# Unique-IP pool deduplication (sort_good_pool_file + save_good_endpoint + _fb_pool_add)
+load sort_good_pool_file
+load save_good_endpoint
+load cache_tmp_file_for
+_UIP_F="$T/uip_pool"
+printf '%s\n' '1.2.3.4:2408|HEL|40|0|0' '1.2.3.4:500|HEL|30|0|0' '1.2.3.4:1701|HEL|35|0|0' '5.6.7.8:2408|HEL|25|0|0' > "$_UIP_F"
+sort_good_pool_file "$_UIP_F" "${_UIP_F}.s" 8 || fail "sort_good_pool_file unique IP failed"
+[ "$(wc -l < "${_UIP_F}.s" | tr -d ' \n')" = "2" ] || fail "sort_good_pool_file kept duplicate IP ports: $(cat "${_UIP_F}.s")"
+[ "$(sed -n '2s/|.*//p' "${_UIP_F}.s")" = "1.2.3.4:500" ] || fail "sort_good_pool_file did not keep lowest RTT port for same IP: $(cat "${_UIP_F}.s")"
+_FB_POOL=""
+_fb_pool_add "10.0.0.1:2408" "HEL" "40" "0" "50000" "30"
+_fb_pool_add "10.0.0.1:500" "HEL" "25" "0" "90000" "15"
+[ "$(printf '%s\n' $_FB_POOL | wc -l | tr -d ' \n')" = "1" ] || fail "_fb_pool_add kept duplicate IP: $_FB_POOL"
+case "$_FB_POOL" in *"10.0.0.1:500"*) ;; *) fail "_fb_pool_add did not keep better score for same IP: $_FB_POOL" ;; esac
+
+# Manual use-endpoint stays in fallback if tunnel is alive and node allowed, rolls back only if dead/rejected
+_g_lock
+_UE_IF="zzue$$"
+_UE_CUR="1.1.1.1:2408"
+_UE_STATE=""
+_UE_MSG=""
+_UE_EP=""
+_UE_GRACE=0
+_UE_COMMIT=""
+rm -f "/tmp/warp-healer-use-endpoint.${_UE_IF}" "/tmp/warp-healer-awg-fail-${_UE_IF}" \
+	"/tmp/warp-healer-awg-cooldown-${_UE_IF}" "/tmp/warp-healer-search-backoff-${_UE_IF}" \
+	"/tmp/warp-healer-iface.${_UE_IF}.json" "/tmp/warp-healer-good.${_UE_IF}"
+: > "/tmp/warp-healer-use-endpoint.${_UE_IF}"
+printf "2.2.2.2:500\n" > "/tmp/warp-healer-use-endpoint.${_UE_IF}"
+_PROCESSED_IFACES=""; DRY_RUN=0; STOP_REQ=0; _PASS_NUM=1; _PASS_HAS_ALL_TR=0; _PASS_HAS_ALL_ACT=0
+_PASS_ACTION_LIST=""; IFACE_UP_GRACE_S=0; MAX_SWITCHES_HOUR=3; _RUNTIME_ONLY=0
+config_get() {
+	case "$3" in
+		iface) eval "$1=\"\$_UE_IF\"" ;;
+		node_mode) eval "$1=\"exclude\"" ;;
+		awg_autotune) eval "$1=\"0\"" ;;
+		*) eval "$1=\"\${4:-}\"" ;;
+	esac
+}
+config_list_foreach() { [ "$2" = "checks" ] && _eval_check_item "a.example" && _eval_check_item "b.example"; }
+check_or_group() { [ "$2" = "a.example" ]; }
+get_wg_section() { echo "$_UE_IF"; }
+get_wg_proto() { echo "amneziawg"; }
+get_wg_tool() { echo "awg"; }
+resolve_dev() { echo "$_UE_IF"; }
+section_has_checks() { return 0; }
+awg() { printf 'peerX\t%s\n' "$_UE_CUR"; }
+drain_drop_queue() { :; }
+refresh_status_pool_json() { :; }
+clear_manual_grace() { :; }
+should_run_periodic_speed() { return 1; }
+apply_endpoint_runtime() { _UE_CUR="$3:$4"; return 0; }
+verify_live_after_switch() { return 1; }
+commit_endpoint_uci() { _UE_COMMIT="$3:$4"; }
+record_switch() { :; }
+mark_manual_grace() { _UE_GRACE=$((_UE_GRACE + 1)); }
+rollback_live_endpoint() { _UE_CUR="$3"; return 0; }
+recover_verified() { return 1; }
+check_iface_strict() { return 1; }
+get_trace_colo() { echo "HEL"; }
+node_status() { [ "$1" = "HEL" ]; }
+normalize_nodes() { echo "DME"; }
+ping_metrics_dev() { echo "31|0"; }
+speed_kbps_dev() { echo "85000"; }
+get_cached_speed_for_iface() { echo "85000"; }
+save_good_endpoint() { :; }
+log_warp_healer() { :; }
+write_status() { _UE_STATE="$2"; _UE_EP="$3"; _UE_MSG="$7"; }
+process_section "cfg0" || { _g_unlock; fail "manual use-endpoint fallback failed"; }
+[ "$_UE_STATE" = "fallback" ] && [ "$_UE_EP" = "2.2.2.2:500" ] && [ "$_UE_COMMIT" = "2.2.2.2:500" ] && [ "$_UE_GRACE" -eq 1 ] || {
+	_g_unlock; fail "manual use-endpoint did not stay in fallback: state=$_UE_STATE ep=$_UE_EP commit=$_UE_COMMIT grace=$_UE_GRACE"
+}
+case "$_UE_MSG" in *"Best partial match active (1/2 checks)"*) ;; *) _g_unlock; fail "manual use-endpoint wrong msg: $_UE_MSG" ;; esac
+rm -f "/tmp/warp-healer-use-endpoint.${_UE_IF}" "/tmp/warp-healer-awg-fail-${_UE_IF}" \
+	"/tmp/warp-healer-awg-cooldown-${_UE_IF}" "/tmp/warp-healer-search-backoff-${_UE_IF}" \
+	"/tmp/warp-healer-iface.${_UE_IF}.json" "/tmp/warp-healer-good.${_UE_IF}"
+_g_unlock
+
+# Test pure-shell url_host_is_ip and is_valid_ipv4 edge cases
+load is_valid_ipv4
+url_host_is_ip "https://1.2.3.4/path" || fail "url_host_is_ip IPv4"
+url_host_is_ip "https://[2606:4700::1]:443/cdn-cgi/trace" || fail "url_host_is_ip IPv6"
+url_host_is_ip "https://1.2.3.4.5/" && fail "url_host_is_ip 5 octets"
+url_host_is_ip "https://1..3.4/" && fail "url_host_is_ip empty octet"
+url_host_is_ip "https://api.telegram.org/" && fail "url_host_is_ip domain"
+is_valid_ipv4 "188.114.96.227" || fail "is_valid_ipv4 valid"
+is_valid_ipv4 "188.114.96." && fail "is_valid_ipv4 trailing dot"
+is_valid_ipv4 "not.an.ip.1" && fail "is_valid_ipv4 alpha"
+
+# Glob helpers handle 0 matches and clean matching flags without find
+load _rm_f
+load clear_pending_action_flags
+load drain_orphan_drop_queues
+load cleanup_stale_iface_status
+load revert_soft_pendings
+_g_lock
+clear_pending_action_flags || { _g_unlock; fail "clear_pending_action_flags on empty failed"; }
+: > "/tmp/warp-healer-trigger.zzglob$$"
+: > "/tmp/warp-healer-use-endpoint.zzglob$$"
+clear_pending_action_flags || { _g_unlock; fail "clear_pending_action_flags with files failed"; }
+[ ! -e "/tmp/warp-healer-trigger.zzglob$$" ] && [ ! -e "/tmp/warp-healer-use-endpoint.zzglob$$" ] || {
+	_g_unlock; fail "clear_pending_action_flags left files behind"
+}
+: > "/tmp/warp-healer-iface.zzstale$$.json"
+_ACTIVE_IFACES="awg_keep"
+cleanup_stale_iface_status
+[ ! -e "/tmp/warp-healer-iface.zzstale$$.json" ] || { _g_unlock; fail "cleanup_stale_iface_status left stale file"; }
+
+# Affected kmod-amneziawg (1.0.20260329) vs fixed (1.0.20260329-2) protects _probe_awg_unsafe_reuse
+_AWG_CPS_BUG=""
+_PROBE_HAS_DYN_CPS=0
+_PROBE_DEV_APPLIED=0
+_PROBE_MODE="from_uci"
+_OVR_I1="<b 0x01><r 8>"
+_OVR_I2=""; _OVR_I3=""; _OVR_I4=""; _OVR_I5=""
+PROBE_IFACE="wh_probe"
+load awg_has_cps_realloc_bug
+load awg_has_dyn_cps
+load _probe_awg_unsafe_reuse
+load _iface_has_dyn_cps
+_awg_kmod_version() { echo "1.0.20260329"; }
+_AWG_CPS_BUG=""
+_PROBE_HAS_DYN_CPS=1
+awg_has_cps_realloc_bug || { _g_unlock; fail "kmod 1.0.20260329 must trigger CPS realloc protection"; }
+_PROBE_MODE="override"
+_PROBE_DEV_APPLIED=1
+_probe_awg_unsafe_reuse || { _g_unlock; fail "_probe_awg_unsafe_reuse must block reuse on vulnerable kmod + dynamic CPS"; }
+_awg_kmod_version() { echo "1.0.20260329-2"; }
+_AWG_CPS_BUG=""
+_probe_awg_unsafe_reuse && { _g_unlock; fail "_probe_awg_unsafe_reuse must allow reuse on fixed kmod 1.0.20260329-2"; }
+awg_has_cps_realloc_bug && { _g_unlock; fail "kmod 1.0.20260329-2 must not trigger CPS realloc bug"; }
+unset -f _awg_kmod_version
+_AWG_CPS_BUG=""
+_PROBE_HAS_DYN_CPS=0
+
+# Multi-interface pass resets per-interface runtime caches and invokes start_watchdog per section
+load start_watchdog
+load get_wg_proto
+_MIF_SECS=""
+_MIF_WDS=0
+_CACHED_PROTO_IFACE="stale_if"
+_CACHED_PROTO_VAL="wireguard"
+uci() {
+	case "$*" in
+		"-q get network.zzm1.proto") echo "amneziawg" ;;
+		"-q get network.zzm2.proto") echo "wireguard" ;;
+	esac
+}
+[ "$(get_wg_proto zzm1)" = "amneziawg" ] || { _g_unlock; fail "get_wg_proto did not bypass mismatched cache"; }
+_CACHED_PROTO_IFACE="zzm1"
+_CACHED_PROTO_VAL="amneziawg"
+[ "$(get_wg_proto zzm1)" = "amneziawg" ] || { _g_unlock; fail "get_wg_proto cached hit failed"; }
+[ "$(get_wg_proto zzm2)" = "wireguard" ] || { _g_unlock; fail "get_wg_proto leaked zzm1 cache onto zzm2"; }
+_CACHED_PROTO_IFACE=""
+_CACHED_PROTO_VAL=""
+unset -f uci
+_g_unlock
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"

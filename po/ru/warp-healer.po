@@ -102,9 +102,6 @@ msgstr "Не удалось определить текущую ноду; ост
 msgid "Cannot determine current node"
 msgstr "Не удалось определить текущую ноду"
 
-msgid "Not saved to UCI"
-msgstr "Не сохранено в UCI"
-
 msgid "Base Internet unavailable"
 msgstr "Базовый Интернет недоступен"
 
@@ -498,3 +495,39 @@ msgstr "http:// не поддерживается; используйте дом
 
 msgid "Use 3-letter IATA node codes (e.g. HEL, ARN, DME)."
 msgstr "Используйте 3-буквенные IATA-коды нод (напр. HEL, ARN, DME)."
+
+msgid "Best partial match active (%s checks)"
+msgstr "Выбран лучший из доступных (%s проверок)"
+
+msgid "Best partial match kept (%s checks)"
+msgstr "Оставлен лучший из доступных (%s проверок)"
+
+msgid "%s: another node was not found (%s)."
+msgstr "%s: другая нода не найдена (%s)."
+
+msgid "%s: switched to reserve node %s (%s)."
+msgstr "%s: переключено на резервную ноду %s (%s)."
+
+msgid "%s: switched node to %s."
+msgstr "%s: нода переключена на %s."
+
+msgid "%s: no better endpoint found (%s)."
+msgstr "%s: лучший endpoint не найден (%s)."
+
+msgid "%s: switched to reserve endpoint %s (%s)."
+msgstr "%s: переключено на резервный endpoint %s (%s)."
+
+msgid "%s: switched endpoint to %s."
+msgstr "%s: endpoint переключён на %s."
+
+msgid "%s: AWG parameters tuned (%s)."
+msgstr "%s: параметры AWG подобраны (%s)."
+
+msgid "%s: AWG autotune finished without strict pass (%s)."
+msgstr "%s: автоподбор AWG завершился без прохождения всех проверок (%s)."
+
+msgid "%s: all checks passed (%s)."
+msgstr "%s: все проверки пройдены (%s)."
+
+msgid "%s: check finished with warning (%s)."
+msgstr "%s: проверка завершилась с предупреждением (%s)."

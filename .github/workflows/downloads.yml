@@ -2,7 +2,7 @@ name: downloads-badge
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 * * * *'
   release:
     types: [published]
   workflow_dispatch:

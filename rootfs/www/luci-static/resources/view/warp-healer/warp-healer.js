@@ -34,8 +34,9 @@ var callWhAction = rpc.declare({
 });
 
 return view.extend({
-	appVersion: '1.1.9',
+	appVersion: '1.1.10',
 	pendingOps: {},
+	_notifiedUpdateVer: '',
 	ifaceProtoMap: {},
 	pollInFlight: false,
 	lastStatus: null,
@@ -84,22 +85,36 @@ return view.extend({
 			try { data = JSON.parse(statusData); } catch (e) {}
 		}
 		var curVer = (data && data.version) ? String(data.version) : this.appVersion;
-		var latestVer = (data && data.latest_version) ? String(data.latest_version) : '';
-		var nodes = [
+		return [
 			E('span', {
-				'style': 'font-size:.85em;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--background-color-medium,#e5e7eb);color:var(--text-color-high,#374151);vertical-align:middle;'
+				'style': 'font-size:.85em;font-weight:600;padding:2px 8px;border-radius:4px;border:1px solid var(--border-color-medium,rgba(128,128,128,.35));background:var(--background-color-medium,transparent);color:var(--text-color-high,inherit);vertical-align:middle;'
 			}, 'v' + curVer.replace(/^v/i, ''))
 		];
-		if (this.isNewerVersion(latestVer, curVer)) {
-			nodes.push(E('a', {
+	},
+
+	notifyUpdateIfNeeded: function (statusData) {
+		var data = (statusData && typeof statusData === 'object') ? statusData : {};
+		if (typeof statusData === 'string') {
+			try { data = JSON.parse(statusData); } catch (e) {}
+		}
+		var curVer = (data && data.version) ? String(data.version) : this.appVersion;
+		var latestVer = (data && data.latest_version) ? String(data.latest_version) : '';
+		if (!this.isNewerVersion(latestVer, curVer))
+			return;
+		var cleanLatest = latestVer.replace(/^v/i, '');
+		if (this._notifiedUpdateVer === cleanLatest)
+			return;
+		this._notifiedUpdateVer = cleanLatest;
+		ui.addNotification(null, E('p', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
+			E('span', {}, _('Update available: v%s').format(cleanLatest)),
+			E('a', {
+				'class': 'cbi-button cbi-button-action',
+				'style': 'text-decoration:none;',
 				'href': 'https://github.com/WIN4ig/WARP-Healer/releases/latest',
 				'target': '_blank',
-				'rel': 'noopener noreferrer',
-				'title': _('Open latest release on GitHub'),
-				'style': 'font-size:.85em;font-weight:600;padding:2px 10px;border-radius:999px;background:#dcfce7;color:#166534;border:1px solid #86efac;text-decoration:none;vertical-align:middle;'
-			}, _('Update available: v%s').format(latestVer.replace(/^v/i, '')) + ' ↗'));
-		}
-		return nodes;
+				'rel': 'noopener noreferrer'
+			}, _('Open latest release on GitHub'))
+		]), 'notice');
 	},
 
 	// one human age format for every "N ago" in the card; 0 is a real age ("0s ago"), not "no data"
@@ -166,6 +181,16 @@ return view.extend({
 			'Base Internet unavailable': _('Base Internet unavailable')
 		};
 		var res = map[msg] || msg;
+		if (!map[msg]) {
+			var mp = msg.match(/^Best partial match active \(([^)]+) checks\)$/);
+			if (mp)
+				res = _('Best partial match active (%s checks)').format(mp[1]);
+			else {
+				var mk = msg.match(/^Best partial match kept \(([^)]+) checks\)$/);
+				if (mk)
+					res = _('Best partial match kept (%s checks)').format(mk[1]);
+			}
+		}
 
 		if (chkFail)
 			res = _('%s (failed check: %s)').format(res, chkFail);
@@ -199,23 +224,66 @@ return view.extend({
 				var opIf = opKeys[k];
 				var op = self.pendingOps[opIf];
 				var opAge = nowMs - op.startedAt;
-				var maxWait = (op.action === 'autotune') ? 420000
-					: (op.action === 'switch' || op.action === 'switch_node') ? 120000 : 60000;
-				if (opAge > maxWait) {
-					delete self.pendingOps[opIf];
-					continue;
-				}
+				var maxWait = (op.action === 'autotune' || op.action === 'switch' || op.action === 'switch_node') ? 600000 : 120000;
+				var matchedItem = null;
 				for (var i = 0; i < items.length; i++) {
 					if (items[i].iface === opIf) {
-						if (items[i].state === 'searching' || items[i].state === 'autotune') {
-							op.seenActive = true;
-						} else if (op.seenActive) {
-							delete self.pendingOps[opIf];
-						} else if (Number(items[i].updated_epoch || 0) > op.baseEpoch && opAge > 1200) {
-							delete self.pendingOps[opIf];
-						}
+						matchedItem = items[i];
 						break;
 					}
+				}
+				if (matchedItem) {
+					var it = matchedItem;
+					if (it.state === 'searching' || it.state === 'autotune') {
+						op.seenActive = true;
+						continue;
+					}
+					if (op.seenActive || (Number(it.updated_epoch || 0) > op.baseEpoch && opAge > 1200)) {
+						delete self.pendingOps[opIf];
+						var epLabel = (it.endpoint || '—') + (it.colo ? ' (' + it.colo + ')' : '');
+						var loc = self.translateStatusMsg(it.message || '');
+						var rawMsg = it.message || '';
+						if (op.action === 'switch_node') {
+							if (it.state === 'error' || rawMsg === 'No other node found; kept current' ||
+							    rawMsg === 'Cannot determine current node; kept current' || rawMsg === 'Cannot determine current node') {
+								ui.addNotification(null, E('p', _('%s: another node was not found (%s).').format(opIf, loc)), 'warning');
+							} else if (it.state === 'fallback') {
+								ui.addNotification(null, E('p', _('%s: switched to reserve node %s (%s).').format(opIf, epLabel, loc)), 'warning');
+							} else {
+								ui.addNotification(null, E('p', _('%s: switched node to %s.').format(opIf, epLabel)), 'info');
+							}
+						} else if (op.action === 'switch') {
+							if (rawMsg.indexOf('Best partial match active') === 0) {
+								ui.addNotification(null, E('p', _('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc)), 'info');
+							} else if (it.state === 'error' || rawMsg === 'Manual endpoint switch failed; kept current' ||
+							    rawMsg === 'Manual endpoint switch failed' || rawMsg === 'No working WARP endpoint found' ||
+							    rawMsg === 'Kept basic working tunnel (no strict match)' ||
+							    rawMsg.indexOf('Best partial match kept') === 0 ||
+							    rawMsg.indexOf('Checks fail on this path; tunnel kept') === 0) {
+								ui.addNotification(null, E('p', _('%s: no better endpoint found (%s).').format(opIf, loc)), 'warning');
+							} else if (it.state === 'fallback') {
+								ui.addNotification(null, E('p', _('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc)), 'warning');
+							} else {
+								ui.addNotification(null, E('p', _('%s: switched endpoint to %s.').format(opIf, epLabel)), 'info');
+							}
+						} else if (op.action === 'autotune') {
+							if (it.state === 'ok') {
+								ui.addNotification(null, E('p', _('%s: AWG parameters tuned (%s).').format(opIf, it.awg || loc)), 'info');
+							} else {
+								ui.addNotification(null, E('p', _('%s: AWG autotune finished without strict pass (%s).').format(opIf, loc)), 'warning');
+							}
+						} else if (op.action === 'trigger') {
+							if (it.state === 'ok') {
+								ui.addNotification(null, E('p', _('%s: all checks passed (%s).').format(opIf, epLabel)), 'info');
+							} else {
+								ui.addNotification(null, E('p', _('%s: check finished with warning (%s).').format(opIf, loc)), 'warning');
+							}
+						}
+						continue;
+					}
+				}
+				if (opAge > maxWait) {
+					delete self.pendingOps[opIf];
 				}
 			}
 
@@ -230,6 +298,8 @@ return view.extend({
 			self.lastStatus = statusObj;
 			self.lastLog = logText;
 			self.lastBusyKey = busyKey;
+
+			self.notifyUpdateIfNeeded(statusObj);
 
 			var hb = document.getElementById('warp-healer-header-badges');
 			if (hb) {
@@ -464,10 +534,6 @@ return view.extend({
 				E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Interface / Status')),
 				E('strong', { 'style': 'color:' + st.color }, (s.iface || '—') + ': ' + st.text)
 			];
-			if (s.persisted === false)
-				statusNodes.push(E('span', {
-					'style': 'margin-left:6px;font-size:.78em;padding:1px 5px;border-radius:3px;background:#fef3c7;color:#92400e;vertical-align:middle;'
-				}, _('Not saved to UCI')));
 
 			var cardNodes = [
 				E('div', { 'style': 'display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px;' }, [
@@ -840,6 +906,7 @@ return view.extend({
 		var statusBox = this.renderStatusBox(data[2], data[3]);
 		this.lastStatus = data[2];
 		this.lastLog = data[3];
+		this.notifyUpdateIfNeeded(data[2]);
 
 		return m.render().then(function (mapEl) {
 			var container = E('div', {}, [ pageHeader, statusBox, mapEl ]);
