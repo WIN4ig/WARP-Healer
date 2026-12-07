@@ -1795,15 +1795,29 @@ ping_test_dev() {
 
 curl_test_dev() {
 	local dev="$1" target="$2"
-	local url res code time_s time_ms try max_tries=1 c_to=4 m_to=7
+	local url res code time_s time_ms try max_tries=1 c_to=4 m_to=7 rest hostport tail
 
 	case "$target" in
 		http://*)
-			url="https://${target#http://}"
-			case "$url" in
-				https://*.*:80/*) url=${url#https://}; url="https://${url%%:80/*}/${url#*:80/}" ;;
-				https://*.*:80) url="${url%:80}" ;;
+			rest=${target#http://}
+			case "$rest" in
+				*/*) hostport=${rest%%/*} ;;
+				*) hostport=$rest ;;
 			esac
+			case "$hostport" in
+				*\?*) hostport=${hostport%%\?*} ;;
+			esac
+			tail=${rest#"$hostport"}
+			case "$hostport" in
+				\[*\]:80) hostport=${hostport%:80} ;;
+				*:80)
+					case "${hostport%:80}" in
+						*:*) ;;
+						*) hostport=${hostport%:80} ;;
+					esac
+					;;
+			esac
+			url="https://${hostport}${tail}"
 			if [ "${_HTTP_WARNED:-0}" -eq 0 ]; then
 				_HTTP_WARNED=1
 				log_warp_healer "$dev: legacy http:// check '$target' upgraded to '$url'"
