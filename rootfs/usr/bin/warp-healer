@@ -2772,7 +2772,11 @@ awg_supports_random_trailers() {
 _awg_pkg_kmod_version() {
 	local raw="" pv=""
 	if command -v apk >/dev/null 2>&1; then
-		raw=$(apk info -v kmod-amneziawg 2>/dev/null | head -n 1 || true)
+		raw=$(apk list -I kmod-amneziawg 2>/dev/null | head -n 1 || true)
+		case "$raw" in
+			*20[0-9][0-9][0-9][0-9][0-9][0-9]*) ;;
+			*) raw=$(apk info -v kmod-amneziawg 2>/dev/null | head -n 1 || true) ;;
+		esac
 	fi
 	if [ -z "$raw" ] && command -v opkg >/dev/null 2>&1; then
 		raw=$(opkg list-installed kmod-amneziawg 2>/dev/null | head -n 1 || true)

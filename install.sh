@@ -44,10 +44,14 @@ _dl_file() {
 	_url="$1"
 	_out="$2"
 	if [ "$DL_TOOL" = "wget" ]; then
-		wget -q -O "$_out" "$_url" 2>/dev/null
-	else
-		curl -fsSL -o "$_out" "$_url" 2>/dev/null
+		if wget -q -O "$_out" "$_url" 2>/dev/null && [ -s "$_out" ]; then
+			return 0
+		fi
+		rm -f "$_out" 2>/dev/null || true
+		command -v curl >/dev/null 2>&1 && curl -fsSL -o "$_out" "$_url" 2>/dev/null && [ -s "$_out" ]
+		return $?
 	fi
+	curl -fsSL -o "$_out" "$_url" 2>/dev/null && [ -s "$_out" ]
 }
 
 _dl_api() {
@@ -177,7 +181,7 @@ if [ -n "$assets" ]; then
 	# Only a 404 means the release really publishes no checksums; a 403/5xx or a dead connection
 	# is a different problem and must not be reported as "no SHA256SUMS".
 	if [ -z "$sums" ]; then
-		if [ "$DL_TOOL" = "curl" ]; then
+		if command -v curl >/dev/null 2>&1; then
 			sums_http=$(curl -sSL -o "$TMP/SHA256SUMS" -w '%{http_code}' "$sums_url" 2>/dev/null) || sums_http=""
 			case "$sums_http" in
 				200) sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true) ;;

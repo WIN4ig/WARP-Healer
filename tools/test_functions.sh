@@ -2832,9 +2832,12 @@ opkg() {
 [ "$(_awg_pkg_kmod_version)" = "1.0.20260329-2" ] || fail "D5: opkg kmod version parse failed: $(_awg_pkg_kmod_version)"
 opkg() { return 1; }
 apk() {
-	[ "$1" = "info" ] && echo "kmod-amneziawg-6.12.112.3.1.20260906-r1"
+	case "$1" in
+		list) echo "kmod-amneziawg-6.12.112.3.1.20260906-r1 aarch64_cortex-a53 {feeds/base/kmod-amneziawg} () [installed]" ;;
+		info) echo "kmod-amneziawg: AmneziaWG VPN Kernel Module" ;;
+	esac
 }
-[ "$(_awg_pkg_kmod_version)" = "3.1.20260906-1" ] || fail "D5: apk kmod version parse failed: $(_awg_pkg_kmod_version)"
+[ "$(_awg_pkg_kmod_version)" = "3.1.20260906-1" ] || fail "D5: apk3 kmod version parse failed: $(_awg_pkg_kmod_version)"
 unset -f apk opkg
 
 # D7: now_ts produces monotonic epoch close to date +%s
