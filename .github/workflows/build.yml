@@ -29,7 +29,16 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq busybox-static shellcheck
+          sudo apt-get install -y -qq busybox-static
+          # Pin shellcheck v0.11.0 with SHA256 so CI results do not drift with Ubuntu apt
+          SC_VER="v0.11.0"
+          SC_SHA="8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
+          curl -fsSL -o /tmp/shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/${SC_VER}/shellcheck-${SC_VER}.linux.x86_64.tar.xz"
+          printf '%s  /tmp/shellcheck.tar.xz\n' "$SC_SHA" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          sudo install -m 0755 "/tmp/shellcheck-${SC_VER}/shellcheck" /usr/local/bin/shellcheck
+          rm -rf /tmp/shellcheck.tar.xz "/tmp/shellcheck-${SC_VER}"
           busybox sh tools/test_functions.sh
           shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
             rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer \

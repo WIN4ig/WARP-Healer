@@ -1,9 +1,9 @@
 #!/bin/sh
 # WARP-Healer: install or update in one command (OpenWrt 21.02+ opkg/.ipk and 25.12+ apk).
 #
-#   curl -fsSL https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
+#   wget -qO- https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
 #   sh install.sh              # same, from a local copy: latest release
-#   sh install.sh v1.0.0       # pin a release tag
+#   sh install.sh v1.1.11      # pin a release tag
 #   WARP_HEALER_RU=1 sh install.sh     # non-interactive: 1=install ru, 0=skip prompt
 #   WARP_HEALER_FORCE=1 sh install.sh  # force re-download and reinstall same versions
 #
@@ -16,6 +16,8 @@ TAG="${1:-}"
 SUM_AWK='{ p = $2; sub(/^\.\//, "", p); if (p == n || p == "*" n) { print $1; exit } }'
 
 API="https://api.github.com/repos/${REPO}/releases"
+DL_BASE="https://github.com/${REPO}/releases/latest/download"
+[ -n "$TAG" ] && DL_BASE="https://github.com/${REPO}/releases/download/${TAG}"
 
 if command -v apk >/dev/null 2>&1; then
 	PKG_MGR="apk"
@@ -27,38 +29,93 @@ else
 	echo "warp-healer: OpenWrt (apk or opkg) is required" >&2
 	exit 1
 fi
-command -v curl >/dev/null 2>&1 || {
-	echo "warp-healer: curl is required" >&2
-	exit 1
-}
 
-url="$API/latest"
-[ -n "$TAG" ] && url="$API/tags/$TAG"
-
-# the anonymous API allows 60 requests per hour per IP; behind CGNAT that is not enough
-token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
-if [ -n "$token" ]; then
-	json=$(curl -fsSL -H "Authorization: Bearer $token" "$url") || json=""
+DL_TOOL=""
+if command -v wget >/dev/null 2>&1; then
+	DL_TOOL="wget"
+elif command -v curl >/dev/null 2>&1; then
+	DL_TOOL="curl"
 else
-	json=$(curl -fsSL "$url") || json=""
+	echo "warp-healer: wget or curl is required" >&2
+	exit 1
 fi
-[ -n "$json" ] || {
-	echo "warp-healer: cannot query the release metadata ($url)" >&2
-	echo "warp-healer: if this is a rate limit, retry with GITHUB_TOKEN=<token> sh install.sh" >&2
-	exit 1
+
+_dl_file() {
+	_url="$1"
+	_out="$2"
+	if [ "$DL_TOOL" = "wget" ]; then
+		wget -q -O "$_out" "$_url" 2>/dev/null
+	else
+		curl -fsSL -o "$_out" "$_url" 2>/dev/null
+	fi
 }
-assets=$(printf '%s' "$json" | grep -o "https://[^\"]*\\.${PKG_EXT}" | sort -u) || assets=""
-[ -n "$assets" ] || {
-	echo "warp-healer: the release has no .${PKG_EXT} packages" >&2
-	exit 1
+
+_dl_api() {
+	_url="$1"
+	_tok="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+	if command -v curl >/dev/null 2>&1; then
+		if [ -n "$_tok" ]; then
+			curl -fsSL -H "Authorization: Bearer $_tok" "$_url" 2>/dev/null
+		else
+			curl -fsSL "$_url" 2>/dev/null
+		fi
+	elif [ "$DL_TOOL" = "wget" ]; then
+		if [ -n "$_tok" ] && wget --help 2>&1 | grep -q -- '--header'; then
+			wget -q --header="Authorization: Bearer $_tok" -O - "$_url" 2>/dev/null
+		else
+			wget -q -O - "$_url" 2>/dev/null
+		fi
+	else
+		return 1
+	fi
 }
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/warp-healer-install.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"; exit 130' INT
+trap 'rm -rf "$TMP"; exit 143' TERM
+
+# Prefer direct SHA256SUMS download from GitHub Releases (avoids the 60 req/h anonymous API
+# rate limit behind CGNAT). Fall back to GitHub API only if direct SHA256SUMS is unavailable.
+sums=""
+assets=""
+sums_url="${DL_BASE}/SHA256SUMS"
+if _dl_file "$sums_url" "$TMP/SHA256SUMS" && [ -s "$TMP/SHA256SUMS" ]; then
+	sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true)
+	assets=$(awk -v ext=".$PKG_EXT" -v base="$DL_BASE" '
+		$1 ~ /^[0-9a-fA-F]{64}$/ && NF >= 2 {
+			p = $2
+			sub(/^\*/, "", p)
+			sub(/^\.\//, "", p)
+			if (p ~ /^[A-Za-z0-9._-]+$/ && length(p) > length(ext) && substr(p, length(p) - length(ext) + 1) == ext) {
+				print base "/" p
+			}
+		}' "$TMP/SHA256SUMS" | sort -u) || assets=""
+	rm -f "$TMP/SHA256SUMS"
+fi
+
+if [ -z "$assets" ]; then
+	url="$API/latest"
+	[ -n "$TAG" ] && url="$API/tags/$TAG"
+	json=$(_dl_api "$url") || json=""
+	[ -n "$json" ] || {
+		echo "warp-healer: cannot query the release metadata ($url)" >&2
+		echo "warp-healer: if this is a rate limit, retry with GITHUB_TOKEN=<token> sh install.sh" >&2
+		exit 1
+	}
+	assets=$(printf '%s' "$json" | grep -o "https://[^\"]*\\.${PKG_EXT}" | sort -u) || assets=""
+	[ -n "$assets" ] || {
+		echo "warp-healer: the release has no .${PKG_EXT} packages" >&2
+		exit 1
+	}
+	sums_url="$(printf '%s\n' "$assets" | head -n 1 | sed 's#/[^/]*$#/SHA256SUMS#')"
+fi
+
 n=$(printf '%s\n' "$assets" | wc -l)
 [ "$n" -ge 3 ] || {
 	echo "warp-healer: expected at least 3 packages, found $n" >&2
 	exit 1
 }
-# checksums are published next to the packages; verify them when the release has them
-sums_url="$(printf '%s\n' "$assets" | head -n 1 | sed 's#/[^/]*$#/SHA256SUMS#')"
 
 install_ru="0"
 ru_ans="${WARP_HEALER_RU:-}"
@@ -117,32 +174,35 @@ if [ "${WARP_HEALER_FORCE:-0}" != "1" ]; then
 fi
 
 if [ -n "$assets" ]; then
-	TMP=$(mktemp -d "${TMPDIR:-/tmp}/warp-healer-install.XXXXXX")
-	trap 'rm -rf "$TMP"' EXIT
-	trap 'rm -rf "$TMP"; exit 130' INT
-	trap 'rm -rf "$TMP"; exit 143' TERM
-
 	# Only a 404 means the release really publishes no checksums; a 403/5xx or a dead connection
 	# is a different problem and must not be reported as "no SHA256SUMS".
-	sums=""
-	sums_http=$(curl -sSL -o "$TMP/SHA256SUMS" -w '%{http_code}' "$sums_url" 2>/dev/null) || sums_http=""
-	case "$sums_http" in
-		200) sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true) ;;
-		404) ;;
-		*)
-			if [ -n "$sums_http" ]; then
-				echo "warp-healer: cannot download $sums_url (HTTP $sums_http)" >&2
-			else
-				echo "warp-healer: cannot download $sums_url (no response)" >&2
-			fi
-			echo "warp-healer: refusing to install unverified packages" >&2
-			exit 1
-			;;
-	esac
-	rm -f "$TMP/SHA256SUMS"
+	if [ -z "$sums" ]; then
+		if [ "$DL_TOOL" = "curl" ]; then
+			sums_http=$(curl -sSL -o "$TMP/SHA256SUMS" -w '%{http_code}' "$sums_url" 2>/dev/null) || sums_http=""
+			case "$sums_http" in
+				200) sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true) ;;
+				404) ;;
+				*)
+					if [ -n "$sums_http" ]; then
+						echo "warp-healer: cannot download $sums_url (HTTP $sums_http)" >&2
+					else
+						echo "warp-healer: cannot download $sums_url (no response)" >&2
+					fi
+					echo "warp-healer: refusing to install unverified packages" >&2
+					exit 1
+					;;
+			esac
+		elif _dl_file "$sums_url" "$TMP/SHA256SUMS" && [ -s "$TMP/SHA256SUMS" ]; then
+			sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true)
+		fi
+		rm -f "$TMP/SHA256SUMS"
+	fi
 	for a in $assets; do
 		echo "downloading ${a##*/}"
-		curl -fsSL -o "$TMP/${a##*/}" "$a"
+		_dl_file "$a" "$TMP/${a##*/}" || {
+			echo "warp-healer: failed to download ${a##*/}" >&2
+			exit 1
+		}
 	done
 
 	# Verify every package against the published list. The comparison is written out by hand:

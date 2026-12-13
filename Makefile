@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=warp-healer
-PKG_VERSION:=1.1.10
+PKG_VERSION:=1.1.11
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=WARP-Healer contributors
@@ -38,11 +38,28 @@ define Package/warp-healer/conffiles
 endef
 
 define Package/warp-healer/install
-	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/hotplug.d/iface $(1)/etc/config
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/hotplug.d/iface $(1)/etc/config $(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/rootfs/usr/bin/warp-healer $(1)/usr/bin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/rootfs/etc/init.d/warp-healer $(1)/etc/init.d/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/rootfs/etc/hotplug.d/iface/60-warp-healer $(1)/etc/hotplug.d/iface/
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/etc/config/warp-healer $(1)/etc/config/
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/lib/upgrade/keep.d/warp-healer $(1)/lib/upgrade/keep.d/
+endef
+
+define Package/warp-healer/preinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	# Capture enabled state before apk/opkg upgrade so a disabled service stays disabled.
+	# On opkg upgrades prerm may have already written the marker before disabling S99warp-healer.
+	if [ ! -f /tmp/warp-healer-was-enabled ] && [ -x /usr/bin/warp-healer ]; then
+		if [ -x /etc/rc.d/S99warp-healer ]; then
+			echo 1 > /tmp/warp-healer-was-enabled
+		else
+			echo 0 > /tmp/warp-healer-was-enabled
+		fi
+	fi
+}
+exit 0
 endef
 
 define Package/warp-healer/postinst
