@@ -3108,6 +3108,8 @@ WEOF
 	sed -e "s#/var/opkg-lists#$_iw/opkg-lists#g" \
 	    -e "s#/etc/init.d/rpcd#$_iw/etc_init/rpcd#g" \
 	    -e "s#/tmp/luci-#$_iw/cache/luci-#g" \
+	    -e "s#wget -q#$_iw/bin/wget -q#g" \
+	    -e "s#wget --help#$_iw/bin/wget --help#g" \
 	    "$INSTALL_SRC" > "$_iw/install_wget.sh"
 	: > "$_iw/opkg.log"
 	PATH="$_iw/bin" TMPDIR="$_iw" MOCK_DL="$_iw/dl" MOCK_OPKG_LOG="$_iw/opkg.log" MOCK_OPKG_LISTS="$_iw/opkg-lists" \
