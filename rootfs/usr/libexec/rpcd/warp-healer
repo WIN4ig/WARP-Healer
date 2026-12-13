@@ -42,9 +42,13 @@ case "${1:-}" in
 		method="${2:-}"
 		case "$method" in
 			status)
-				if [ -s "$STATUS_FILE" ] && jsonfilter -i "$STATUS_FILE" -e '@.interfaces' >/dev/null 2>&1; then
-					cat "$STATUS_FILE"
-					exit 0
+				if [ -s "$STATUS_FILE" ] && IFS= read -r _st_line < "$STATUS_FILE" 2>/dev/null; then
+					case "$_st_line" in
+						\{*\"interfaces\":*)
+							cat "$STATUS_FILE"
+							exit 0
+							;;
+					esac
 				fi
 				out=$("$BIN" --status 2>&1 || true)
 				if [ -n "$out" ] && printf '%s' "$out" | jsonfilter -e '@.interfaces' >/dev/null 2>&1; then

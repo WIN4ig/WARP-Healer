@@ -17,6 +17,15 @@ load() { eval "$(extract "$1")"; }
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+load _boot_epoch_refresh
+load now_ts
+load _format_node_reject_reason
+load _awg_pkg_kmod_version
+load subnet_stat_record
+load subnet_queue_weighted
+load collect_other_iface_ips
+_boot_epoch_refresh
+
 # --- interface names: a newline must not slip through a per-line match ---------------------
 load is_safe_name
 ok_name() { is_safe_name "$1" || fail "expected valid name: $1"; }
@@ -1198,6 +1207,8 @@ ZZMG="zzmgr.$$"
 mark_manual_grace "$ZZMG"
 rem_mg=$(manual_grace_remaining "$ZZMG") || fail "expected active manual grace"
 [ "$rem_mg" -gt 550 ] || fail "expected ~600s remaining grace, got $rem_mg"
+# load() defines clear_manual_grace at runtime; stub mock follows in process_section tests
+# shellcheck disable=SC2218
 clear_manual_grace "$ZZMG"
 manual_grace_remaining "$ZZMG" >/dev/null && fail "clear_manual_grace did not clear"
 
@@ -1718,7 +1729,7 @@ _reset_awg_caps() {
 	_AWG_HAS_ITAGS=""
 	_AWG_HAS_PADDING=""
 	_AWG_HAS_RT=""
-	_AWG_CPS_BUG=""
+	_AWG_CPS_BUG_FOUND=""
 }
 
 # AWG 1.0: jc/jmin/jmax/s1/s2/h1..h4 only
@@ -2029,7 +2040,7 @@ _g_unlock
 unset -f _reset_awg_caps awg setup_probe_iface probe_endpoint_handshake check_iface_strict random_warp_ip pick_candidate_port cleanup_probe_iface backup_initial_awg_once write_status log_warp_healer init_awg_history awg_history_file pick_test_endpoints uci
 
 # --- AWG 1.5 kernel jp_spec realloc guard: 1 awg set per wh_probe netdev + safe live switch ---
-_AWG_HELP_TEXT="" _AWG_HAS_ITAGS="" _AWG_HAS_PADDING="" _AWG_HAS_RT="" _AWG_CPS_BUG=""
+_AWG_HELP_TEXT="" _AWG_HAS_ITAGS="" _AWG_HAS_PADDING="" _AWG_HAS_RT="" _AWG_CPS_BUG_FOUND=""
 load _awg_kmod_version
 load awg_has_cps_realloc_bug
 load awg_has_dyn_cps
@@ -2121,22 +2132,22 @@ uci() {
 }
 awg_has_cps_realloc_bug || fail "AWG 1.5 must report awg_has_cps_realloc_bug=0"
 # Boundary at 1.0.20260329 vs 1.0.20260329-2 / 1.0.20260611 / 3.x (jp_spec_setup fixed)
-_AWG_CPS_BUG="" _AWG_HAS_PADDING=0
+_AWG_CPS_BUG_FOUND="" _AWG_HAS_PADDING=0
 _awg_kmod_version() { echo "1.0.20251009"; }
 awg_has_cps_realloc_bug || fail "kernel 1.0.20251009 must enable cps realloc guard regardless of tools"
-_AWG_CPS_BUG="" _AWG_HAS_PADDING=0
+_AWG_CPS_BUG_FOUND="" _AWG_HAS_PADDING=0
 _awg_kmod_version() { echo "1.0.20260329"; }
 awg_has_cps_realloc_bug || fail "kernel 1.0.20260329 must enable cps realloc guard"
-_AWG_CPS_BUG="" _AWG_HAS_PADDING=1
+_AWG_CPS_BUG_FOUND="" _AWG_HAS_PADDING=1
 _awg_kmod_version() { echo "1.0.20260329-2"; }
 awg_has_cps_realloc_bug && fail "kernel 1.0.20260329-2 is fixed and must disable cps realloc guard"
-_AWG_CPS_BUG="" _AWG_HAS_PADDING=1
+_AWG_CPS_BUG_FOUND="" _AWG_HAS_PADDING=1
 _awg_kmod_version() { echo "1.0.20260611"; }
 awg_has_cps_realloc_bug && fail "kernel 1.0.20260611 is fixed and must disable cps realloc guard"
-_AWG_CPS_BUG="" _AWG_HAS_PADDING=1
+_AWG_CPS_BUG_FOUND="" _AWG_HAS_PADDING=1
 _awg_kmod_version() { echo "3.1.20260812"; }
 awg_has_cps_realloc_bug && fail "kernel 3.1.20260812 must disable cps realloc guard even with older tools"
-_AWG_CPS_BUG="" _AWG_HAS_PADDING=""
+_AWG_CPS_BUG_FOUND="" _AWG_HAS_PADDING=""
 load _awg_kmod_version
 awg_has_dyn_cps "<b 0xc000000001><r 32>" || fail "awg_has_dyn_cps missed <r 32>"
 awg_has_dyn_cps "<b 0xc000000001>" && fail "awg_has_dyn_cps misclassified static <b ...>"
@@ -2750,7 +2761,7 @@ cleanup_stale_iface_status
 [ ! -e "/tmp/warp-healer-iface.zzstale$$.json" ] || { _g_unlock; fail "cleanup_stale_iface_status left stale file"; }
 
 # Affected kmod-amneziawg (1.0.20260329) vs fixed (1.0.20260329-2) protects _probe_awg_unsafe_reuse
-_AWG_CPS_BUG=""
+_AWG_CPS_BUG_FOUND=""
 _PROBE_HAS_DYN_CPS=0
 _PROBE_DEV_APPLIED=0
 _PROBE_MODE="from_uci"
@@ -2762,18 +2773,18 @@ load awg_has_dyn_cps
 load _probe_awg_unsafe_reuse
 load _iface_has_dyn_cps
 _awg_kmod_version() { echo "1.0.20260329"; }
-_AWG_CPS_BUG=""
+_AWG_CPS_BUG_FOUND=""
 _PROBE_HAS_DYN_CPS=1
 awg_has_cps_realloc_bug || { _g_unlock; fail "kmod 1.0.20260329 must trigger CPS realloc protection"; }
 _PROBE_MODE="override"
 _PROBE_DEV_APPLIED=1
 _probe_awg_unsafe_reuse || { _g_unlock; fail "_probe_awg_unsafe_reuse must block reuse on vulnerable kmod + dynamic CPS"; }
 _awg_kmod_version() { echo "1.0.20260329-2"; }
-_AWG_CPS_BUG=""
+_AWG_CPS_BUG_FOUND=""
 _probe_awg_unsafe_reuse && { _g_unlock; fail "_probe_awg_unsafe_reuse must allow reuse on fixed kmod 1.0.20260329-2"; }
 awg_has_cps_realloc_bug && { _g_unlock; fail "kmod 1.0.20260329-2 must not trigger CPS realloc bug"; }
 unset -f _awg_kmod_version
-_AWG_CPS_BUG=""
+_AWG_CPS_BUG_FOUND=""
 _PROBE_HAS_DYN_CPS=0
 
 # Multi-interface pass resets per-interface runtime caches and invokes start_watchdog per section
@@ -2798,5 +2809,308 @@ _CACHED_PROTO_IFACE=""
 _CACHED_PROTO_VAL=""
 unset -f uci
 _g_unlock
+
+# --- New regression tests: D1, D5, D7, D8, D9, N1, N2, N4, N5, Stage 2, upstream, wget installer ---
+
+# D1: _tcp_has_ucode passes trailing semicolon required by ucode import syntax
+load _tcp_has_ucode
+_UCODE_TCP_OK=""
+_UC_ARG="$T/ucode_arg"
+ucode() { printf "%s" "$*" > "$_UC_ARG"; return 0; }
+# shellcheck disable=SC2218
+_tcp_has_ucode || fail "D1: _tcp_has_ucode failed with valid mock"
+grep -q 'import \* as s from "socket";' "$_UC_ARG" || fail "D1: _tcp_has_ucode missing semicolon: $(cat "$_UC_ARG")"
+unset -f ucode
+_UCODE_TCP_OK=""
+rm -f "$_UC_ARG"
+
+# D5: _awg_pkg_kmod_version parses opkg and apk package versions & overrides stale 1.0.20251009
+apk() { return 1; }
+opkg() {
+	[ "$1" = "list-installed" ] && echo "kmod-amneziawg - 6.6.119+1.0.20260329-r2"
+}
+[ "$(_awg_pkg_kmod_version)" = "1.0.20260329-2" ] || fail "D5: opkg kmod version parse failed: $(_awg_pkg_kmod_version)"
+opkg() { return 1; }
+apk() {
+	[ "$1" = "info" ] && echo "kmod-amneziawg-6.12.112.3.1.20260906-r1"
+}
+[ "$(_awg_pkg_kmod_version)" = "3.1.20260906-1" ] || fail "D5: apk kmod version parse failed: $(_awg_pkg_kmod_version)"
+unset -f apk opkg
+
+# D7: now_ts produces monotonic epoch close to date +%s
+now_ts
+_d7_ref=$(date +%s)
+_d7_diff=$(( _NOW - _d7_ref ))
+[ "$_d7_diff" -ge -5 ] && [ "$_d7_diff" -le 5 ] || fail "D7: now_ts drifted from date +%s: _NOW=$_NOW ref=$_d7_ref"
+
+# D8: trap '' USR1 must be installed before acquire_lock
+_d8_trap=$(awk '/^trap .* USR1/{print NR; exit}' "$SRC")
+_d8_lock=$(awk '/^acquire_lock/{print NR; exit}' "$SRC")
+[ -n "$_d8_trap" ] && [ -n "$_d8_lock" ] && [ "$_d8_trap" -lt "$_d8_lock" ] || fail "D8: trap '' USR1 ($_d8_trap) not before acquire_lock ($_d8_lock)"
+
+# D9: _classify_reg_error, fallback host api.cloudflareclient.com, and CF_WARP_PEER_PUB pinning
+load _classify_reg_error
+load read_reg_cooldown
+load record_reg_failure
+load read_probe_acct_file
+load is_valid_b64_key
+load ensure_probe_account
+[ "$(_classify_reg_error 000 "")" = "API unreachable" ] || fail "D9: classify 000"
+[ "$(_classify_reg_error 429 "")" = "rate-limited (HTTP 429)" ] || fail "D9: classify 429"
+[ "$(_classify_reg_error 429 '{"code":1015}')" = "rate-limited (CF 1015)" ] || fail "D9: classify 1015"
+[ "$(_classify_reg_error 403 "")" = "blocked (HTTP 403)" ] || fail "D9: classify 403"
+[ "$(_classify_reg_error 503 "")" = "API error (HTTP 503)" ] || fail "D9: classify 503"
+
+_g_lock
+_D9_OLD_ACCT="${PROBE_ACCT:-}"
+_D9_OLD_CD="${REG_COOLDOWN_FILE:-}"
+PROBE_ACCT="$T/d9.acct"
+REG_COOLDOWN_FILE="$T/d9.cd"
+CF_REG_URLS="https://api.devices.cloudflare.com/v0a4005/reg https://api.cloudflareclient.com/v0a4005/reg"
+CF_REG_RELAY_URL=""
+CF_WARP_PEER_PUB="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+CF_REG_UA="okhttp/3.12.1"
+CF_REG_VERSION="a-6.11-2223"
+DRY_RUN=0
+PROBE_PRIV="" PROBE_PEER_PUB="" PROBE_V4="" PROBE_V6=""
+_D9_URLS="$T/d9_urls"
+: > "$_D9_URLS"
+_D9_PUB_MOCK="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+log_warp_healer() { :; }
+awg() {
+	case "$1" in
+		genkey) echo "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=" ;;
+		pubkey) echo "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=" ;;
+	esac
+}
+curl() {
+	_cu=""
+	for _a in "$@"; do
+		case "$_a" in http://*|https://*) _cu="$_a" ;; esac
+	done
+	printf "%s\n" "$_cu" >> "$_D9_URLS"
+	case "$_cu" in
+		*api.devices.cloudflare.com*) printf "\n000" ;;
+		*api.cloudflareclient.com*)
+			printf '{"id":"mockid","token":"mocktok","config":{"peers":[{"public_key":"%s"}],"interface":{"addresses":{"v4":"172.16.0.2","v6":"2606:4700:110::2"}}}}\n200' "$_D9_PUB_MOCK"
+			;;
+	esac
+}
+jsonfilter() {
+	case "$2" in
+		*@.id*) printf "mockid" ;;
+		*@.token*) printf "mocktok" ;;
+		*public_key*) printf "%s" "$_D9_PUB_MOCK" ;;
+		*addresses.v4*) printf "172.16.0.2" ;;
+		*addresses.v6*) printf "2606:4700:110::2" ;;
+	esac
+}
+# Wrong peer_pub must be rejected
+ensure_probe_account awg && { _g_unlock; fail "D9: accepted mismatched peer_pub"; }
+rm -f "$REG_COOLDOWN_FILE" "$PROBE_ACCT"
+# Correct CF_WARP_PEER_PUB on fallback host must succeed
+_D9_PUB_MOCK="$CF_WARP_PEER_PUB"
+ensure_probe_account awg || { _g_unlock; fail "D9: fallback api.cloudflareclient.com failed"; }
+grep -q "api.cloudflareclient.com/v0a4005/reg" "$_D9_URLS" || { _g_unlock; fail "D9: did not try fallback host"; }
+[ "$PROBE_PEER_PUB" = "$CF_WARP_PEER_PUB" ] || { _g_unlock; fail "D9: wrong PROBE_PEER_PUB=$PROBE_PEER_PUB"; }
+rm -f "$PROBE_ACCT" "$REG_COOLDOWN_FILE" "$_D9_URLS"
+PROBE_ACCT="$_D9_OLD_ACCT"
+REG_COOLDOWN_FILE="$_D9_OLD_CD"
+unset -f awg curl jsonfilter log_warp_healer
+_g_unlock
+
+# N1: _format_node_reject_reason includes user list and current colo
+load normalize_nodes
+[ "$(_format_node_reject_reason exclude "DME" "HEL")" = " (user: DME; current: HEL)" ] || fail "N1: exclude+current format"
+[ "$(_format_node_reject_reason exclude "" "HEL")" = " (current: HEL)" ] || fail "N1: current-only format"
+[ "$(_format_node_reject_reason include "ARN FRA" "")" = " (allowed: ARN, FRA)" ] || fail "N1: include format"
+
+# N2: static listen_port skips redundant ECMP rehash retries in verify_live_after_switch
+load verify_live_after_switch
+_N2_APPLIES=0
+_N2_LOGS=""
+_LAST_STATIC_PORT="51820"
+_LAST_PORT_CHANGE="51820->51820"
+_LAST_HS_AGE="1s"
+_USER_NODES_LOG="DME"
+_CUR_EXCL_COLO_LOG="HEL"
+STOP_REQ=0
+resolve_dev() { echo "zzn2"; }
+get_trace_colo() { echo "HEL"; }
+node_status() { return 1; }
+apply_endpoint_runtime() { _N2_APPLIES=$((_N2_APPLIES + 1)); return 0; }
+log_warp_healer() { _N2_LOGS="$_N2_LOGS
+$1"; }
+verify_live_after_switch zzn2 zzwg cfg0 all exclude "DME HEL" 1.2.3.4 2408 && fail "N2: verify should fail on rejected node"
+[ "$_N2_APPLIES" -eq 0 ] || fail "N2: static listen_port performed $_N2_APPLIES useless ECMP rehash retries"
+case "$_N2_LOGS" in *"static listen_port=51820"*) ;; *) fail "N2: did not log static listen_port skip: $_N2_LOGS" ;; esac
+_LAST_STATIC_PORT="" _LAST_PORT_CHANGE="" _LAST_HS_AGE="" _USER_NODES_LOG="" _CUR_EXCL_COLO_LOG=""
+unset -f resolve_dev get_trace_colo node_status apply_endpoint_runtime log_warp_healer
+
+# N4: MTU clamping and compact light-tier I1
+gen_i1_dns() { printf '<b 0x1122><r 8>'; }
+gen_i1_stun() { printf '<b 0x000100182112a442><r 12>'; }
+gen_i1_sip() { printf '<b 0x534950><r 12>'; }
+gen_i1_quic() { printf '<b 0xc000000001><r 1180>'; }
+awg_supports_i_tags() { return 0; }
+awg_supports_padding() { return 1; }
+awg_supports_random_trailers() { return 0; }
+_n4_t=$(_gen_awg_tier_tuple "max" 1 0 "" 0 0 1280)
+parse_awg_tuple "$_n4_t" || fail "N4: max tuple with mtu=1280 invalid: $_n4_t"
+[ "$_T_JMAX" -le 1160 ] || fail "N4: jmax=$_T_JMAX exceeded mtu-120 (1160): $_n4_t"
+_n4_l=$(_gen_awg_tier_tuple "light" 1 0 "" 0 0 1280)
+parse_awg_tuple "$_n4_l" || fail "N4: light tuple invalid: $_n4_l"
+case "$_T_I1" in *"<r 1180>"*) fail "N4: light tier emitted huge QUIC I1: $_n4_l" ;; esac
+unset -f gen_i1_dns gen_i1_stun gen_i1_sip gen_i1_quic awg_supports_i_tags awg_supports_padding awg_supports_random_trailers
+
+# N5: _select_best_of_worst speed tie-breaker when checks, loss, and RTT (±10ms) tie
+_g_lock
+_BOW2_IF="zzbow2$$"
+_BOW2_CUR="1.1.1.1:2408"
+_BOW2_EP=""
+config_list_foreach() { [ "$2" = "checks" ] && { _eval_check_item "a.example"; _eval_check_item "b.example"; }; }
+check_or_group() { [ "$2" = "a.example" ]; }
+resolve_dev() { echo "$_BOW2_IF"; }
+get_wg_tool() { echo "awg"; }
+awg() { printf 'peerX\t%s\n' "$_BOW2_CUR"; }
+apply_endpoint_runtime() { _BOW2_CUR="$3:$4"; return 0; }
+commit_endpoint_uci() { :; }
+record_switch() { :; }
+save_good_endpoint() { :; }
+rollback_live_endpoint() { _BOW2_CUR="$3"; return 0; }
+get_trace_colo() { echo "HEL"; }
+node_status() { return 0; }
+normalize_nodes() { echo ""; }
+ping_metrics_dev() { echo "32|0"; }
+speed_or_cached() { echo "30000"; }
+log_warp_healer() { :; }
+write_status() { _BOW2_EP="$3"; }
+STOP_REQ=0
+_FB_POOL=""
+_fb_pool_add "2.2.2.2:500" "HEL" "30" "0" "90000" "15"
+_select_best_of_worst "$_BOW2_IF" "cfg0" "wg" "1.1.1.1:2408" "0" "" "1" "disabled" "" || { _g_unlock; fail "N5: speed tie-breaker failed"; }
+[ "$_BOW2_EP" = "2.2.2.2:500" ] || { _g_unlock; fail "N5: faster candidate (90 vs 30 Mbps) did not win tie: $_BOW2_EP"; }
+_g_unlock
+
+# Upstream: MASQUE subnets removed, weighted subnet stats, sibling interface IP exclusion
+_def_subs=$(sed -n 's/^DEFAULT_WARP_SUBNETS="\(.*\)"$/\1/p' "$SRC")
+case " $_def_subs " in
+	*" 162.159.198 "*|*" 162.159.199 "*) fail "Upstream: MASQUE subnets still in DEFAULT_WARP_SUBNETS: $_def_subs" ;;
+esac
+_OLD_SSF="$SUBNET_STATS_FILE"
+SUBNET_STATS_FILE="$T/sub_stats"
+DRY_RUN=0
+subnet_stat_record "162.159.192" 1
+subnet_stat_record "162.159.192" 1
+subnet_stat_record "162.159.195" 0
+subnet_stat_record "162.159.195" 0
+subnet_stat_record "162.159.195" 0
+_sqw=$(subnet_queue_weighted "162.159.195 162.159.192")
+case "$_sqw" in
+	"162.159.192 162.159.195") ;;
+	*) fail "Upstream: subnet_queue_weighted wrong order: $_sqw" ;;
+esac
+rm -f "$SUBNET_STATS_FILE"
+SUBNET_STATS_FILE="$_OLD_SSF"
+
+if [ -d /sys/class/net/lo ]; then
+	_ACTIVE_IFACES="awg10 lo"
+	get_wg_tool() { echo "awg"; }
+	awg() {
+		case "$2" in
+			awg10) printf 'p1\t162.159.192.10:2408\n' ;;
+			lo) printf 'p2\t188.114.96.5:500\n' ;;
+		esac
+	}
+	_sib_ips=$(collect_other_iface_ips "awg10")
+	[ "$_sib_ips" = "188.114.96.5" ] || fail "Upstream: collect_other_iface_ips wrong result: $_sib_ips"
+	unset -f get_wg_tool awg
+fi
+
+# Stage 2 baseline repeats=1 fallback (fixes Stage 1->only bug when repeats=2 has transient miss)
+_g_lock
+_S2F_APPLY=0
+_S2F_EVAL_CALLS=0
+awg_supports_i_tags() { return 1; }
+awg_supports_padding() { return 1; }
+awg_supports_random_trailers() { return 0; }
+awg_has_cps_realloc_bug() { return 1; }
+awg_has_dyn_cps() { return 1; }
+_probe_awg_unsafe_reuse() { return 1; }
+_probe_clear_peer() { :; }
+uci() { return 1; }
+awg() { :; }
+resolve_dev() { echo "zzs2f"; }
+init_awg_history() { :; }
+awg_history_file() { echo "$T/empty_s2f_hist"; }
+pick_test_endpoints() { echo "9.9.9.9:2408"; }
+setup_probe_iface() { return 0; }
+cleanup_probe_iface() { :; }
+probe_endpoint_handshake() { return 0; }
+get_trace_colo() { echo "HEL"; }
+node_status() { return 0; }
+check_iface_strict() { return 0; }
+backup_initial_awg_once() { :; }
+write_status() { :; }
+log_warp_healer() { :; }
+sleep_interruptible() { return 0; }
+soak_confirmed() { return 0; }
+save_awg_history() { :; }
+verify_live_after_switch() { return 0; }
+ping_metrics_dev() { echo "25|0"; }
+speed_kbps_dev() { echo "50000"; }
+eval_awg_profile() {
+	_S2F_EVAL_CALLS=$((_S2F_EVAL_CALLS + 1))
+	# Fail first baseline repeats=2 (${10}=2), succeed when retried with repeats=1 (${10}=1)
+	[ "${10:-1}" -eq 2 ] && return 1
+	_EVAL_RTT_MS=25
+	_EVAL_SPEED_KBPS=50000
+	return 0
+}
+apply_awg_params_soft() { return 1; }
+apply_awg_params() { _S2F_APPLY=$((_S2F_APPLY + 1)); return 0; }
+_POLISH_ONLY=0
+STOP_REQ=0
+run_awg_autotune zzs2f zzsect all disabled "" zzwg 0 "1.2.3.4:2408" || { _g_unlock; fail "Stage 2 repeats=1 baseline fallback failed"; }
+[ "$_S2F_EVAL_CALLS" -ge 3 ] || { _g_unlock; fail "Stage 2 aborted instead of falling back to repeats=1 (eval calls=$_S2F_EVAL_CALLS)"; }
+rm -f /tmp/warp-healer-awg-cands
+_g_unlock
+
+# install.sh wget-only flow (direct SHA256SUMS without curl or GitHub API)
+if [ -f "$INSTALL_SRC" ] && [ -e "$T/inst_opkg/bin/sha256sum" ]; then
+	_iw="$T/inst_wget"
+	mkdir -p "$_iw/bin" "$_iw/dl" "$_iw/opkg-lists" "$_iw/etc_init" "$_iw/cache"
+	cp -a "$T/inst_opkg/bin/." "$_iw/bin/"
+	rm -f "$_iw/bin/curl"
+	cp -a "$T/inst_opkg/dl/." "$_iw/dl/"
+	cp "$T/inst_opkg/etc_init/rpcd" "$_iw/etc_init/rpcd"
+	cat > "$_iw/bin/wget" <<'WEOF'
+#!/bin/sh
+out="" url=""
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		-O) out="$2"; shift 2 ;;
+		-q) shift ;;
+		--header=*) shift ;;
+		*) url="$1"; shift ;;
+	esac
+done
+case "$url" in
+	*/releases/latest/download/SHA256SUMS) cp "${MOCK_DL}/SHA256SUMS" "$out" ;;
+	*/releases/latest/download/*.ipk) cp "${MOCK_DL}/${url##*/}" "$out" ;;
+	*) exit 1 ;;
+esac
+WEOF
+	chmod +x "$_iw/bin/wget"
+	sed -e "s#/var/opkg-lists#$_iw/opkg-lists#g" \
+	    -e "s#/etc/init.d/rpcd#$_iw/etc_init/rpcd#g" \
+	    -e "s#/tmp/luci-#$_iw/cache/luci-#g" \
+	    "$INSTALL_SRC" > "$_iw/install_wget.sh"
+	: > "$_iw/opkg.log"
+	PATH="$_iw/bin" TMPDIR="$_iw" MOCK_DL="$_iw/dl" MOCK_OPKG_LOG="$_iw/opkg.log" MOCK_OPKG_LISTS="$_iw/opkg-lists" \
+		sh "$_iw/install_wget.sh" </dev/null >/dev/null || fail "install.sh wget-only direct SHA256SUMS flow failed"
+	grep -q '^install .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk$' "$_iw/opkg.log" || \
+		fail "install.sh wget-only install list wrong: $(cat "$_iw/opkg.log")"
+fi
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"
