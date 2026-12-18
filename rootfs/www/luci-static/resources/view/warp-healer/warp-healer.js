@@ -34,7 +34,7 @@ var callWhAction = rpc.declare({
 });
 
 return view.extend({
-	appVersion: '1.1.11',
+	appVersion: '1.1.12',
 	pendingOps: {},
 	_notifiedUpdateVer: '',
 	ifaceProtoMap: {},
@@ -204,11 +204,15 @@ return view.extend({
 		var self = this;
 		if (!force && self.pollInFlight)
 			return Promise.resolve();
+		self.pollSeq = (self.pollSeq || 0) + 1;
+		var mySeq = self.pollSeq;
 		self.pollInFlight = true;
 		return Promise.all([
 			callWhStatus().catch(function () { return undefined; }),
 			callWhLog().catch(function () { return undefined; })
 		]).then(function (res) {
+			if (mySeq !== self.pollSeq)
+				return;
 			self.pollInFlight = false;
 			var statusObj = (res[0] !== undefined) ? res[0] : self.lastStatus;
 			var logText = (res[1] !== undefined) ? res[1] : self.lastLog;
@@ -224,7 +228,7 @@ return view.extend({
 				var opIf = opKeys[k];
 				var op = self.pendingOps[opIf];
 				var opAge = nowMs - op.startedAt;
-				var maxWait = (op.action === 'autotune' || op.action === 'switch' || op.action === 'switch_node') ? 600000 : 120000;
+				var maxWait = (op.action === 'autotune' || op.action === 'switch' || op.action === 'switch_node') ? 600000 : ((op.action === 'use_ep' || op.action === 'restore') ? 180000 : 120000);
 				var matchedItem = null;
 				for (var i = 0; i < items.length; i++) {
 					if (items[i].iface === opIf) {
@@ -238,14 +242,18 @@ return view.extend({
 						op.seenActive = true;
 						continue;
 					}
-					if (op.seenActive || (Number(it.updated_epoch || 0) > op.baseEpoch && opAge > 1200)) {
+					var curEpoch = Number(it.updated_epoch || 0);
+					var curMsg = it.message || '';
+					var changed = (curEpoch > op.baseEpoch) || (curEpoch === op.baseEpoch && curMsg !== (op.baseMsg || ''));
+					if (op.seenActive || (changed && opAge > 1200)) {
 						delete self.pendingOps[opIf];
 						var epLabel = (it.endpoint || '—') + (it.colo ? ' (' + it.colo + ')' : '');
-						var loc = self.translateStatusMsg(it.message || '');
-						var rawMsg = it.message || '';
+						var loc = self.translateStatusMsg(curMsg);
+						var rawMsg = curMsg;
 						if (op.action === 'switch_node') {
-							if (it.state === 'error' || rawMsg === 'No other node found; kept current' ||
-							    rawMsg === 'Cannot determine current node; kept current' || rawMsg === 'Cannot determine current node') {
+							if (it.state === 'error' ||
+							    rawMsg.indexOf('No other node found; kept current') === 0 ||
+							    rawMsg.indexOf('Cannot determine current node') === 0) {
 								ui.addNotification(null, E('p', _('%s: another node was not found (%s).').format(opIf, loc)), 'warning');
 							} else if (it.state === 'fallback') {
 								ui.addNotification(null, E('p', _('%s: switched to reserve node %s (%s).').format(opIf, epLabel, loc)), 'warning');
@@ -255,9 +263,10 @@ return view.extend({
 						} else if (op.action === 'switch') {
 							if (rawMsg.indexOf('Best partial match active') === 0) {
 								ui.addNotification(null, E('p', _('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc)), 'info');
-							} else if (it.state === 'error' || rawMsg === 'Manual endpoint switch failed; kept current' ||
-							    rawMsg === 'Manual endpoint switch failed' || rawMsg === 'No working WARP endpoint found' ||
-							    rawMsg === 'Kept basic working tunnel (no strict match)' ||
+							} else if (it.state === 'error' ||
+							    rawMsg.indexOf('Manual endpoint switch failed') === 0 ||
+							    rawMsg.indexOf('No working WARP endpoint found') === 0 ||
+							    rawMsg.indexOf('Kept basic working tunnel (no strict match)') === 0 ||
 							    rawMsg.indexOf('Best partial match kept') === 0 ||
 							    rawMsg.indexOf('Checks fail on this path; tunnel kept') === 0) {
 								ui.addNotification(null, E('p', _('%s: no better endpoint found (%s).').format(opIf, loc)), 'warning');
@@ -265,6 +274,20 @@ return view.extend({
 								ui.addNotification(null, E('p', _('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc)), 'warning');
 							} else {
 								ui.addNotification(null, E('p', _('%s: switched endpoint to %s.').format(opIf, epLabel)), 'info');
+							}
+						} else if (op.action === 'use_ep') {
+							if (it.state === 'error' || rawMsg.indexOf('Manual endpoint switch failed') === 0) {
+								ui.addNotification(null, E('p', _('%s: no better endpoint found (%s).').format(opIf, loc)), 'warning');
+							} else if (it.state === 'fallback') {
+								ui.addNotification(null, E('p', _('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc)), 'warning');
+							} else {
+								ui.addNotification(null, E('p', _('%s: switched endpoint to %s.').format(opIf, epLabel)), 'info');
+							}
+						} else if (op.action === 'restore') {
+							if (it.state === 'ok') {
+								ui.addNotification(null, E('p', _('%s: all checks passed (%s).').format(opIf, epLabel)), 'info');
+							} else {
+								ui.addNotification(null, E('p', _('%s: check finished with warning (%s).').format(opIf, loc)), 'warning');
 							}
 						} else if (op.action === 'autotune') {
 							if (it.state === 'ok') {
@@ -339,7 +362,8 @@ return view.extend({
 				}
 			}
 		}).catch(function () {
-			self.pollInFlight = false;
+			if (mySeq === self.pollSeq)
+				self.pollInFlight = false;
 		});
 	},
 
@@ -347,12 +371,14 @@ return view.extend({
 		var self = this;
 		if (actionTag && iface) {
 			var baseEpoch = 0;
+			var baseMsg = '';
 			var curData = self.lastStatus;
 			if (curData && typeof curData === 'object') {
 				var curList = Array.isArray(curData.interfaces) ? curData.interfaces : (curData.iface ? [curData] : []);
 				for (var i = 0; i < curList.length; i++) {
 					if (curList[i].iface === iface) {
 						baseEpoch = Number(curList[i].updated_epoch || 0);
+						baseMsg = curList[i].message || '';
 						break;
 					}
 				}
@@ -361,6 +387,7 @@ return view.extend({
 				action: actionTag,
 				startedAt: Date.now(),
 				baseEpoch: baseEpoch,
+				baseMsg: baseMsg,
 				seenActive: false
 			};
 		}

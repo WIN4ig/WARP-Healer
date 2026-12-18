@@ -507,6 +507,7 @@ load revert_soft_pendings
 load cleanup_all
 ifup() { :; }
 cleanup_probe_iface() { :; }
+_cleanup_live_probe_rule() { :; }
 release_lock() { :; }
 get_wg_tool() { return 1; }
 log_warp_healer() { :; }
@@ -568,13 +569,18 @@ rm -f "$CD"
 load target_recovery
 load budget_window_secs
 load rand_u32
+load pick_word
+load shuffle_words
 _probe_clear_peer() { "$1" set "$PROBE_IFACE" peer "$PROBE_PEER_PUB" remove 2>/dev/null || true; }
 setup_probe_iface() { return 0; }
 pick_test_endpoints() { echo "1.1.1.1:443 2.2.2.2:443 3.3.3.3:443"; }
+resolve_dev() { echo "$1"; }
 endpoint_is_damped() { return 1; }
 cleanup_probe_iface() { :; }
 awg() { return 0; }
 record_probe_result() { :; }
+WARP_SUBNETS=""
+PRIMARY_PORTS="2408 500 1701 4500"
 ZZTGT="zztarget.$$"
 TBF=/tmp/warp-healer-target-budget-"$ZZTGT"
 _BUDGET_WAS="$TBF"
@@ -885,14 +891,18 @@ _PSC_IFACE=""
 # --- the lock: a stale lock and concurrent starters must yield exactly one owner -----------
 # Each starter runs in its own process whose cmdline names the script, as the daemon's does:
 # a shared $$ would make the PID-reuse check judge the live owner stale.
+load _acquire_lock_once
 load acquire_lock
 LOCK_DIR="$T/locktest"
 LOCK_MODE=""
 DRY_RUN=0
+DAEMON_MODE=0
 cat > "$T/warp-healer-lockrig.sh" <<LOCK_EOF
 LOCK_DIR="$T/locktest"
 LOCK_MODE=""
 DRY_RUN=0
+DAEMON_MODE=0
+$(extract _acquire_lock_once)
 $(extract acquire_lock)
 acquire_lock && { echo x >> "$T/owners"; sleep 1; }
 LOCK_EOF
@@ -1451,6 +1461,8 @@ _ps_reset_state() {
 
 stop_watchdog() { :; }
 start_watchdog() { :; }
+_setup_live_probe_rule() { :; }
+_cleanup_live_probe_rule() { :; }
 config_get() {
 	case "$3" in
 		iface) eval "$1=\"\$_ps_if\"" ;;
@@ -2130,6 +2142,8 @@ uci() {
 		*) return 0 ;;
 	esac
 }
+# P4: isolate tools-only fallback from real host kmod-amneziawg 3.x (e.g. OpenWrt 25.12 routers)
+_awg_kmod_version() { return 1; }
 awg_has_cps_realloc_bug || fail "AWG 1.5 must report awg_has_cps_realloc_bug=0"
 # Boundary at 1.0.20260329 vs 1.0.20260329-2 / 1.0.20260611 / 3.x (jp_spec_setup fixed)
 _AWG_CPS_BUG_FOUND="" _AWG_HAS_PADDING=0
@@ -2148,7 +2162,8 @@ _AWG_CPS_BUG_FOUND="" _AWG_HAS_PADDING=1
 _awg_kmod_version() { echo "3.1.20260812"; }
 awg_has_cps_realloc_bug && fail "kernel 3.1.20260812 must disable cps realloc guard even with older tools"
 _AWG_CPS_BUG_FOUND="" _AWG_HAS_PADDING=""
-load _awg_kmod_version
+# Keep stubbed _awg_kmod_version returning 1 for the AWG 1.5 probe lifecycle check below
+_awg_kmod_version() { return 1; }
 awg_has_dyn_cps "<b 0xc000000001><r 32>" || fail "awg_has_dyn_cps missed <r 32>"
 awg_has_dyn_cps "<b 0xc000000001>" && fail "awg_has_dyn_cps misclassified static <b ...>"
 _OVR_JC=4; _OVR_JMIN=40; _OVR_JMAX=70; _OVR_I1="<b 0xc000000001><r 32>"
@@ -2496,6 +2511,8 @@ resolve_dev() { echo "$_SN_IF"; }
 section_has_checks() { return 0; }
 stop_watchdog() { :; }
 start_watchdog() { :; }
+_setup_live_probe_rule() { :; }
+_cleanup_live_probe_rule() { :; }
 awg() { printf 'peerX\t162.159.192.10:2408\n'; }
 drain_drop_queue() { :; }
 refresh_status_pool_json() { :; }
@@ -2757,8 +2774,11 @@ clear_pending_action_flags || { _g_unlock; fail "clear_pending_action_flags with
 }
 : > "/tmp/warp-healer-iface.zzstale$$.json"
 _ACTIVE_IFACES="awg_keep"
+_CS_REBUILT=0
+rebuild_status_json() { _CS_REBUILT=$((_CS_REBUILT + 1)); }
 cleanup_stale_iface_status
 [ ! -e "/tmp/warp-healer-iface.zzstale$$.json" ] || { _g_unlock; fail "cleanup_stale_iface_status left stale file"; }
+[ "$_CS_REBUILT" -eq 1 ] || { _g_unlock; fail "L9: cleanup_stale_iface_status did not call rebuild_status_json"; }
 
 # Affected kmod-amneziawg (1.0.20260329) vs fixed (1.0.20260329-2) protects _probe_awg_unsafe_reuse
 _AWG_CPS_BUG_FOUND=""
@@ -3117,5 +3137,116 @@ WEOF
 	grep -q '^install .*/warp-healer_1.1.4-1_all.ipk .*/luci-app-warp-healer_1.1.4-1_all.ipk$' "$_iw/opkg.log" || \
 		fail "install.sh wget-only install list wrong: $(cat "$_iw/opkg.log")"
 fi
+
+# --- v1.1.12 audit regression checks (K1-K14, L5, L6, P1, P3) ------------------------------
+# K2: _tcp_probe_ucode must reject synchronous connect errors and POLLERR/POLLHUP/missing peername
+_tcp_src=$(extract _tcp_probe_ucode)
+printf "%s" "$_tcp_src" | grep -q 'EINPROGRESS' || fail "K2: _tcp_probe_ucode missing EINPROGRESS check"
+printf "%s" "$_tcp_src" | grep -q 'POLLERR' || fail "K2: _tcp_probe_ucode missing POLLERR check"
+printf "%s" "$_tcp_src" | grep -q 'peername' || fail "K2: _tcp_probe_ucode missing peername check"
+
+# K3: is_valid_ipv6 must be defined before is_valid_endpoint for POSIX sh CLI parsing
+_v6_ln=$(grep -n '^is_valid_ipv6() {' "$SRC" | head -n1 | cut -d: -f1)
+_ep_ln=$(grep -n '^is_valid_endpoint() {' "$SRC" | head -n1 | cut -d: -f1)
+[ -n "$_v6_ln" ] && [ -n "$_ep_ln" ] && [ "$_v6_ln" -lt "$_ep_ln" ] || fail "K3: is_valid_ipv6 ($_v6_ln) must precede is_valid_endpoint ($_ep_ln)"
+
+# K4: _awg_set_profile must skip empty i2..i5 and record rc when stderr is empty
+load _awg_set_profile
+_awg_dump_field() { echo ""; }
+awg_supports_i_tags() { return 0; }
+awg_supports_random_trailers() { return 0; }
+awg_supports_padding() { return 0; }
+_k4_log="$T/k4.log"
+awg() { printf "%s\n" "$*" > "$_k4_log"; return 7; }
+_AWG_SET_ERR=""
+_awg_set_profile awg0 4 40 70 "" "" "" "" "" 0 "" && fail "K4: expected failure rc=7"
+[ "$_AWG_SET_ERR" = "rc=7" ] || fail "K4: expected _AWG_SET_ERR='rc=7', got '$_AWG_SET_ERR'"
+grep -q ' i1 ' "$_k4_log" && fail "K4: _awg_set_profile passed empty i1: $(cat "$_k4_log")"
+grep -q ' i2 ' "$_k4_log" && fail "K4: _awg_set_profile passed empty i2: $(cat "$_k4_log")"
+
+# K5: verify_live_after_switch must not gate node_status behind retry_c == 0
+extract verify_live_after_switch | grep -q 'retry_c.*-eq 0.*node_status' && fail "K5: verify_live_after_switch still skips node_status on retry_c=1"
+
+# K8: _save_awg_uci_state with clear_awg=1 deletes awg_* keys even when jc is empty
+load _save_awg_uci_state
+_k8_log="$T/k8.log"
+: > "$_k8_log"
+uci() { printf "%s\n" "$*" >> "$_k8_log"; return 0; }
+awg_applied_file() { echo "$T/k8.applied"; }
+: > "$T/k8.applied"
+_save_awg_uci_state zz8 zzwg8 "" "" "" "" "" "" "" "" "" "" "0" "" 1
+grep -q '^-q delete network.zz8.awg_jc$' "$_k8_log" || fail "K8: clear_awg=1 did not delete awg_jc"
+grep -q '^commit network$' "$_k8_log" || fail "K8: clear_awg=1 did not commit network"
+[ ! -e "$T/k8.applied" ] || fail "K8: clear_awg=1 did not remove .applied file"
+
+# K13: --diag and --drop-endpoint dispatch must sit above the ENABLED != 1 exit guard
+_diag_ln=$(grep -n '^if \[ "\$_CLI_DIAG" -eq 1 \]; then' "$SRC" | head -n1 | cut -d: -f1)
+_drop_ln=$(grep -n '^if \[ -n "\$_CLI_DROP_IFACE" \]; then' "$SRC" | head -n1 | cut -d: -f1)
+_en_ln=$(grep -n '^if \[ "\$ENABLED" != "1" \] && \[ "\$DRY_RUN" -eq 0 \]; then' "$SRC" | head -n1 | cut -d: -f1)
+[ -n "$_diag_ln" ] && [ -n "$_drop_ln" ] && [ -n "$_en_ln" ] && [ "$_diag_ln" -lt "$_en_ln" ] && [ "$_drop_ln" -lt "$_en_ln" ] || \
+	fail "K13: CLI --diag/--drop-endpoint ($_diag_ln/$_drop_ln) must precede ENABLED guard ($_en_ln)"
+
+# L5: dns_cache_get NEG check & dns_forget_host preserves NEG/NEG_AAAA
+load dns_cache_get
+load dns_forget_host
+_l5_dev="zzdns$$"
+_l5_f="/tmp/warp-healer-dns.${_l5_dev}"
+now_ts
+DNS_TTL_S=60; DNS_NEG_TTL_S=60; DNS_NA_TTL_S=300
+printf "example.test|NEG|-|%s\nexample.test|NEG_AAAA|-|%s\nexample.test|A|1.2.3.4|%s\n" "$_NOW" "$_NOW" "$_NOW" > "$_l5_f"
+_got_a=$(dns_cache_get "$_l5_dev" "example.test" "A") || { rm -f "$_l5_f"; fail "L5: dns_cache_get A failed with valid A entry"; }
+[ "$_got_a" = "1.2.3.4" ] || { rm -f "$_l5_f"; fail "L5: dns_cache_get A returned '$_got_a' instead of 1.2.3.4"; }
+dns_forget_host "$_l5_dev" "example.test"
+grep -q '^example.test|NEG|-' "$_l5_f" || { rm -f "$_l5_f"; fail "L5: dns_forget_host wiped NEG entry"; }
+grep -q '^example.test|NEG_AAAA|-' "$_l5_f" || { rm -f "$_l5_f"; fail "L5: dns_forget_host wiped NEG_AAAA entry"; }
+grep -q '^example.test|A|1.2.3.4' "$_l5_f" && { rm -f "$_l5_f"; fail "L5: dns_forget_host kept stale A entry"; }
+if _got_a=$(dns_cache_get "$_l5_dev" "example.test" "A" 2>/dev/null); then
+	rm -f "$_l5_f"; fail "L5: dns_cache_get A matched NEG row and returned '$_got_a'"
+fi
+rm -f "$_l5_f"
+
+# L6: subnet_queue_weighted uses ratio tiers so 1 ok / 50 fails is NOT stuck in good
+load subnet_queue_weighted
+SUBNET_STATS_FILE="$T/substats"
+printf "198.51.100|1|50\n203.0.113|5|0\n192.0.2|1|1\n" > "$SUBNET_STATS_FILE"
+_sq_out=$(subnet_queue_weighted "198.51.100 192.0.2 203.0.113")
+[ "$_sq_out" = "192.0.2 203.0.113 198.51.100" ] || [ "$_sq_out" = "203.0.113 192.0.2 198.51.100" ] || fail "L6: unexpected ratio ordering '$_sq_out'"
+
+# P3: target_recovery uses adaptive max_n=15 on fails=0 when WARP_SUBNETS is populated
+load target_recovery
+load budget_window_secs
+load rand_u32
+load pick_word
+load shuffle_words
+setup_probe_iface() { return 0; }
+cleanup_probe_iface() { :; }
+_probe_clear_peer() { :; }
+resolve_dev() { echo "$1"; }
+endpoint_is_damped() { return 1; }
+log_warp_healer() { :; }
+record_probe_result() { :; }
+awg() { return 0; }
+pick_test_endpoints() { echo "1.1.1.1:443 2.2.2.2:443 3.3.3.3:443 4.4.4.4:443 5.5.5.5:443 6.6.6.6:443"; }
+WARP_SUBNETS="162.159.192 162.159.193 162.159.195 188.114.96 188.114.97 188.114.98 188.114.99 8.6.112 8.34.70 8.34.146 8.35.211 8.39.125 8.39.204 8.39.214 8.47.69 162.159.194"
+PRIMARY_PORTS="2408 500 1701 4500"
+_p3_n=0
+probe_endpoint_handshake() { _p3_n=$((_p3_n + 1)); return 1; }
+rm -f "$TBF"
+target_recovery "$ZZTGT" zzsect all disabled "" zzwg awg "9.9.9.9:443" || true
+[ "$_p3_n" -eq 15 ] || fail "P3: expected fails=0 target_recovery to probe 15 subnets, got $_p3_n"
+printf "0|1\n" > "$TBF"
+_p3_n=0
+target_recovery "$ZZTGT" zzsect all disabled "" zzwg awg "9.9.9.9:443" || true
+[ "$_p3_n" -eq 5 ] || fail "P3: expected fails=1 target_recovery to probe 5 endpoints, got $_p3_n"
+printf "0|2\n" > "$TBF"
+_p3_n=0
+target_recovery "$ZZTGT" zzsect all disabled "" zzwg awg "9.9.9.9:443" || true
+[ "$_p3_n" -eq 3 ] || fail "P3: expected fails=2 target_recovery to probe 3 endpoints, got $_p3_n"
+rm -f "$TBF"
+WARP_SUBNETS=""
+
+# K14: install.sh apk branch includes apk update and --reinstall check
+grep -q 'apk update' "$INSTALL_SRC" || fail "K14: install.sh missing apk update"
+grep -q -- '--reinstall' "$INSTALL_SRC" || fail "K14: install.sh missing --reinstall handling"
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"

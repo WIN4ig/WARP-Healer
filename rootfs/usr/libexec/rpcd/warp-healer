@@ -101,6 +101,16 @@ case "${1:-}" in
 					iface=$(printf '%s' "$input" | jsonfilter -e '@.iface' 2>/dev/null || true)
 					ep=$(printf '%s' "$input" | jsonfilter -e '@.endpoint' 2>/dev/null || true)
 				fi
+				case "$op" in
+					trigger|force-switch|force-switch-node|force-autotune|restore-awg|use-endpoint)
+						_wh_en=$("$UCI_BIN" -q get warp-healer.main.enabled 2>/dev/null || true)
+						[ -n "$_wh_en" ] || _wh_en=$("$UCI_BIN" -q get 'warp-healer.@warp-healer[0].enabled' 2>/dev/null || true)
+						if [ "$_wh_en" = "0" ]; then
+							printf '%s\n' '{"ok":false,"error":"service disabled"}'
+							exit 0
+						fi
+						;;
+				esac
 				rc=0
 				case "$op" in
 					trigger|force-switch|force-switch-node|force-autotune)

@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=warp-healer
-PKG_VERSION:=1.1.11
+PKG_VERSION:=1.1.12
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=WARP-Healer contributors
@@ -71,6 +71,8 @@ define Package/warp-healer/postinst
 	if [ "$$was" = "1" ]; then
 		/etc/init.d/warp-healer enable
 		/etc/init.d/warp-healer restart
+	else
+		rm -f /tmp/warp-healer-status.json
 	fi
 }
 exit 0
@@ -131,6 +133,16 @@ define Package/luci-app-warp-healer/postinst
 exit 0
 endef
 
+define Package/luci-app-warp-healer/postrm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	/etc/init.d/rpcd reload 2>/dev/null || true
+	rm -f /tmp/luci-indexcache* 2>/dev/null
+	rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
+}
+exit 0
+endef
+
 define Package/luci-i18n-warp-healer-ru
   SECTION:=luci
   CATEGORY:=LuCI
@@ -148,6 +160,24 @@ endef
 define Package/luci-i18n-warp-healer-ru/install
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/i18n
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/rootfs/usr/lib/lua/luci/i18n/warp-healer.ru.lmo $(1)/usr/lib/lua/luci/i18n/
+endef
+
+define Package/luci-i18n-warp-healer-ru/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	rm -f /tmp/luci-indexcache* 2>/dev/null
+	rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
+}
+exit 0
+endef
+
+define Package/luci-i18n-warp-healer-ru/postrm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	rm -f /tmp/luci-indexcache* 2>/dev/null
+	rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
+}
+exit 0
 endef
 
 define Build/Prepare

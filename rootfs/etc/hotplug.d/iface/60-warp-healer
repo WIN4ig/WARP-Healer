@@ -2,6 +2,7 @@
 
 [ "$ACTION" = "ifup" ] || exit 0
 [ "$INTERFACE" = "loopback" ] && exit 0
+[ "$INTERFACE" = "lan" ] && exit 0
 
 if uci -q get warp-healer.main >/dev/null 2>&1; then
 	enabled=$(uci -q get warp-healer.main.enabled)
@@ -28,5 +29,5 @@ echo "$$" > "$STAMP"
 	[ "$cur" = "$$" ] || exit 0
 	rm -f "$STAMP"
 	/usr/bin/warp-healer --recheck >/dev/null 2>&1
-) &
+) </dev/null >/dev/null 2>&1 &
 exit 0

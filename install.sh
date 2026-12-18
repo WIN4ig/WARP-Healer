@@ -3,7 +3,7 @@
 #
 #   wget -qO- https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
 #   sh install.sh              # same, from a local copy: latest release
-#   sh install.sh v1.1.11      # pin a release tag
+#   sh install.sh v1.1.12      # pin a release tag
 #   WARP_HEALER_RU=1 sh install.sh     # non-interactive: 1=install ru, 0=skip prompt
 #   WARP_HEALER_FORCE=1 sh install.sh  # force re-download and reinstall same versions
 #
@@ -198,6 +198,10 @@ if [ -n "$assets" ]; then
 			esac
 		elif _dl_file "$sums_url" "$TMP/SHA256SUMS" && [ -s "$TMP/SHA256SUMS" ]; then
 			sums=$(cat "$TMP/SHA256SUMS" 2>/dev/null || true)
+		else
+			echo "warp-healer: cannot download $sums_url (network error or HTTP error)" >&2
+			echo "warp-healer: refusing to install unverified packages" >&2
+			exit 1
 		fi
 		rm -f "$TMP/SHA256SUMS"
 	fi
@@ -230,7 +234,17 @@ if [ -n "$assets" ]; then
 	fi
 
 	if [ "$PKG_MGR" = "apk" ]; then
-		apk add --allow-untrusted "$TMP"/*.apk
+		set -- --allow-untrusted
+		if [ "${WARP_HEALER_FORCE:-0}" = "1" ]; then
+			apk add --help 2>&1 | grep -q -- '--reinstall' && set -- "$@" --reinstall
+		fi
+		if [ ! -d /var/cache/apk ] || [ -z "$(ls -A /var/cache/apk 2>/dev/null || true)" ]; then
+			apk update || true
+		fi
+		if ! apk add "$@" "$TMP"/*.apk; then
+			apk update || true
+			apk add "$@" "$TMP"/*.apk
+		fi
 	else
 		set --
 		for pat in "warp-healer" "luci-app-warp-healer" "luci-i18n-warp-healer-ru"; do
@@ -249,11 +263,7 @@ if [ -n "$assets" ]; then
 		fi
 	fi
 
-	# the package's postinst already enables and restarts the service; only the LuCI cache
-	# needs a nudge here (a second restart would kill the pass postinst just started)
-	/etc/init.d/rpcd reload 2>/dev/null || true
-	rm -f /tmp/luci-indexcache* 2>/dev/null || true
-	rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
+	# Package postinst scripts already restart the service, reload rpcd, and clear LuCI caches.
 fi
 
 if [ "$PKG_MGR" = "apk" ]; then
