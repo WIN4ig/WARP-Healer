@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=warp-healer
-PKG_VERSION:=1.1.16
+PKG_VERSION:=1.1.17
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=WARP-Healer contributors
@@ -126,7 +126,13 @@ endef
 define Package/luci-app-warp-healer/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
-	/etc/init.d/rpcd reload 2>/dev/null || true
+	/etc/init.d/rpcd stop 2>/dev/null || true
+	_i=0
+	while pidof rpcd >/dev/null 2>&1 && [ "$$_i" -lt 6 ]; do
+		sleep 1
+		_i=$$((_i + 1))
+	done
+	/etc/init.d/rpcd start 2>/dev/null || true
 	rm -f /tmp/luci-indexcache* 2>/dev/null
 	rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
 }
@@ -136,7 +142,13 @@ endef
 define Package/luci-app-warp-healer/postrm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
-	/etc/init.d/rpcd reload 2>/dev/null || true
+	/etc/init.d/rpcd stop 2>/dev/null || true
+	_i=0
+	while pidof rpcd >/dev/null 2>&1 && [ "$$_i" -lt 6 ]; do
+		sleep 1
+		_i=$$((_i + 1))
+	done
+	/etc/init.d/rpcd start 2>/dev/null || true
 	rm -f /tmp/luci-indexcache* 2>/dev/null
 	rm -rf /tmp/luci-modulecache/* 2>/dev/null || true
 }

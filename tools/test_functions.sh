@@ -180,7 +180,7 @@ load json_esc
 [ "$(json_esc "$(printf 'a\tb')")" = "a b" ] || fail "json_esc tab"
 # Fast-path equivalence against full tr|tr|sed across safe, control, UTF-8, and metachar inputs
 _je_legacy() {
-	printf "%s" "$1" | tr -d '\000-\010\013-\037\177' | tr '\t\r\n' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+	printf "%s" "$1" | tr -d '\000-\010\013\014\016-\037\177' | tr '\t\r\n' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 for _je_s in \
 	"" \
@@ -648,6 +648,7 @@ if [ -d /proc ] && [ -d /sys/class/net/lo ]; then
 	_g_lock
 	load _save_awg_uci_state
 	load _awg_set_profile
+	load _awg_dump_field
 	load apply_awg_params_soft
 	load format_awg_desc
 	load format_awg_tuple
@@ -3474,5 +3475,40 @@ if _select_best_of_worst zzh1 cfg0 wg "1.1.1.1:2408" "0" "" "0" "disabled" ""; t
 fi
 [ "$_H1_LIVE" -eq 0 ] || { _g_unlock; fail "M1: _select_best_of_worst applied 0/N candidate live"; }
 _g_unlock
+
+# Next iteration regressions: sort fails key, json_esc CR->space, _fb_pool_add signed int, eval_awg_profile run_speed=0
+_f_in="$T/fails.in"; _f_out="$T/fails.out"
+printf "1.1.1.1:500|HEL|20|0|2\n2.2.2.2:500|HEL|25|0|0\n" > "$_f_in"
+sort_good_pool_file "$_f_in" "$_f_out" 8 || fail "fails sort failed"
+[ "$(sed -n '1s/|.*//p' "$_f_out")" = "2.2.2.2:500" ] || fail "fails=2 beat fails=0: $(cat "$_f_out")"
+
+load json_esc
+_cr_out=$(json_esc "$(printf 'a\rb')")
+[ "$_cr_out" = "a b" ] || fail "json_esc dropped CR instead of space: '$_cr_out'"
+
+_FB_POOL=""
+_fb_pool_add "3.3.3.3:500" "HEL" "30" "0" "10000" "--"
+_fb_pool_add "3.3.3.3:2408" "HEL" "20" "0" "10000" "1-2"
+case "$_FB_POOL" in *"3.3.3.3:500"*) ;; *) fail "_fb_pool_add broke on malformed score: $_FB_POOL" ;; esac
+
+load eval_awg_profile
+_EV_SPD_CALLED=0
+PROBE_IFACE="wh_probe"
+STOP_REQ=0
+_OVR_JC=4; _OVR_JMIN=40; _OVR_JMAX=70; _OVR_I1=""; _OVR_I2=""; _OVR_I3=""; _OVR_I4=""; _OVR_I5=""
+setup_probe_iface() { return 0; }
+_probe_awg_unsafe_reuse() { return 1; }
+awg_has_cps_realloc_bug() { return 1; }
+awg() { return 0; }
+_probe_clear_peer() { return 0; }
+probe_endpoint_handshake() { return 0; }
+get_trace_colo() { echo "HEL"; }
+node_status() { return 0; }
+normalize_nodes() { echo ""; }
+check_iface_strict() { _EV_RUN_SPD="$5"; return 0; }
+ping_avg_ms_dev() { echo "30"; }
+speed_kbps_dev() { _EV_SPD_CALLED=1; echo "50000"; }
+eval_awg_profile zzev cfg0 all disabled "" 1.1.1.1 500 1 0 1 0 || fail "eval_awg_profile run_speed=0 failed"
+[ "$_EV_SPD_CALLED" -eq 0 ] && [ "${_EV_RUN_SPD:-}" = "0" ] && [ "$_EVAL_SPEED_KBPS" -eq 0 ] || fail "eval_awg_profile run_speed=0 still ran speed test (called=$_EV_SPD_CALLED arg=${_EV_RUN_SPD:-} spd=$_EVAL_SPEED_KBPS)"
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"
