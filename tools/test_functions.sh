@@ -3306,6 +3306,7 @@ curl_dev_body() {
 _gc_out=$(get_trace_colo zzt 1) || fail "get_trace_colo failed to fall back to 1.0.0.1"
 [ "$_gc_out" = "ARN" ] || fail "get_trace_colo expected ARN, got '$_gc_out'"
 curl_dev_body() { printf "warp=on\n"; }
+# shellcheck disable=SC2218
 if _gc_out=$(get_trace_colo zzt 1 2>/dev/null); then
 	fail "get_trace_colo returned rc=0 ('$_gc_out') without valid colo"
 fi
