@@ -7,7 +7,7 @@ trap '' USR1
 
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
-APP_VERSION="1.1.14"
+APP_VERSION="1.1.15"
 GH_LATEST_URL="https://github.com/WIN4ig/WARP-Healer/releases/latest"
 UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
 UPDATE_TTL_S=3600
@@ -2852,7 +2852,7 @@ save_good_endpoint() {
 		: > "$tmpf"
 	fi
 
-	printf "%s|%s|%s|%s|0\n" "$ep" "${colo:-?}" "$rtt" "$loss" >> "$tmpf"
+	printf "%s|%s|%s|%s|0\n" "$ep" "$colo" "$rtt" "$loss" >> "$tmpf"
 	sort_good_pool_file "$tmpf" "${tmpf}.sorted" 8
 
 	if [ ! -f "$cfile" ] || ! cmp -s "${tmpf}.sorted" "$cfile"; then
@@ -4241,7 +4241,7 @@ verify_live_after_switch() {
 				[ "$try_rehash" -le 2 ] && apply_endpoint_runtime "$iface" "$wg_sec" "$ep_host" "$ep_port"
 				continue
 			elif [ "$nrc" -eq 2 ]; then
-				log_warp_healer "$iface: post-switch trace colo unknown, retrying check before rehash${diag_ctx:+ ($diag_ctx)}"
+				log_warp_healer "$iface: post-switch trace unavailable, retrying check before rehash${diag_ctx:+ ($diag_ctx)}"
 			fi
 		fi
 
@@ -4262,7 +4262,7 @@ verify_live_after_switch() {
 			[ -z "$cur_colo" ] || [ "$cur_colo" = "?" ] && cur_colo=$(get_trace_colo "$dev" 2 || true)
 			if [ "$node_mode" != "disabled" ] && [ -n "$(normalize_nodes "$nodes")" ]; then
 				if [ -z "$cur_colo" ] || [ "$cur_colo" = "?" ]; then
-					log_warp_healer "$iface: post-switch trace colo unknown, refusing unverified node (rehash $((try_rehash+1))${diag_ctx:+, $diag_ctx})"
+					log_warp_healer "$iface: post-switch trace unavailable, refusing unverified node (rehash $((try_rehash+1))${diag_ctx:+, $diag_ctx})"
 					if [ -n "${_LAST_STATIC_PORT:-}" ]; then
 						log_warp_healer "$iface: static listen_port=${_LAST_STATIC_PORT} keeps identical 4-tuple, skipping repeat ECMP rehash"
 						return 1
@@ -4287,7 +4287,7 @@ verify_live_after_switch() {
 			return 0
 		fi
 
-		log_warp_healer "$iface: post-switch check failed${_CHK_LAST_FAIL:+ on '$_CHK_LAST_FAIL'} (rehash $((try_rehash+1)), colo=${cur_colo:-?}${diag_ctx:+, $diag_ctx})"
+		log_warp_healer "$iface: post-switch check failed${_CHK_LAST_FAIL:+ on '$_CHK_LAST_FAIL'} (rehash $((try_rehash+1))${cur_colo:+, colo=$cur_colo}${diag_ctx:+, $diag_ctx})"
 		if [ -n "${_LAST_STATIC_PORT:-}" ]; then
 			log_warp_healer "$iface: static listen_port=${_LAST_STATIC_PORT} keeps identical 4-tuple, skipping repeat ECMP rehash"
 			return 1
@@ -5852,7 +5852,7 @@ _fb_pool_add() {
 			it_sc=${it##*|}
 			case "$it_sc" in ''|*[!0-9-]*) it_sc=9999 ;; esac
 			if [ "$score" -lt "$it_sc" ]; then
-				cur_pool="${cur_pool}${cur_pool:+ }${ep}|${colo:-?}|${rtt}|${loss}|${spd}|${score}"
+				cur_pool="${cur_pool}${cur_pool:+ }${ep}|${colo}|${rtt}|${loss}|${spd}|${score}"
 			else
 				cur_pool="${cur_pool}${cur_pool:+ }${it}"
 			fi
@@ -5862,19 +5862,19 @@ _fb_pool_add() {
 		fi
 	done
 	if [ "$replaced" -eq 0 ]; then
-		cur_pool="${cur_pool}${cur_pool:+ }${ep}|${colo:-?}|${rtt}|${loss}|${spd}|${score}"
+		cur_pool="${cur_pool}${cur_pool:+ }${ep}|${colo}|${rtt}|${loss}|${spd}|${score}"
 	fi
 	_FB_POOL="$cur_pool"
 }
 
-# Before settling for blind fallback, test top working-transport candidates against all
-# user checks without short-circuiting and switch only if one strictly improves on current.
+# Before settling for blind fallback, test top working-transport candidates in RAM (wh_probe)
+# against all user checks without short-circuiting, then apply only the winner if it improves on current.
 _select_best_of_worst() {
 	local iface="$1" section="$2" wg_sec="$3" cur_ep="$4" switch_node_only="$5" excluded_colo="$6" live_basic_ok="$7"
 	local node_mode="$8" nodes="$9"
 	local dev tool cur_pass=-1 cur_tot=0 cur_colo="" cur_rtt=9999 cur_loss=100 cur_spd=""
 	local win_ep="$cur_ep" win_colo="" win_pass=-1 win_rtt=9999 win_loss=100 win_spd=""
-	local sorted_cands="" item c_ep c_colo c_h c_p tried=0 switched_live=0
+	local sorted_cands="" item c_ep c_colo c_h c_p tried=0 probe_ready=0 _spd_msg=""
 	local c_part c_pass c_tot c_pm c_rtt c_loss c_spd beat=0
 
 	[ -n "$_FB_POOL" ] || return 1
@@ -5914,21 +5914,30 @@ _select_best_of_worst() {
 		c_h="$_EP_HOST"; c_p="$_EP_PORT"
 		tried=$((tried + 1))
 
-		apply_endpoint_runtime "$iface" "$wg_sec" "$c_h" "$c_p" || continue
-		switched_live=1
-		c_colo=$(get_trace_colo "$dev" 1 || true)
+		if [ "$probe_ready" -eq 0 ]; then
+			if ! setup_probe_iface "$iface" "from_uci"; then
+				log_warp_healer "$iface: best-of-worst skipped (probe interface unavailable), keeping current tunnel"
+				return 1
+			fi
+			probe_ready=1
+		fi
+		_probe_clear_peer "$tool"
+		probe_endpoint_handshake "$tool" "$c_h" "$c_p" 5 || continue
+		c_colo=$(get_trace_colo "$PROBE_IFACE" 1 || true)
 		[ -n "$c_colo" ] || continue
 		if [ "$node_mode" != "disabled" ] && [ -n "$(normalize_nodes "$nodes")" ]; then
 			node_status "$c_colo" "$node_mode" "$nodes" || continue
 		fi
-		c_part=$(eval_partial_checks_dev "$dev" "$section")
+		c_part=$(eval_partial_checks_dev "$PROBE_IFACE" "$section")
 		c_pass=${c_part%%|*}; c_tot=${c_part##*|}
 		[ "$cur_tot" -eq 0 ] && cur_tot="$c_tot"
 		[ "$cur_tot" -gt 0 ] 2>/dev/null || continue
-		c_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
+		c_pm=$(ping_metrics_dev "$PROBE_IFACE" "1.1.1.1" || true)
 		c_rtt=${c_pm%%|*}; c_loss=${c_pm##*|}
 		[ -n "$c_pm" ] || { c_rtt=999; c_loss=100; }
-		log_warp_healer "$iface: best-of-worst tested $c_ep (colo=${c_colo:-?}, checks=${c_pass}/${cur_tot}, RTT=${c_rtt}ms, loss=${c_loss}%, probe_spd=${c_pool_spd}kbps)"
+		_spd_msg=""
+		[ "$c_pool_spd" -gt 0 ] && _spd_msg=", probe_spd=${c_pool_spd}kbps"
+		log_warp_healer "$iface: best-of-worst tested $c_ep (${c_colo:+colo=$c_colo, }checks=${c_pass}/${cur_tot}, RTT=${c_rtt}ms, loss=${c_loss}%${_spd_msg})"
 
 		beat=0
 		if [ "$c_pass" -gt "$win_pass" ]; then
@@ -5953,20 +5962,34 @@ _select_best_of_worst() {
 			if [ "$c_pool_spd" -gt 0 ]; then
 				win_spd="$c_pool_spd"
 			else
-				win_spd=$(speed_or_cached "$iface" "$dev" "$c_ep")
+				win_spd=$(speed_or_cached "$iface" "$PROBE_IFACE" "$c_ep")
 			fi
-			log_warp_healer "$iface: best-of-worst leader $c_ep (colo=${c_colo:-?}, checks=${c_pass}/${cur_tot}, RTT=${c_rtt}ms, loss=${c_loss}%, ${win_spd}kbps)"
+			log_warp_healer "$iface: best-of-worst leader $c_ep (${c_colo:+colo=$c_colo, }checks=${c_pass}/${cur_tot}, RTT=${c_rtt}ms, loss=${c_loss}%${win_spd:+, ${win_spd}kbps})"
 		fi
 	done
 
+	[ "$probe_ready" -eq 1 ] && cleanup_probe_iface
+
 	if [ -n "$win_ep" ] && [ "$win_ep" != "$cur_ep" ] && split_endpoint "$win_ep"; then
-		local w_h="$_EP_HOST" w_p="$_EP_PORT" rt_msg="" _sw_r="fallback-best"
-		if [ "$switched_live" -eq 0 ] || [ "$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')" != "$win_ep" ]; then
-			apply_endpoint_runtime "$iface" "$wg_sec" "$w_h" "$w_p" || {
+		local w_h="$_EP_HOST" w_p="$_EP_PORT" rt_msg="" _sw_r="fallback-best" live_colo=""
+		apply_endpoint_runtime "$iface" "$wg_sec" "$w_h" "$w_p" || {
+			rollback_live_endpoint "$iface" "$wg_sec" "$cur_ep" || true
+			return 1
+		}
+		live_colo=$(get_trace_colo "$dev" 2 || true)
+		if [ -z "$live_colo" ]; then
+			log_warp_healer "$iface: best partial match $win_ep failed live trace, rolling back to ${cur_ep:-previous}"
+			rollback_live_endpoint "$iface" "$wg_sec" "$cur_ep" || true
+			return 1
+		fi
+		if [ "$node_mode" != "disabled" ] && [ -n "$(normalize_nodes "$nodes")" ]; then
+			if ! node_status "$live_colo" "$node_mode" "$nodes"; then
+				log_warp_healer "$iface: best partial match $win_ep landed on rejected node '$live_colo', rolling back to ${cur_ep:-previous}"
 				rollback_live_endpoint "$iface" "$wg_sec" "$cur_ep" || true
 				return 1
-			}
+			fi
 		fi
+		win_colo="$live_colo"
 		commit_endpoint_uci "$iface" "$wg_sec" "$w_h" "$w_p"
 		case "${_SWITCH_REASON:-}" in
 			force-switch|switch-node|use-endpoint) _sw_r="$_SWITCH_REASON" ;;
@@ -5976,12 +5999,11 @@ _select_best_of_worst() {
 		[ "$switch_node_only" -eq 1 ] && mark_manual_grace "$iface"
 		save_good_endpoint "$iface" "$win_ep" "$win_colo" "$win_rtt" "$win_loss"
 		[ "$_RUNTIME_ONLY" -eq 1 ] && rt_msg=" (runtime only)"
-		log_warp_healer "$iface: selected best partial match $win_ep (colo=${win_colo:-?}, ${win_pass}/${cur_tot} checks, RTT=${win_rtt}ms)$rt_msg"
+		log_warp_healer "$iface: selected best partial match $win_ep (${win_colo:+colo=$win_colo, }${win_pass}/${cur_tot} checks, RTT=${win_rtt}ms)$rt_msg"
 		write_status "$iface" "fallback" "$win_ep" "$win_colo" "$win_rtt" "$win_spd" "Best partial match active (${win_pass}/${cur_tot} checks)$rt_msg" "$win_loss"
 		return 0
 	fi
 
-	[ "$switched_live" -eq 1 ] && [ -n "$cur_ep" ] && rollback_live_endpoint "$iface" "$wg_sec" "$cur_ep" >/dev/null 2>&1 || true
 	if [ "$cur_pass" -ge 0 ] && [ "$cur_tot" -gt 0 ]; then
 		_BEST_PARTIAL_NOTE="${cur_pass}/${cur_tot}"
 	fi
@@ -6030,14 +6052,18 @@ try_cached_endpoints() {
 		node_status "$pcolo" "$node_mode" "$nodes"
 		nrc=$?
 		if [ "$nrc" -ne 0 ]; then
-			log_warp_healer "Cache probe ($iface): $c_ep colo='${pcolo:-?}' rejected by ${node_mode}${rej_src} (rc=$nrc)"
+			if [ -n "$pcolo" ]; then
+				log_warp_healer "Cache probe ($iface): $c_ep colo='$pcolo' rejected by ${node_mode}${rej_src} (rc=$nrc)"
+			else
+				log_warp_healer "Cache probe ($iface): $c_ep trace unavailable, rejected by ${node_mode}${rej_src} (rc=$nrc)"
+			fi
 			record_probe_result "$iface" "$c_ep" "$pcolo" "node_reject" "" ""
 			continue
 		fi
 
 		if check_iface_strict "$PROBE_IFACE" "$section" "$check_logic" 1 0; then
 			local _prev_sw_r="${_SWITCH_REASON:-}"
-			log_warp_healer "Cache probe ($iface): $c_ep (colo=${pcolo:-?}) PASSED, applying"
+			log_warp_healer "Cache probe ($iface): $c_ep${pcolo:+ (colo=$pcolo)} PASSED, applying"
 			record_probe_result "$iface" "$c_ep" "$pcolo" "ok" "$c_rtt" "$c_loss"
 			_fb_pool_add "$c_ep" "$pcolo" "$c_rtt" "$c_loss" "" "${c_rtt:-100}"
 			[ -n "$_SWITCH_REASON" ] || _SWITCH_REASON="cache"
@@ -6228,7 +6254,7 @@ process_section() {
 		dry_colo=$(get_trace_colo "$dev" 1 || true)
 		dry_rtt=$(ping_avg_ms_dev "$dev" "1.1.1.1" || true)
 		check_iface_strict "$iface" "$section" "$check_logic" 0 0 && dry_res="OK"
-		log_warp_healer "Dry-run $iface ($proto): ep=${cur_ep:-none} colo=${dry_colo:-?} rtt=${dry_rtt:-?}ms checks=$dry_res"
+		log_warp_healer "Dry-run $iface ($proto): ep=${cur_ep:-none}${dry_colo:+ colo=$dry_colo}${dry_rtt:+ rtt=${dry_rtt}ms} checks=$dry_res"
 		return 0
 	fi
 
@@ -6285,9 +6311,9 @@ process_section() {
 			fi
 			case "$pol_at" in ''|*[!0-9]*) pol_at=0 ;; esac
 			[ "$pol_at" -gt "$pol_ts" ] && pol_ts="$pol_at"
-			if [ -n "$pol_ep" ] && [ "$pol_ep" = "$cur_ep" ] && [ "$pol_cc" = "${pol_colo:-?}" ]; then
+			if [ -n "$pol_ep" ] && [ "$pol_ep" = "$cur_ep" ] && [ -n "$pol_colo" ] && [ "$pol_cc" = "$pol_colo" ]; then
 				rm -f "$f_polish"
-				log_warp_healer "$iface: $cur_ep on ${pol_colo:-?} was already polished, not repeating"
+				log_warp_healer "$iface: $cur_ep on $pol_colo was already polished, not repeating"
 			elif [ "$pol_ts" -gt 0 ] && [ "$((now - pol_ts))" -lt "$POLISH_MIN_SECS" ]; then
 				rm -f "$f_polish"
 				log_warp_healer "$iface: polish skipped, the previous attempt was $((now - pol_ts))s ago"
@@ -6302,7 +6328,7 @@ process_section() {
 					else
 						rm -f "$f_polish"
 						now_ts
-						printf "%s|%s|%s\n" "$_NOW" "$cur_ep" "${pol_colo:-?}" > "$pol_last"
+						printf "%s|%s|%s\n" "$_NOW" "$cur_ep" "$pol_colo" > "$pol_last"
 					fi
 					rm -f "$fail_file" "$cd_file" "$bo_file"
 					return 0
@@ -6582,8 +6608,8 @@ process_section() {
 		node_status "$cur_colo" "$node_mode" "$nodes"
 		nrc=$?
 		if [ "$nrc" -ne 1 ]; then
-			if [ "$node_mode" != "disabled" ] && [ -n "$(normalize_nodes "$nodes")" ] && [ "$nrc" -eq 0 ]; then
-				log_warp_healer "$iface: node ${cur_colo:-?} allowed by $node_mode"
+			if [ "$node_mode" != "disabled" ] && [ -n "$(normalize_nodes "$nodes")" ] && [ "$nrc" -eq 0 ] && [ -n "$cur_colo" ]; then
+				log_warp_healer "$iface: node $cur_colo allowed by $node_mode"
 			fi
 			local cur_pm="" cur_loss="0"
 			cur_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
@@ -6610,11 +6636,11 @@ process_section() {
 				return 0
 			fi
 			if [ "$is_manual_action" -eq 0 ] && [ "$is_manual_trigger" -eq 0 ] && hourly_switch_limit_reached "$iface"; then
-				log_warp_healer "$iface: node '${cur_colo:-?}' rejected by $node_mode, but hourly switch limit (${MAX_SWITCHES_HOUR}/h) reached"
+				log_warp_healer "$iface: node${cur_colo:+ '$cur_colo'} rejected by $node_mode, but hourly switch limit (${MAX_SWITCHES_HOUR}/h) reached"
 				write_status "$iface" "fallback" "$cur_ep" "$cur_colo" "" "${_LAST_SPEED_KBPS:-$(get_cached_speed_for_iface "$iface" "$cur_ep")}" "Hourly switch limit reached; kept current"
 				return 0
 			fi
-			log_warp_healer "$iface: current node '${cur_colo:-?}' rejected by $node_mode ($nodes), searching replacement"
+			log_warp_healer "$iface: current node${cur_colo:+ '$cur_colo'} rejected by $node_mode ($nodes), searching replacement"
 			live_basic_ok=1
 			need_search=1
 		fi
@@ -6987,7 +7013,11 @@ process_section() {
 				fi
 				node_status "$probe_colo" "$node_mode" "$nodes"
 				if [ "$?" -ne 0 ]; then
-					log_warp_healer "Probe ${probe_lbl} ($iface): ${ep_fmt} colo='${probe_colo:-?}' rejected by ${node_mode}$(_format_node_reject_reason "$node_mode" "${_USER_NODES_ORIG:-$nodes}" "${_EXCLUDED_CUR_COLO:-}")"
+					if [ -n "$probe_colo" ]; then
+						log_warp_healer "Probe ${probe_lbl} ($iface): ${ep_fmt} colo='$probe_colo' rejected by ${node_mode}$(_format_node_reject_reason "$node_mode" "${_USER_NODES_ORIG:-$nodes}" "${_EXCLUDED_CUR_COLO:-}")"
+					else
+						log_warp_healer "Probe ${probe_lbl} ($iface): ${ep_fmt} trace unavailable, rejected by ${node_mode}$(_format_node_reject_reason "$node_mode" "${_USER_NODES_ORIG:-$nodes}" "${_EXCLUDED_CUR_COLO:-}")"
+					fi
 					record_probe_result "$iface" "$ep_fmt" "$probe_colo" "node_reject" ""
 					_probe_clear_peer "$tool"
 					if [ "$switch_node_only" -eq 1 ] && [ "$rot_cand" -eq 1 ]; then
@@ -7038,7 +7068,7 @@ process_section() {
 				p_score=$((p_rtt + (p_loss * 20) - spd_bonus))
 				_fb_pool_add "$ep_fmt" "$probe_colo" "$p_rtt" "$p_loss" "$p_spd" "$p_score"
 				record_probe_result "$iface" "$ep_fmt" "$probe_colo" "ok" "$p_rtt" "$p_loss"
-				log_warp_healer "Probe ${probe_lbl} ($iface): ${ep_fmt} (colo=${probe_colo:-?}, RTT=${p_rtt}ms, loss=${p_loss}%, ${p_spd}kbps) PASSED"
+				log_warp_healer "Probe ${probe_lbl} ($iface): ${ep_fmt} (${probe_colo:+colo=$probe_colo, }RTT=${p_rtt}ms, loss=${p_loss}%, ${p_spd}kbps) PASSED"
 
 				if [ -z "$best_cand_ep" ]; then
 					best_cand_ep="$ep_fmt"
@@ -7076,7 +7106,7 @@ process_section() {
 				split_endpoint "$best_cand_ep"
 				local b_h="$_EP_HOST" b_p="$_EP_PORT"
 				[ -n "$_SWITCH_REASON" ] || _SWITCH_REASON="search"
-				log_warp_healer "$iface: applying best candidate ${best_cand_ep} (colo=${best_cand_colo:-?}, RTT=${best_cand_rtt}ms, ${best_cand_spd}kbps)"
+				log_warp_healer "$iface: applying best candidate ${best_cand_ep} (${best_cand_colo:+colo=$best_cand_colo, }RTT=${best_cand_rtt}ms, ${best_cand_spd}kbps)"
 				# counters are cleared only once the switch is verified: a failed attempt must not
 				# wipe the autotune cooldown it took 15/30 minutes to earn
 				if _apply_and_verify_candidate "$iface" "$wg_sec" "$section" "$check_logic" "$node_mode" "$nodes" "$b_h" "$b_p"; then
@@ -7127,7 +7157,7 @@ process_section() {
 		# fb_node_ok: a filtered-out colo must never be adopted, even as a reserve tunnel
 		if [ "$fb_basic" -eq 0 ] && [ "$fb_node_ok" -eq 1 ] && [ -n "$fb_ep" ] && split_endpoint "$fb_ep"; then
 			local fb_host="$_EP_HOST" fb_port="$_EP_PORT" rt_msg=""
-			log_warp_healer "$iface: restoring basic working WARP fallback ${fb_ep} (colo=${fb_colo:-?}); will keep seeking strict match on next cycle"
+			log_warp_healer "$iface: restoring basic working WARP fallback ${fb_ep}${fb_colo:+ (colo=$fb_colo)}; will keep seeking strict match on next cycle"
 			cleanup_probe_iface
 			if apply_endpoint_runtime "$iface" "$wg_sec" "$fb_host" "$fb_port"; then
 				if get_trace_colo "$dev" 1 >/dev/null 2>&1; then
@@ -7177,7 +7207,7 @@ process_section() {
 				log_warp_healer "$iface: switched node on live rehash (${excluded_colo} -> ${cur_colo}) on $cur_ep"
 				write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "Switched & verified OK" "$cur_loss"
 			else
-				log_warp_healer "$iface: no working endpoint in another colo besides '${excluded_colo:-?}', kept current ($cur_ep)"
+				log_warp_healer "$iface: no working endpoint in another colo${excluded_colo:+ besides '$excluded_colo'}, kept current ($cur_ep)"
 				write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "No other node found; kept current" "$cur_loss"
 			fi
 			return 0
@@ -7187,7 +7217,7 @@ process_section() {
 				rm -f "$fail_file" "$cd_file" "$bo_file"
 				return 0
 			fi
-			log_warp_healer "$iface: no other node found besides '${excluded_colo:-?}', kept reserve tunnel ($cur_ep)"
+			log_warp_healer "$iface: no other node found${excluded_colo:+ besides '$excluded_colo'}, kept reserve tunnel ($cur_ep)"
 			if awg_sweep_needed 1 "$_ROUND_ANY_HS" 1 "$_NO_HS_PROBES" && [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ]; then
 				if auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "$cd_file"; then
 					rm -f "$fail_file" "$cd_file" "$bo_file"

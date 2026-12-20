@@ -3,7 +3,7 @@
 #
 #   wget -qO- https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
 #   sh install.sh              # same, from a local copy: latest release
-#   sh install.sh v1.1.14      # pin a release tag
+#   sh install.sh v1.1.15      # pin a release tag
 #   WARP_HEALER_RU=1 sh install.sh     # non-interactive: 1=install ru, 0=skip prompt
 #   WARP_HEALER_FORCE=1 sh install.sh  # force re-download and reinstall same versions
 #

@@ -53,7 +53,7 @@ wget -qO- https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh |
 Установка конкретной версии:
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh -s v1.1.14
+wget -qO- https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh -s v1.1.15
 ```
 
 Установщик работает через штатный `wget` (`uclient-fetch`, есть в OpenWrt из коробки) или `curl`, автоматически определяет менеджер пакетов (`apk` или `opkg`), в интерактивном режиме спрашивает установку русской локализации (`[y/N]`, по умолчанию без неё; для автоматизации можно задать `WARP_HEALER_RU=1` или `0`), загружает `SHA256SUMS` и нужные пакеты напрямую из GitHub Releases (без расхода лимита GitHub API; API используется только как запасной путь), **строго проверяет контрольные суммы по `SHA256SUMS`** (fail-closed при расхождении или ошибке загрузки сумм), устанавливает пакеты, перезапускает `rpcd` и сбрасывает кэш LuCI. Существующий `/etc/config/warp-healer` при обновлении сохраняется, а `/lib/upgrade/keep.d/warp-healer` сохраняет бэкапы AWG и `/etc/warp-healer.subnets` при `sysupgrade`.

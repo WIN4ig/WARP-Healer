@@ -2634,7 +2634,9 @@ config_list_foreach() {
 	fi
 }
 check_or_group() {
-	case "$_BOW_CUR:$2" in
+	local _ep="$_BOW_CUR"
+	[ "$1" = "$PROBE_IFACE" ] && _ep="$_BOW_PROBE"
+	case "$_ep:$2" in
 		1.1.1.1:2408:a.example) return 0 ;;
 		1.1.1.1:2408:*) return 1 ;;
 		2.2.2.2:500:a.example|2.2.2.2:500:b.example) return 0 ;;
@@ -2642,10 +2644,15 @@ check_or_group() {
 		*) return 1 ;;
 	esac
 }
+PROBE_IFACE="wh_probe"
 resolve_dev() { echo "$_BOW_IF"; }
 get_wg_tool() { echo "awg"; }
 awg() { printf 'peerX\t%s\n' "$_BOW_CUR"; }
-apply_endpoint_runtime() { _BOW_CUR="$3:$4"; return 0; }
+setup_probe_iface() { _BOW_PROBE_SETUP=$((_BOW_PROBE_SETUP + 1)); return 0; }
+cleanup_probe_iface() { _BOW_PROBE_CLEAN=$((_BOW_PROBE_CLEAN + 1)); return 0; }
+_probe_clear_peer() { _BOW_PROBE=""; return 0; }
+probe_endpoint_handshake() { _BOW_PROBE="$2:$3"; return 0; }
+apply_endpoint_runtime() { _BOW_LIVE_APPLIES=$((_BOW_LIVE_APPLIES + 1)); _BOW_CUR="$3:$4"; return 0; }
 commit_endpoint_uci() { :; }
 record_switch() { _BOW_REC="$2:$3"; }
 save_good_endpoint() { :; }
@@ -2659,6 +2666,10 @@ log_warp_healer() { :; }
 write_status() { _BOW_EP="$3"; _BOW_MSG="$7"; }
 STOP_REQ=0
 _BOW_CUR="1.1.1.1:2408"
+_BOW_PROBE=""
+_BOW_PROBE_SETUP=0
+_BOW_PROBE_CLEAN=0
+_BOW_LIVE_APPLIES=0
 _part=$(eval_partial_checks_dev "$_BOW_IF" "cfg0")
 [ "$_part" = "1|3" ] || { _g_unlock; fail "eval_partial_checks_dev wrong count on 1.1.1.1: $_part"; }
 _FB_POOL=""
@@ -2667,7 +2678,18 @@ _fb_pool_add "3.3.3.3:1701" "HEL" "50" "0" "30000" "40"
 _BOW_REC=""
 _select_best_of_worst "$_BOW_IF" "cfg0" "wg" "1.1.1.1:2408" "0" "" "1" "disabled" "" || { _g_unlock; fail "_select_best_of_worst did not pick 2/3 candidate over 1/3 current"; }
 [ "$_BOW_EP" = "2.2.2.2:500" ] && [ "$_BOW_REC" = "fallback-best:2.2.2.2:500" ] || { _g_unlock; fail "_select_best_of_worst wrong winner: ep=$_BOW_EP rec=$_BOW_REC"; }
+[ "$_BOW_PROBE_SETUP" -eq 1 ] && [ "$_BOW_PROBE_CLEAN" -eq 1 ] || { _g_unlock; fail "_select_best_of_worst did not use/clean RAM probe (setup=$_BOW_PROBE_SETUP clean=$_BOW_PROBE_CLEAN)"; }
+[ "$_BOW_LIVE_APPLIES" -eq 1 ] || { _g_unlock; fail "_select_best_of_worst touched live interface $_BOW_LIVE_APPLIES times instead of 1"; }
 case "$_BOW_MSG" in *"Best partial match active (2/3 checks)"*) ;; *) _g_unlock; fail "_select_best_of_worst wrong status msg: $_BOW_MSG" ;; esac
+_BOW_CUR="1.1.1.1:2408"
+_BOW_PROBE=""
+_BOW_LIVE_APPLIES=0
+_FB_POOL=""
+_fb_pool_add "3.3.3.3:1701" "HEL" "50" "0" "30000" "40"
+if _select_best_of_worst "$_BOW_IF" "cfg0" "wg" "1.1.1.1:2408" "0" "" "1" "disabled" ""; then
+	_g_unlock; fail "_select_best_of_worst switched to worse 0/3 candidate"
+fi
+[ "$_BOW_LIVE_APPLIES" -eq 0 ] || { _g_unlock; fail "_select_best_of_worst touched live interface $_BOW_LIVE_APPLIES times with no winner"; }
 _g_unlock
 
 # Unique-IP pool deduplication (sort_good_pool_file + save_good_endpoint + _fb_pool_add)
@@ -2991,13 +3013,20 @@ unset -f gen_i1_dns gen_i1_stun gen_i1_sip gen_i1_quic awg_supports_i_tags awg_s
 _g_lock
 _BOW2_IF="zzbow2$$"
 _BOW2_CUR="1.1.1.1:2408"
+_BOW2_PROBE=""
 _BOW2_EP=""
+_BOW2_LIVE_APPLIES=0
+PROBE_IFACE="wh_probe"
 config_list_foreach() { [ "$2" = "checks" ] && { _eval_check_item "a.example"; _eval_check_item "b.example"; }; }
 check_or_group() { [ "$2" = "a.example" ]; }
 resolve_dev() { echo "$_BOW2_IF"; }
 get_wg_tool() { echo "awg"; }
 awg() { printf 'peerX\t%s\n' "$_BOW2_CUR"; }
-apply_endpoint_runtime() { _BOW2_CUR="$3:$4"; return 0; }
+setup_probe_iface() { return 0; }
+cleanup_probe_iface() { return 0; }
+_probe_clear_peer() { _BOW2_PROBE=""; return 0; }
+probe_endpoint_handshake() { _BOW2_PROBE="$2:$3"; return 0; }
+apply_endpoint_runtime() { _BOW2_LIVE_APPLIES=$((_BOW2_LIVE_APPLIES + 1)); _BOW2_CUR="$3:$4"; return 0; }
 commit_endpoint_uci() { :; }
 record_switch() { :; }
 save_good_endpoint() { :; }
@@ -3014,6 +3043,7 @@ _FB_POOL=""
 _fb_pool_add "2.2.2.2:500" "HEL" "30" "0" "90000" "15"
 _select_best_of_worst "$_BOW2_IF" "cfg0" "wg" "1.1.1.1:2408" "0" "" "1" "disabled" "" || { _g_unlock; fail "N5: speed tie-breaker failed"; }
 [ "$_BOW2_EP" = "2.2.2.2:500" ] || { _g_unlock; fail "N5: faster candidate (90 vs 30 Mbps) did not win tie: $_BOW2_EP"; }
+[ "$_BOW2_LIVE_APPLIES" -eq 1 ] || { _g_unlock; fail "N5: expected 1 live apply, got $_BOW2_LIVE_APPLIES"; }
 _g_unlock
 
 # Upstream: MASQUE subnets removed, weighted subnet stats, sibling interface IP exclusion
@@ -3324,5 +3354,26 @@ ping_avg_ms_dev() { echo "210"; }
 apply_awg_params() { _AVC_AWG_CALLED=1; return 0; }
 _apply_and_verify_candidate zzavc zzwg cfg0 all disabled "" 1.2.3.4 4500 && fail "_apply_and_verify_candidate unexpectedly succeeded"
 [ "$_AVC_AWG_CALLED" -eq 0 ] || fail "_apply_and_verify_candidate escalated AWG live despite responding ping"
+
+# No colo=? or colo=unknown in verify_live_after_switch logs when trace fails
+load verify_live_after_switch
+_VL_LOG=""
+STOP_REQ=0
+_LAST_PORT_CHANGE=""
+_LAST_HS_AGE=""
+_LAST_STATIC_PORT="12345"
+_CHK_LAST_FAIL="api.telegram.org"
+resolve_dev() { echo "$1"; }
+format_endpoint() { printf "%s:%s" "$1" "$2"; }
+_format_node_reject_reason() { echo ""; }
+normalize_nodes() { echo "DME"; }
+get_trace_colo() { return 1; }
+node_status() { return 2; }
+check_iface_strict() { return 1; }
+log_warp_healer() { _VL_LOG="${_VL_LOG}${1}\n"; }
+verify_live_after_switch zzvl cfg0 all exclude DME zzwg 1.2.3.4 4500 && fail "verify_live_after_switch unexpectedly succeeded"
+case "$_VL_LOG" in
+	*"colo=?"*|*"colo=unknown"*|*"trace colo unknown"*) fail "verify_live_after_switch emitted forbidden colo placeholder: $_VL_LOG" ;;
+esac
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"
