@@ -7,7 +7,7 @@ trap '' USR1
 
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
-APP_VERSION="1.1.13"
+APP_VERSION="1.1.14"
 GH_LATEST_URL="https://github.com/WIN4ig/WARP-Healer/releases/latest"
 UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
 UPDATE_TTL_S=3600
@@ -2629,23 +2629,31 @@ _eval_check_item() {
 
 get_trace_colo() {
 	local dev="$1" retries="${2:-1}"
-	local trace_url trace warp_val colo_val attempt=0 urls="https://1.1.1.1/cdn-cgi/trace https://cloudflare.com/cdn-cgi/trace"
+	local trace_url trace warp_val colo_val attempt=0 c_to=3 m_to=5
+	local urls="https://1.1.1.1/cdn-cgi/trace https://1.0.0.1/cdn-cgi/trace https://cloudflare.com/cdn-cgi/trace"
 
 	if ! _dev_has_v4 "$dev"; then
-		urls="https://[2606:4700:4700::1111]/cdn-cgi/trace https://cloudflare.com/cdn-cgi/trace"
+		urls="https://[2606:4700:4700::1111]/cdn-cgi/trace https://[2606:4700:4700::1001]/cdn-cgi/trace https://cloudflare.com/cdn-cgi/trace"
 	fi
 	while [ "$attempt" -lt "$retries" ]; do
+		if [ "$attempt" -ge 1 ]; then
+			c_to=4
+			m_to=6
+		fi
 		for trace_url in $urls; do
-			trace=$(curl_dev_body "$dev" "$trace_url" 3 5)
+			trace=$(curl_dev_body "$dev" "$trace_url" "$c_to" "$m_to")
 			[ -z "$trace" ] && continue
 
 			warp_val=$(printf "%s\n" "$trace" | awk -F= '$1=="warp"{sub(/\r$/,"",$2); print $2; exit}')
 			case "$warp_val" in
 				on|plus)
-					colo_val=$(printf "%s\n" "$trace" | awk -F= '$1=="colo"{sub(/\r$/,"",$2); print $2; exit}')
-					case "$colo_val" in [A-Za-z][A-Za-z][A-Za-z]) ;; *) colo_val="?" ;; esac
-					printf "%s" "${colo_val:-?}"
-					return 0
+					colo_val=$(printf "%s\n" "$trace" | awk -F= '$1=="colo"{sub(/\r$/,"",$2); print toupper($2); exit}')
+					case "$colo_val" in
+						[A-Z][A-Z][A-Z])
+							printf "%s" "$colo_val"
+							return 0
+							;;
+					esac
 					;;
 			esac
 		done
@@ -4251,8 +4259,18 @@ verify_live_after_switch() {
 		done
 
 		if [ "$chk_ok" -eq 1 ]; then
-			[ -z "$cur_colo" ] || [ "$cur_colo" = "?" ] && cur_colo=$(get_trace_colo "$dev" 1 || true)
+			[ -z "$cur_colo" ] || [ "$cur_colo" = "?" ] && cur_colo=$(get_trace_colo "$dev" 2 || true)
 			if [ "$node_mode" != "disabled" ] && [ -n "$(normalize_nodes "$nodes")" ]; then
+				if [ -z "$cur_colo" ] || [ "$cur_colo" = "?" ]; then
+					log_warp_healer "$iface: post-switch trace colo unknown, refusing unverified node (rehash $((try_rehash+1))${diag_ctx:+, $diag_ctx})"
+					if [ -n "${_LAST_STATIC_PORT:-}" ]; then
+						log_warp_healer "$iface: static listen_port=${_LAST_STATIC_PORT} keeps identical 4-tuple, skipping repeat ECMP rehash"
+						return 1
+					fi
+					try_rehash=$((try_rehash + 1))
+					[ "$try_rehash" -le 2 ] && apply_endpoint_runtime "$iface" "$wg_sec" "$ep_host" "$ep_port"
+					continue
+				fi
 				node_status "$cur_colo" "$node_mode" "$nodes"
 				if [ "$?" -eq 1 ]; then
 					log_warp_healer "$iface: post-switch colo='${cur_colo}' rejected by ${node_mode}${rej_src} (rehash $((try_rehash+1))${diag_ctx:+, $diag_ctx})"
@@ -5787,7 +5805,8 @@ _apply_and_verify_candidate() {
 		return 0
 	fi
 	if [ "${_SEARCH_ESC_USED:-0}" -eq 1 ] && [ -n "${_SEARCH_ESC_TUPLE:-}" ] && \
-	   ! get_trace_colo "$dev" 1 >/dev/null 2>&1; then
+	   ! get_trace_colo "$dev" 2 >/dev/null 2>&1 && \
+	   ! ping_avg_ms_dev "$dev" "1.1.1.1" >/dev/null 2>&1; then
 		orig_tup=$(read_uci_awg_tuple "$iface" 2>/dev/null || true)
 		if parse_awg_tuple "$_SEARCH_ESC_TUPLE"; then
 			local e_jc="$_T_JC" e_jmin="$_T_JMIN" e_jmax="$_T_JMAX" e_i1="$_T_I1" e_i2="$_T_I2" e_i3="$_T_I3" e_i4="$_T_I4" e_i5="$_T_I5" e_rt="$_T_RT" e_pad="$_T_PAD" e_desc=""
@@ -6137,6 +6156,7 @@ process_section() {
 	_TARGET_NO_WORK=0
 	_REBIND_BASIC_OK=0
 	_DEFER_VERIFY_MARK=0
+	_PROBE_USE_CHECKS=0
 	_CHK_LAST_FAIL=""
 	[ "$STOP_REQ" -eq 1 ] && return 0
 
@@ -6742,8 +6762,17 @@ process_section() {
 		rm -f "$pre_round_file"
 	fi
 	_ROUND_ANY_HS=0
+	# When the live tunnel already carries traffic, pre-screen candidates in RAM against all user
+	# checks so a node passing only google.com/generate_204 never disrupts the active interface.
+	local _prev_srch_puc="${_PROBE_USE_CHECKS:-0}"
+	if [ "$live_basic_ok" -eq 1 ]; then
+		_PROBE_USE_CHECKS=1
+	else
+		_PROBE_USE_CHECKS=0
+	fi
 
 	if try_cached_endpoints "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$tool" "$prev_ep" "$switch_node_only" "$other_ips"; then
+		_PROBE_USE_CHECKS="$_prev_srch_puc"
 		rm -f "$fail_file" "$cd_file" "$bo_file" "$pre_round_file"
 		cleanup_probe_iface
 		return 0
@@ -6886,6 +6915,7 @@ process_section() {
 
 			if ! probe_endpoint_handshake "$tool" "$ep_host" "$ep_port"; then
 				if [ "$skip_pri" -eq 0 ] && [ "$rot_cand" -eq 0 ]; then
+					local _pri_port="$ep_port"
 					pri_miss=$((pri_miss + 1))
 					_RAND_SEQ=$((_RAND_SEQ + 1))
 					ep_port=$(pick_word "$EXTENDED_PORTS" "$_RAND_SEQ")
@@ -6895,7 +6925,7 @@ process_section() {
 							log_warp_healer "$iface: primary ports missed across $pri_miss endpoints, probing extended ports directly"
 						fi
 						ep_fmt=$(format_endpoint "$ep_host" "$ep_port")
-						log_warp_healer "Probe ${probe_lbl} ($iface): ${ep_fmt} no handshake"
+						log_warp_healer "Probe ${probe_lbl} ($iface): ${ep_host}:${_pri_port},${ep_port} no handshake"
 						record_probe_result "$iface" "$ep_fmt" "" "no_hs" ""
 						[ -n "$cur_s24" ] && subnet_stat_record "$cur_s24" 0
 						_NO_HS_PROBES=$((_NO_HS_PROBES + 1))
@@ -7050,6 +7080,7 @@ process_section() {
 				# counters are cleared only once the switch is verified: a failed attempt must not
 				# wipe the autotune cooldown it took 15/30 minutes to earn
 				if _apply_and_verify_candidate "$iface" "$wg_sec" "$section" "$check_logic" "$node_mode" "$nodes" "$b_h" "$b_p"; then
+					_PROBE_USE_CHECKS="$_prev_srch_puc"
 					rm -f "$fail_file" "$cd_file" "$bo_file" "$pre_round_file"
 					cleanup_probe_iface
 					return 0
@@ -7123,6 +7154,7 @@ process_section() {
 	fi
 	rm -f "$pre_round_file"
 
+	_PROBE_USE_CHECKS="$_prev_srch_puc"
 	cleanup_probe_iface
 
 	if [ "$switch_node_only" -eq 1 ]; then

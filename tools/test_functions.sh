@@ -2439,6 +2439,7 @@ _SEARCH_ESC_TUPLE="8|200|600|<b 0x000100182112a442><r 24>|||||0"
 _AVC_CALL=0
 verify_live_after_switch() { _AVC_CALL=$((_AVC_CALL + 1)); [ "$_AVC_CALL" -ge 2 ]; }
 get_trace_colo() { return 1; }
+ping_avg_ms_dev() { return 1; }
 _apply_and_verify_candidate "zzavc" "zzavc" "cfg0" "all" "exclude" "DME" "8.6.112.1" "2408" || fail "_apply_and_verify_candidate failed escalated recovery"
 [ "$_AVC_AWG_APPLIED" -eq 1 ] && [ "$_AVC_HIST" = "$_SEARCH_ESC_TUPLE" ] || fail "_apply_and_verify_candidate did not apply/save escalated AWG"
 
@@ -3291,5 +3292,36 @@ auto_awg_sweep "$_rv_if" "cfg0" "all" "disabled" "" "zzwg" "9.9.9.9:2408" "$_sw_
 [ "$_SW_PUC_SEEN" = "1" ] || fail "auto_awg_sweep did not pass _PROBE_USE_CHECKS=1 (got '$_SW_PUC_SEEN')"
 [ "$_PROBE_USE_CHECKS" = "0" ] || fail "auto_awg_sweep leaked _PROBE_USE_CHECKS=$_PROBE_USE_CHECKS"
 rm -f "$_sw_cd"
+
+# v1.1.14: get_trace_colo requires a valid 3-letter IATA code and never returns '?' with rc=0
+load get_trace_colo
+_dev_has_v4() { return 0; }
+curl_dev_body() {
+	case "$2" in
+		*1.1.1.1*) printf "warp=on\ncolo=??\n" ;;
+		*1.0.0.1*) printf "warp=on\ncolo=arn\n" ;;
+		*) return 1 ;;
+	esac
+}
+_gc_out=$(get_trace_colo zzt 1) || fail "get_trace_colo failed to fall back to 1.0.0.1"
+[ "$_gc_out" = "ARN" ] || fail "get_trace_colo expected ARN, got '$_gc_out'"
+curl_dev_body() { printf "warp=on\n"; }
+if _gc_out=$(get_trace_colo zzt 1 2>/dev/null); then
+	fail "get_trace_colo returned rc=0 ('$_gc_out') without valid colo"
+fi
+
+# v1.1.14: _apply_and_verify_candidate must not escalate AWG live when ping responds
+load _apply_and_verify_candidate
+_SEARCH_ESC_USED=1
+_SEARCH_ESC_TUPLE="9|200|600|<b 0x01><r 8>|||||0"
+_AVC_AWG_CALLED=0
+resolve_dev() { echo "$1"; }
+apply_endpoint_runtime() { return 0; }
+verify_live_after_switch() { return 1; }
+get_trace_colo() { return 1; }
+ping_avg_ms_dev() { echo "210"; }
+apply_awg_params() { _AVC_AWG_CALLED=1; return 0; }
+_apply_and_verify_candidate zzavc zzwg cfg0 all disabled "" 1.2.3.4 4500 && fail "_apply_and_verify_candidate unexpectedly succeeded"
+[ "$_AVC_AWG_CALLED" -eq 0 ] || fail "_apply_and_verify_candidate escalated AWG live despite responding ping"
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"
