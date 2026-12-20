@@ -1409,6 +1409,7 @@ load is_safe_name
 load _setup_search_probe
 load _apply_and_verify_candidate
 load _fb_pool_add
+load _fb_pool_remove
 load _select_best_of_worst
 load process_section
 
@@ -1633,7 +1634,7 @@ unset -f _ps_cleanup_files _ps_reset_state stop_watchdog start_watchdog config_g
 	refresh_status_pool_json clear_manual_grace should_run_periodic_speed ping_metrics_dev \
 	get_cached_speed_for_iface speed_or_cached speed_floor_for_check log_warp_healer node_status \
 	normalize_nodes save_good_endpoint mark_verified write_status sleep_interruptible restore_verified \
-	target_recovery cleanup_probe_iface setup_probe_iface _setup_search_probe _apply_and_verify_candidate _fb_pool_add _select_best_of_worst check_iface_strict get_trace_colo \
+	target_recovery cleanup_probe_iface setup_probe_iface _setup_search_probe _apply_and_verify_candidate _fb_pool_add _fb_pool_remove _select_best_of_worst check_iface_strict get_trace_colo \
 	try_rebind_udp_port hourly_switch_limit_reached manual_grace_remaining _collect_node normalize_nodes
 _g_unlock
 
@@ -2370,6 +2371,7 @@ load _gen_awg_tier_tuple
 load _setup_search_probe
 load _apply_and_verify_candidate
 load _fb_pool_add
+load _fb_pool_remove
 load _select_best_of_worst
 load eval_partial_checks_dev
 load _eval_check_item
@@ -3375,5 +3377,102 @@ verify_live_after_switch zzvl cfg0 all exclude DME zzwg 1.2.3.4 4500 && fail "ve
 case "$_VL_LOG" in
 	*"colo=?"*|*"colo=unknown"*|*"trace colo unknown"*) fail "verify_live_after_switch emitted forbidden colo placeholder: $_VL_LOG" ;;
 esac
+
+# H1-H10 regressions
+# H2: sort_good_pool_file must not inject '?' for empty colo and deduplicates bracketed IPv6
+_h2_in="$T/h2.in"; _h2_out="$T/h2.out"
+printf "1.1.1.1:500||30|0|0\n[2606:4700::1]:500|ARN|20|0|0\n[2606:4700::1]:2408|ARN|40|0|0\n" > "$_h2_in"
+sort_good_pool_file "$_h2_in" "$_h2_out" 8 || fail "H2: sort_good_pool_file failed"
+grep -q '|?|' "$_h2_out" && fail "H2: sort_good_pool_file injected '?': $(cat "$_h2_out")"
+[ "$(grep -c '2606:4700::1' "$_h2_out")" = "1" ] || fail "H2: bracketed IPv6 duplicate kept: $(cat "$_h2_out")"
+
+# H3: _fb_pool_remove drops ECMP-failed candidate
+load _fb_pool_add
+load _fb_pool_remove
+_FB_POOL=""
+_fb_pool_add "1.1.1.1:500" "HEL" "30" "0" "50000" "10"
+_fb_pool_add "2.2.2.2:500" "HEL" "40" "0" "40000" "20"
+_fb_pool_remove "1.1.1.1:500"
+case "$_FB_POOL" in *"1.1.1.1:500"*) fail "H3: _fb_pool_remove kept failed candidate: $_FB_POOL" ;; *"2.2.2.2:500"*) ;; *) fail "H3: _fb_pool_remove dropped good candidate: $_FB_POOL" ;; esac
+
+# H7: dns_cache_put deduplicates (host, type) so fresh answer wins before TTL expiry
+load dns_cache_get
+load dns_cache_put
+_h7_if="zzh7$$"
+rm -f "/tmp/warp-healer-dns.${_h7_if}"
+DNS_TTL_S=300; DNS_NEG_TTL_S=10; DNS_NA_TTL_S=300
+now_ts() { _NOW=1000; }
+dns_path_id() { echo "p1"; }
+dns_cache_put "$_h7_if" "api.example" "A" "1.1.1.1"
+dns_cache_put "$_h7_if" "api.example" "A" "2.2.2.2"
+_h7_val=$(dns_cache_get "$_h7_if" "api.example" "A") || fail "H7: dns_cache_get failed"
+[ "$_h7_val" = "2.2.2.2" ] || fail "H7: stale DNS entry shadowed fresh value: $_h7_val"
+rm -f "/tmp/warp-healer-dns.${_h7_if}"
+
+# H9: http:// upgrade strips :80 cleanly with userinfo and #fragment
+load curl_test_dev
+_h9_f="$T/h9_url"
+rm -f "$_h9_f"
+_HTTP_WARNED=0
+CHECK_DELAY=0
+MAX_HTTP_MS=0
+PROBE_IFACE="wh_probe"
+curl_dev_probe() { printf "%s" "$2" > "$_h9_f"; echo "204 0.1"; }
+log_warp_healer() { :; }
+curl_test_dev zzh9 "http://user:pw@example.org:80/a#frag" || fail "H9: curl_test_dev failed on userinfo+#frag"
+_h9_url=$(cat "$_h9_f" 2>/dev/null || true)
+[ "$_h9_url" = "https://user:pw@example.org/a#frag" ] || fail "H9: bad upgraded URL: $_h9_url"
+
+# H10b: split_endpoint rejects bare IPv6 without brackets
+if split_endpoint "2606:4700::1"; then
+	fail "H10b: split_endpoint accepted bare IPv6 as host=$_EP_HOST port=$_EP_PORT"
+fi
+
+# H1: _select_best_of_worst rolls back when live partial checks score worse than current
+_g_lock
+load _select_best_of_worst
+load eval_partial_checks_dev
+_H1_CUR="1.1.1.1:2408"
+_H1_PROBE=""
+_H1_RB=""
+PROBE_IFACE="wh_probe"
+STOP_REQ=0
+config_list_foreach() { [ "$2" = "checks" ] && { _eval_check_item "a.example"; _eval_check_item "b.example"; }; }
+check_or_group() {
+	if [ "$1" = "$PROBE_IFACE" ]; then return 0; fi
+	case "$_H1_CUR:$2" in
+		1.1.1.1:2408:a.example) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+resolve_dev() { echo "$1"; }
+get_wg_tool() { echo "awg"; }
+setup_probe_iface() { return 0; }
+cleanup_probe_iface() { return 0; }
+_probe_clear_peer() { _H1_PROBE=""; return 0; }
+probe_endpoint_handshake() { _H1_PROBE="$2:$3"; return 0; }
+apply_endpoint_runtime() { _H1_CUR="$3:$4"; return 0; }
+rollback_live_endpoint() { _H1_RB="$3"; _H1_CUR="$3"; return 0; }
+get_trace_colo() { echo "HEL"; }
+node_status() { return 0; }
+normalize_nodes() { echo ""; }
+ping_metrics_dev() { echo "30|0"; }
+speed_or_cached() { echo "0"; }
+log_warp_healer() { :; }
+_FB_POOL=""
+_fb_pool_add "2.2.2.2:500" "HEL" "25" "0" "50000" "15"
+if _select_best_of_worst zzh1 cfg0 wg "1.1.1.1:2408" "0" "" "1" "disabled" ""; then
+	_g_unlock; fail "H1: _select_best_of_worst committed worse live candidate"
+fi
+[ "$_H1_RB" = "1.1.1.1:2408" ] || { _g_unlock; fail "H1: _select_best_of_worst did not roll back (rb='$_H1_RB')"; }
+# Dead-transport 0/N must not be selected
+check_or_group() { return 1; }
+_H1_LIVE=0
+apply_endpoint_runtime() { _H1_LIVE=1; return 0; }
+if _select_best_of_worst zzh1 cfg0 wg "1.1.1.1:2408" "0" "" "0" "disabled" ""; then
+	_g_unlock; fail "M1: _select_best_of_worst selected 0/N candidate on dead transport"
+fi
+[ "$_H1_LIVE" -eq 0 ] || { _g_unlock; fail "M1: _select_best_of_worst applied 0/N candidate live"; }
+_g_unlock
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"
