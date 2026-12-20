@@ -7,7 +7,7 @@ trap '' USR1
 
 LOCK_DIR="/tmp/lock/warp-healer.lockdir"
 LOCK_MODE=""
-APP_VERSION="1.1.12"
+APP_VERSION="1.1.13"
 GH_LATEST_URL="https://github.com/WIN4ig/WARP-Healer/releases/latest"
 UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
 UPDATE_TTL_S=3600
@@ -4595,6 +4595,7 @@ EOF
 	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s%s\n" \
 		"$_NOW" "$ep" "$colo" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "${pad:+|$pad}" > "${f}.tmp" 2>/dev/null \
 		&& chmod 600 "${f}.tmp" 2>/dev/null && mv -f "${f}.tmp" "$f" 2>/dev/null
+	rm -f "/tmp/warp-healer-restore-fail.${iface}" 2>/dev/null || true
 	return 0
 }
 
@@ -4645,13 +4646,14 @@ commit_live_state() {
 
 # Put the verified state back and prove it. Returns 0 only when the checks pass after it.
 restore_verified() {
-	local iface="$1" wg_sec="$2" section="$3" check_logic="$4"
-	local f ep="" colo="" jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt="" pad=""
+	local iface="$1" wg_sec="$2" section="$3" check_logic="$4" force="${5:-0}"
+	local f gs_ts="" ep="" colo="" jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt="" pad=""
 	local tool="" prev_live_ep="" prev_live_tup="" need_ifup_cps=0 _old_no_commit=0 _target_tup=""
+	local rf="" rf_ts="" rf_ep="" rf_cur="" rf_at=0 rf_cd=1800
 	[ "$DRY_RUN" -eq 1 ] && return 1
 	f=$(goodstate_file_for "$iface")
 	[ -f "$f" ] || return 1
-	IFS='|' read -r _ ep colo jc jmin jmax i1 i2 i3 i4 i5 rt pad < "$f" 2>/dev/null || true
+	IFS='|' read -r gs_ts ep colo jc jmin jmax i1 i2 i3 i4 i5 rt pad < "$f" 2>/dev/null || true
 	[ -n "$ep" ] || return 1
 	current_state_matches "$iface" && return 1
 	# never override edits the admin has not committed yet
@@ -4664,6 +4666,18 @@ restore_verified() {
 		[ -n "$prev_live_tup" ] || prev_live_tup=$(read_uci_awg_tuple "$iface" 2>/dev/null || true)
 		if awg_has_cps_realloc_bug && { awg_has_dyn_cps "$i1" "$i2" "$i3" "$i4" "$i5" || _iface_has_dyn_cps "$iface"; }; then
 			need_ifup_cps=1
+			rf_cd=3600
+		fi
+	fi
+	# Do not tear down a live tunnel every pass retrying a stale goodstate that already failed
+	rf="/tmp/warp-healer-restore-fail.${iface}"
+	if [ "$force" -eq 0 ] && [ -f "$rf" ]; then
+		IFS='|' read -r rf_ts rf_ep rf_cur rf_at < "$rf" 2>/dev/null || true
+		case "$rf_at" in ''|*[!0-9]*) rf_at=0 ;; esac
+		now_ts
+		if [ "$rf_ts" = "$gs_ts" ] && [ "$rf_ep" = "$ep" ] && [ "$rf_cur" = "$prev_live_ep" ] && \
+		   [ "$rf_at" -gt 0 ] && [ "$((_NOW - rf_at))" -lt "$rf_cd" ]; then
+			return 1
 		fi
 	fi
 	_target_tup=$(format_awg_tuple "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad")
@@ -4677,6 +4691,8 @@ restore_verified() {
 	fi
 	_NO_UCI_COMMIT="$_old_no_commit"
 	if ! check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
+		now_ts
+		printf "%s|%s|%s|%s\n" "$gs_ts" "$ep" "$prev_live_ep" "$_NOW" > "$rf" 2>/dev/null && chmod 600 "$rf" 2>/dev/null || true
 		if { [ -n "$prev_live_ep" ] && [ "$prev_live_ep" != "$ep" ]; } || \
 		   { [ -n "$prev_live_tup" ] && [ "$prev_live_tup" != "$_target_tup" ]; }; then
 			local _rb_ep="${prev_live_ep:-$ep}"
@@ -4693,6 +4709,7 @@ restore_verified() {
 		return 1
 	fi
 	[ "$need_ifup_cps" -eq 0 ] && commit_live_state "$iface" "$wg_sec" "$ep" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"
+	rm -f "$rf" 2>/dev/null || true
 	mark_verified "$iface" "$ep" "$colo"
 	return 0
 }
@@ -4707,8 +4724,8 @@ awg_sweep_needed() {
 
 # One automatic AWG sweep per cooldown window, shared by the dead-path and the target ladder.
 auto_awg_sweep() {
-	local iface="$1" section="$2" check_logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" cur_ep="$7" cd_file="$8" mode="${9:-0}"
-	local now cd_until=0 cd_fails=0
+	local iface="$1" section="$2" check_logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" cur_ep="$7" cd_file="$8" mode="${9:-0}" use_checks="${10:-0}"
+	local now cd_until=0 cd_fails=0 _prev_puc="${_PROBE_USE_CHECKS:-0}" _rc=0
 	now_ts; now="$_NOW"
 	if [ -f "$cd_file" ]; then
 		IFS='|' read -r cd_until cd_fails < "$cd_file" 2>/dev/null || true
@@ -4721,15 +4738,19 @@ auto_awg_sweep() {
 	fi
 	check_internet || return 2
 	[ "$mode" -eq 1 ] && _POLISH_ONLY=1
-	if run_awg_autotune "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$mode" "$cur_ep"; then
-		_POLISH_ONLY=0
-		rm -f "/tmp/warp-healer-polish.$iface"
+	# When sweeping a live working tunnel due to failing user checks (_TARGET_NO_WORK), probe
+	# against the real checks so a profile passing only google.com/generate_204 never tears it down.
+	[ "$use_checks" -eq 1 ] && _PROBE_USE_CHECKS=1
+	run_awg_autotune "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$mode" "$cur_ep" || _rc=$?
+	_PROBE_USE_CHECKS="$_prev_puc"
+	_POLISH_ONLY=0
+	rm -f "/tmp/warp-healer-polish.$iface"
+	if [ "$_rc" -eq 0 ]; then
 		# the caller may hand us its own cooldown file; the success resets it
 		rm -f "$cd_file"
 		return 0
 	fi
-	_POLISH_ONLY=0
-	rm -f "/tmp/warp-healer-polish.$iface"
+	[ "$_rc" -eq 2 ] && return 2
 	cd_fails=$((cd_fails + 1))
 	if [ "$cd_fails" -eq 1 ]; then
 		printf "%s|%s\n" "$((now + 900))" "$cd_fails" > "$cd_file"
@@ -4883,7 +4904,7 @@ recover_verified() {
 	done
 	exec 3<&-
 	# nothing worked: end on the last verified state, never on the last thing we tried
-	restore_verified "$iface" "$wg_sec" "$section" "$check_logic" || true
+	restore_verified "$iface" "$wg_sec" "$section" "$check_logic" 1 || true
 	return 1
 }
 
@@ -6661,7 +6682,9 @@ process_section() {
 				fail_count=$((fail_count + 1))
 				echo "$fail_count" > "$fail_file"
 				if [ "$fail_count" -ge "$awg_autotune" ]; then
-					if auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-target-cooldown.$iface"; then
+					local _tw_uc=0
+					[ "${_TARGET_NO_WORK:-0}" -eq 1 ] && _tw_uc=1
+					if auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-target-cooldown.$iface" 0 "$_tw_uc"; then
 						rm -f "$fail_file" "$cd_file" "$bo_file"
 						return 0
 					fi

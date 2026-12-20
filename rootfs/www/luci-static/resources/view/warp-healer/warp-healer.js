@@ -34,7 +34,7 @@ var callWhAction = rpc.declare({
 });
 
 return view.extend({
-	appVersion: '1.1.12',
+	appVersion: '1.1.13',
 	pendingOps: {},
 	_notifiedUpdateVer: '',
 	ifaceProtoMap: {},

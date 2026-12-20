@@ -3249,4 +3249,47 @@ WARP_SUBNETS=""
 grep -q 'apk update' "$INSTALL_SRC" || fail "K14: install.sh missing apk update"
 grep -q -- '--reinstall' "$INSTALL_SRC" || fail "K14: install.sh missing --reinstall handling"
 
+# v1.1.13: restore_verified must not thrash a live tunnel retrying a failed goodstate every pass
+load restore_verified
+load goodstate_file_for
+_rv_if="zzrv$$"
+_rv_gs=$(goodstate_file_for "$_rv_if")
+_rv_rf="/tmp/warp-healer-restore-fail.${_rv_if}"
+now_ts
+printf "%s|1.2.3.4:4500|HEL|6|40|120|<b 0x01><r 8>|||||0\n" "$_NOW" > "$_rv_gs"
+rm -f "$_rv_rf"
+DRY_RUN=0
+_RV_APPLIES=0
+current_state_matches() { return 1; }
+network_has_pending_changes() { return 1; }
+get_wg_tool() { echo "awg"; }
+awg() { printf 'peerX\t9.9.9.9:2408\n'; }
+read_live_awg_tuple() { echo "6|40|120|<b 0x01><r 8>|||||0"; }
+read_uci_awg_tuple() { echo "6|40|120|<b 0x01><r 8>|||||0"; }
+awg_has_cps_realloc_bug() { return 0; }
+awg_has_dyn_cps() { return 0; }
+_iface_has_dyn_cps() { return 0; }
+apply_awg_params() { _RV_APPLIES=$((_RV_APPLIES + 1)); return 0; }
+check_iface_strict() { return 1; }
+log_warp_healer() { :; }
+restore_verified "$_rv_if" "zzwg" "cfg0" "all" && { rm -f "$_rv_gs" "$_rv_rf"; fail "restore_verified unexpectedly succeeded"; }
+[ "$_RV_APPLIES" -eq 2 ] || { rm -f "$_rv_gs" "$_rv_rf"; fail "expected 1 apply + 1 rollback on first restore_verified fail, got $_RV_APPLIES"; }
+[ -f "$_rv_rf" ] || { rm -f "$_rv_gs" "$_rv_rf"; fail "restore_verified did not write cooldown file"; }
+restore_verified "$_rv_if" "zzwg" "cfg0" "all" && { rm -f "$_rv_gs" "$_rv_rf"; fail "restore_verified unexpectedly succeeded on cooldown"; }
+[ "$_RV_APPLIES" -eq 2 ] || { rm -f "$_rv_gs" "$_rv_rf"; fail "restore_verified retried failed goodstate during cooldown ($_RV_APPLIES applies)"; }
+rm -f "$_rv_gs" "$_rv_rf"
+
+# v1.1.13: auto_awg_sweep propagates use_checks=1 safely and restores _PROBE_USE_CHECKS
+load auto_awg_sweep
+check_internet() { return 0; }
+_SW_PUC_SEEN=""
+run_awg_autotune() { _SW_PUC_SEEN="$_PROBE_USE_CHECKS"; return 1; }
+_PROBE_USE_CHECKS=0
+_sw_cd="$T/sw_cd"
+rm -f "$_sw_cd"
+auto_awg_sweep "$_rv_if" "cfg0" "all" "disabled" "" "zzwg" "9.9.9.9:2408" "$_sw_cd" 0 1 && fail "auto_awg_sweep should return 1"
+[ "$_SW_PUC_SEEN" = "1" ] || fail "auto_awg_sweep did not pass _PROBE_USE_CHECKS=1 (got '$_SW_PUC_SEEN')"
+[ "$_PROBE_USE_CHECKS" = "0" ] || fail "auto_awg_sweep leaked _PROBE_USE_CHECKS=$_PROBE_USE_CHECKS"
+rm -f "$_sw_cd"
+
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"
