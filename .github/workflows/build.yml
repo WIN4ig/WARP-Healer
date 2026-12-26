@@ -21,9 +21,19 @@ jobs:
       # and the translation binary matches po/ and the JS keys
       - name: Repo checks
         run: |
-          sh tools/test_functions.sh
-          bash tools/test_functions.sh
+          set -euo pipefail
+          for shbin in sh bash; do
+            rc=0
+            "$shbin" tools/test_functions.sh > /tmp/wh_ci_test.out 2>&1 || rc=$?
+            cat /tmp/wh_ci_test.out
+            [ "$rc" -eq 0 ] || exit "$rc"
+            if grep -iE 'not found|No such file' /tmp/wh_ci_test.out; then
+              echo "ERROR: $shbin test run emitted missing command/file error" >&2
+              exit 1
+            fi
+          done
           python3 tools/build_lmo.py --check
+          node --check rootfs/www/luci-static/resources/view/warp-healer/warp-healer.js
 
       - name: Shell portability
         run: |
@@ -39,7 +49,14 @@ jobs:
           tar -xJf /tmp/shellcheck.tar.xz -C /tmp
           sudo install -m 0755 "/tmp/shellcheck-${SC_VER}/shellcheck" /usr/local/bin/shellcheck
           rm -rf /tmp/shellcheck.tar.xz "/tmp/shellcheck-${SC_VER}"
-          busybox sh tools/test_functions.sh
+          rc=0
+          busybox sh tools/test_functions.sh > /tmp/wh_bb_test.out 2>&1 || rc=$?
+          cat /tmp/wh_bb_test.out
+          [ "$rc" -eq 0 ] || exit "$rc"
+          if grep -iE 'not found|No such file' /tmp/wh_bb_test.out; then
+            echo "ERROR: busybox sh test run emitted missing command/file error" >&2
+            exit 1
+          fi
           shellcheck -s sh -S error -e SC1091 tools/test_functions.sh install.sh \
             rootfs/etc/init.d/warp-healer rootfs/etc/hotplug.d/iface/60-warp-healer \
             rootfs/usr/libexec/rpcd/warp-healer rootfs/usr/bin/warp-healer

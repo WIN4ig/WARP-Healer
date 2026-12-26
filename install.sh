@@ -3,7 +3,7 @@
 #
 #   wget -qO- https://raw.githubusercontent.com/WIN4ig/WARP-Healer/main/install.sh | sh
 #   sh install.sh              # same, from a local copy: latest release
-#   sh install.sh v1.1.17      # pin a release tag
+#   sh install.sh v1.1.18      # pin a release tag
 #   WARP_HEALER_RU=1 sh install.sh     # non-interactive: 1=install ru, 0=skip prompt
 #   WARP_HEALER_FORCE=1 sh install.sh  # force re-download and reinstall same versions
 #
@@ -12,8 +12,16 @@ set -eu
 
 REPO="WIN4ig/WARP-Healer"
 TAG="${1:-}"
-# lookups are written to accept both "name.apk" and "./name.apk" (older releases, plain sha256sum)
-SUM_AWK='{ p = $2; sub(/^\.\//, "", p); if (p == n || p == "*" n) { print $1; exit } }'
+if [ -n "$TAG" ]; then
+	case "$TAG" in
+		*[!A-Za-z0-9._-]*|-*|.*)
+			echo "warp-healer: invalid release tag '$TAG'" >&2
+			exit 1
+			;;
+	esac
+fi
+# lookups are written to accept both "name.apk", "./name.apk", "*name.apk", and "*./name.apk"
+SUM_AWK='{ p = $2; sub(/^\*/, "", p); sub(/^\.\//, "", p); if (p == n) { print $1; exit } }'
 
 API="https://api.github.com/repos/${REPO}/releases"
 DL_BASE="https://github.com/${REPO}/releases/latest/download"
@@ -57,9 +65,10 @@ _dl_file() {
 _dl_api() {
 	_url="$1"
 	_tok="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+	case "$_tok" in *[!A-Za-z0-9._~+/=-]*) _tok="" ;; esac
 	if command -v curl >/dev/null 2>&1; then
 		if [ -n "$_tok" ]; then
-			curl -fsSL -H "Authorization: Bearer $_tok" "$_url" 2>/dev/null
+			printf 'header = "Authorization: Bearer %s"\n' "$_tok" | curl -fsSL -K - "$_url" 2>/dev/null
 		else
 			curl -fsSL "$_url" 2>/dev/null
 		fi
@@ -107,7 +116,9 @@ if [ -z "$assets" ]; then
 		echo "warp-healer: if this is a rate limit, retry with GITHUB_TOKEN=<token> sh install.sh" >&2
 		exit 1
 	}
-	assets=$(printf '%s' "$json" | grep -o "https://[^\"]*\\.${PKG_EXT}" | sort -u) || assets=""
+	assets=$(printf '%s' "$json" \
+		| grep -oE "\"browser_download_url\"[[:space:]]*:[[:space:]]*\"https://github\\.com/${REPO}/releases/download/[^\"[:space:]]*/[A-Za-z0-9._-]+\\.${PKG_EXT}\"" \
+		| sed -E 's/.*"([^"]+)"$/\1/' | sort -u) || assets=""
 	[ -n "$assets" ] || {
 		echo "warp-healer: the release has no .${PKG_EXT} packages" >&2
 		exit 1
@@ -154,12 +165,19 @@ fi
 
 if [ "${WARP_HEALER_FORCE:-0}" != "1" ]; then
 	need_assets=""
+	set -f
+	_oifs="$IFS"
+	IFS='
+'
 	for a in $assets; do
+		IFS="$_oifs"
 		fn="${a##*/}"
 		if [ "$PKG_MGR" = "apk" ]; then
 			apk_id="${fn%-all.apk}"
-			if [ "$apk_id" != "$fn" ] && apk list -I 2>/dev/null | grep -q "^${apk_id} "; then
+			if [ "$apk_id" != "$fn" ] && apk list -I 2>/dev/null | awk -v id="$apk_id" '$1 == id { found = 1; exit } END { exit !found }'; then
 				echo "up to date: $apk_id"
+				IFS='
+'
 				continue
 			fi
 		else
@@ -168,12 +186,18 @@ if [ "${WARP_HEALER_FORCE:-0}" != "1" ]; then
 			pkg_ver="${ipk_base#*_}"
 			if [ "$ipk_base" != "$fn" ] && opkg list-installed "$pkg_name" 2>/dev/null | grep -qxF "${pkg_name} - ${pkg_ver}"; then
 				echo "up to date: ${pkg_name} (${pkg_ver})"
+				IFS='
+'
 				continue
 			fi
 		fi
 		need_assets="${need_assets}${need_assets:+
 }$a"
+		IFS='
+'
 	done
+	IFS="$_oifs"
+	set +f
 	assets="$need_assets"
 fi
 
@@ -205,13 +229,22 @@ if [ -n "$assets" ]; then
 		fi
 		rm -f "$TMP/SHA256SUMS"
 	fi
+	set -f
+	_oifs="$IFS"
+	IFS='
+'
 	for a in $assets; do
+		IFS="$_oifs"
 		echo "downloading ${a##*/}"
 		_dl_file "$a" "$TMP/${a##*/}" || {
 			echo "warp-healer: failed to download ${a##*/}" >&2
 			exit 1
 		}
+		IFS='
+'
 	done
+	IFS="$_oifs"
+	set +f
 
 	# Verify every package against the published list. The comparison is written out by hand:
 	# busybox sha256sum has no --ignore-missing, and this script runs on the router.

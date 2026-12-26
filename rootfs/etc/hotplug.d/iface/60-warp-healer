@@ -21,7 +21,7 @@ case "$proto" in
 esac
 
 # Trigger WARP check shortly after an external WAN comes up / changes IP (debounced)
-STAMP="/tmp/warp-healer-hotplug.token"
+STAMP="${WH_STATE_DIR:-/tmp}/warp-healer-hotplug.token"
 echo "$$" > "$STAMP"
 (
 	sleep 4

@@ -34,7 +34,7 @@ var callWhAction = rpc.declare({
 });
 
 return view.extend({
-	appVersion: '1.1.17',
+	appVersion: '1.1.18',
 	pendingOps: {},
 	_notifiedUpdateVer: '',
 	ifaceProtoMap: {},
@@ -42,6 +42,10 @@ return view.extend({
 	lastStatus: null,
 	lastLog: '',
 	lastBusyKey: '',
+
+	txt: function (s) {
+		return document.createTextNode(s == null ? '' : String(s));
+	},
 
 	load: function () {
 		var self = this;
@@ -88,7 +92,7 @@ return view.extend({
 		return [
 			E('span', {
 				'style': 'font-size:.85em;font-weight:600;padding:2px 8px;border-radius:4px;border:1px solid var(--border-color-medium,rgba(128,128,128,.35));background:var(--background-color-medium,transparent);color:var(--text-color-high,inherit);vertical-align:middle;'
-			}, 'v' + curVer.replace(/^v/i, ''))
+			}, this.txt('v' + curVer.replace(/^v/i, '')))
 		];
 	},
 
@@ -106,7 +110,7 @@ return view.extend({
 			return;
 		this._notifiedUpdateVer = cleanLatest;
 		ui.addNotification(null, E('p', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
-			E('span', {}, _('Update available: v%s').format(cleanLatest)),
+			E('span', {}, this.txt(_('Update available: v%s').format(cleanLatest))),
 			E('a', {
 				'class': 'cbi-button cbi-button-action',
 				'style': 'text-decoration:none;',
@@ -155,7 +159,7 @@ return view.extend({
 			'AWG profile active': _('AWG profile active'),
 			'AWG profile active (rollback)': _('AWG profile active (rollback)'),
 			'AWG profile active (polish reverted)': _('AWG profile active (polish reverted)'),
-			'Ideal AWG active': _('Ideal AWG active'),
+			'Current profile kept': _('Current profile kept'),
 			'Initial AWG restored': _('Initial AWG restored'),
 			'Last verified state restored': _('Last verified state restored'),
 			'Checks recovered on retry': _('Checks recovered on retry'),
@@ -166,6 +170,7 @@ return view.extend({
 			'Cannot register WARP probe account': _('Cannot register WARP probe account'),
 			'No checks configured': _('No checks configured'),
 			'Not a WireGuard/AmneziaWG interface': _('Not a WireGuard/AmneziaWG interface'),
+			'Not a Cloudflare WARP interface': _('Not a Cloudflare WARP interface'),
 			'Kept basic working tunnel (no strict match)': _('Kept basic working tunnel (no strict match)'),
 			'Fallback tunnel active (seeking strict match)': _('Fallback tunnel active (seeking strict match)'),
 			'No working WARP endpoint found': _('No working WARP endpoint found'),
@@ -180,8 +185,9 @@ return view.extend({
 			'Recovered via local UDP port rebind': _('Recovered via local UDP port rebind'),
 			'Base Internet unavailable': _('Base Internet unavailable')
 		};
-		var res = map[msg] || msg;
-		if (!map[msg]) {
+		var hasOwn = Object.prototype.hasOwnProperty;
+		var res = hasOwn.call(map, msg) ? map[msg] : msg;
+		if (!hasOwn.call(map, msg)) {
 			var mp = msg.match(/^Best partial match active \(([^)]+) checks\)$/);
 			if (mp)
 				res = _('Best partial match active (%s checks)').format(mp[1]);
@@ -254,52 +260,56 @@ return view.extend({
 							if (it.state === 'error' ||
 							    rawMsg.indexOf('No other node found; kept current') === 0 ||
 							    rawMsg.indexOf('Cannot determine current node') === 0) {
-								ui.addNotification(null, E('p', _('%s: another node was not found (%s).').format(opIf, loc)), 'warning');
+								ui.addNotification(null, E('p', self.txt(_('%s: another node was not found (%s).').format(opIf, loc))), 'warning');
 							} else if (it.state === 'fallback') {
-								ui.addNotification(null, E('p', _('%s: switched to reserve node %s (%s).').format(opIf, epLabel, loc)), 'warning');
+								ui.addNotification(null, E('p', self.txt(_('%s: switched to reserve node %s (%s).').format(opIf, epLabel, loc))), 'warning');
 							} else {
-								ui.addNotification(null, E('p', _('%s: switched node to %s.').format(opIf, epLabel)), 'info');
+								ui.addNotification(null, E('p', self.txt(_('%s: switched node to %s.').format(opIf, epLabel))), 'info');
 							}
 						} else if (op.action === 'switch') {
 							if (rawMsg.indexOf('Best partial match active') === 0) {
-								ui.addNotification(null, E('p', _('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc)), 'info');
+								ui.addNotification(null, E('p', self.txt(_('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc))), 'info');
 							} else if (it.state === 'error' ||
 							    rawMsg.indexOf('Manual endpoint switch failed') === 0 ||
 							    rawMsg.indexOf('No working WARP endpoint found') === 0 ||
 							    rawMsg.indexOf('Kept basic working tunnel (no strict match)') === 0 ||
 							    rawMsg.indexOf('Best partial match kept') === 0 ||
 							    rawMsg.indexOf('Checks fail on this path; tunnel kept') === 0) {
-								ui.addNotification(null, E('p', _('%s: no better endpoint found (%s).').format(opIf, loc)), 'warning');
+								ui.addNotification(null, E('p', self.txt(_('%s: no better endpoint found (%s).').format(opIf, loc))), 'warning');
 							} else if (it.state === 'fallback') {
-								ui.addNotification(null, E('p', _('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc)), 'warning');
+								ui.addNotification(null, E('p', self.txt(_('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc))), 'warning');
 							} else {
-								ui.addNotification(null, E('p', _('%s: switched endpoint to %s.').format(opIf, epLabel)), 'info');
+								ui.addNotification(null, E('p', self.txt(_('%s: switched endpoint to %s.').format(opIf, epLabel))), 'info');
 							}
 						} else if (op.action === 'use_ep') {
 							if (it.state === 'error' || rawMsg.indexOf('Manual endpoint switch failed') === 0) {
-								ui.addNotification(null, E('p', _('%s: no better endpoint found (%s).').format(opIf, loc)), 'warning');
+								ui.addNotification(null, E('p', self.txt(_('%s: no better endpoint found (%s).').format(opIf, loc))), 'warning');
 							} else if (it.state === 'fallback') {
-								ui.addNotification(null, E('p', _('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc)), 'warning');
+								ui.addNotification(null, E('p', self.txt(_('%s: switched to reserve endpoint %s (%s).').format(opIf, epLabel, loc))), 'warning');
 							} else {
-								ui.addNotification(null, E('p', _('%s: switched endpoint to %s.').format(opIf, epLabel)), 'info');
+								ui.addNotification(null, E('p', self.txt(_('%s: switched endpoint to %s.').format(opIf, epLabel))), 'info');
 							}
 						} else if (op.action === 'restore') {
 							if (it.state === 'ok') {
-								ui.addNotification(null, E('p', _('%s: all checks passed (%s).').format(opIf, epLabel)), 'info');
+								ui.addNotification(null, E('p', self.txt(_('%s: all checks passed (%s).').format(opIf, epLabel))), 'info');
 							} else {
-								ui.addNotification(null, E('p', _('%s: check finished with warning (%s).').format(opIf, loc)), 'warning');
+								ui.addNotification(null, E('p', self.txt(_('%s: check finished with warning (%s).').format(opIf, loc))), 'warning');
 							}
 						} else if (op.action === 'autotune') {
 							if (it.state === 'ok') {
-								ui.addNotification(null, E('p', _('%s: AWG parameters tuned (%s).').format(opIf, it.awg || loc)), 'info');
+								if (it.message === 'Current profile kept' || it.message === 'Last verified state restored') {
+									ui.addNotification(null, E('p', self.txt(opIf + ': ' + loc + '.')), 'info');
+								} else {
+									ui.addNotification(null, E('p', self.txt(_('%s: AWG parameters tuned (%s).').format(opIf, it.awg || loc))), 'info');
+								}
 							} else {
-								ui.addNotification(null, E('p', _('%s: AWG autotune finished without strict pass (%s).').format(opIf, loc)), 'warning');
+								ui.addNotification(null, E('p', self.txt(_('%s: AWG autotune finished without strict pass (%s).').format(opIf, loc))), 'warning');
 							}
 						} else if (op.action === 'trigger') {
 							if (it.state === 'ok') {
-								ui.addNotification(null, E('p', _('%s: all checks passed (%s).').format(opIf, epLabel)), 'info');
+								ui.addNotification(null, E('p', self.txt(_('%s: all checks passed (%s).').format(opIf, epLabel))), 'info');
 							} else {
-								ui.addNotification(null, E('p', _('%s: check finished with warning (%s).').format(opIf, loc)), 'warning');
+								ui.addNotification(null, E('p', self.txt(_('%s: check finished with warning (%s).').format(opIf, loc))), 'warning');
 							}
 						}
 						continue;
@@ -399,11 +409,11 @@ return view.extend({
 					delete self.pendingOps[iface];
 				self.refreshStatusBox(true);
 				var why = (res && res.error) ? String(res.error) : ('exit ' + ((res && res.code != null) ? res.code : 1));
-				ui.addNotification(null, E('p', _('Execution error: %s').format(why)), 'error');
+				ui.addNotification(null, E('p', self.txt(_('Execution error: %s').format(why))), 'error');
 				return;
 			}
 			if (msg)
-				ui.addNotification(null, E('p', msg), 'info');
+				ui.addNotification(null, E('p', self.txt(msg)), 'info');
 			self.refreshStatusBox(true);
 			window.setTimeout(function () { self.refreshStatusBox(false); }, 700);
 			window.setTimeout(function () { self.refreshStatusBox(false); }, 1800);
@@ -411,7 +421,7 @@ return view.extend({
 			if (actionTag && iface)
 				delete self.pendingOps[iface];
 			self.refreshStatusBox(true);
-			ui.addNotification(null, E('p', _('Execution error: %s').format(err.message)), 'error');
+			ui.addNotification(null, E('p', self.txt(_('Execution error: %s').format(err.message))), 'error');
 		});
 	},
 
@@ -435,8 +445,9 @@ return view.extend({
 			'error': { text: _('Error / unavailable'), color: '#dc2626' }
 		};
 
+		var hasOwn = Object.prototype.hasOwnProperty;
 		var cards = list.length ? list.map(function (s) {
-			var st = stateMap[s.state] || { text: s.state || _('Waiting...'), color: '#6b7280' };
+			var st = hasOwn.call(stateMap, s.state) ? stateMap[s.state] : { text: s.state || _('Waiting...'), color: '#6b7280' };
 			// Number() maps '' / undefined / 0 to a non-positive value, so a fresh reading shows no age
 			var spdAge = '';
 			var spdSecs = Number(s.speed_age_s);
@@ -559,7 +570,7 @@ return view.extend({
 			// dom.append() turns null array entries into a literal "null" text node, so build the list conditionally
 			var statusNodes = [
 				E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Interface / Status')),
-				E('strong', { 'style': 'color:' + st.color }, (s.iface || '—') + ': ' + st.text)
+				E('strong', { 'style': 'color:' + st.color }, self.txt((s.iface || '—') + ': ' + st.text))
 			];
 
 			var cardNodes = [
@@ -567,30 +578,30 @@ return view.extend({
 					E('div', {}, statusNodes),
 					E('div', {}, [
 						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Endpoint / Node')),
-						E('strong', {}, (s.endpoint || '—') + (s.colo ? ' (' + s.colo + ')' : ''))
+						E('strong', {}, self.txt((s.endpoint || '—') + (s.colo ? ' (' + s.colo + ')' : '')))
 					]),
 					E('div', { 'title': _('Average ping RTT, packet loss % and throughput') }, [
 						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('RTT / Loss / Speed')),
-						E('strong', {}, rttLoss + ' / ' + spd)
+						E('strong', {}, self.txt(rttLoss + ' / ' + spd))
 					]),
 					E('div', { 'title': _('Endpoint switches in the last 24 hours and when the last one happened') }, [
 						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Switches (24 h)')),
-						E('strong', {}, String(s.switches_24h || 0) +
+						E('strong', {}, self.txt(String(s.switches_24h || 0) +
 							(s.last_switch_ts
 								? ' · ' + self.fmtAge(Math.max(0, Math.round((Number(s.updated_epoch || data.updated_epoch || 0) || Math.round(Date.now() / 1000)) - s.last_switch_ts)))
-								: ''))
+								: '')))
 					]),
 					E('div', { 'title': _('Time since last WireGuard/AmneziaWG handshake') }, [
 						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Handshake')),
-						E('strong', {}, hs)
+						E('strong', {}, self.txt(hs))
 					]),
 					E('div', { 'title': awgTitle }, [
 						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('AWG profile')),
-						E('strong', {}, s.awg || '—')
+						E('strong', {}, self.txt(s.awg || '—'))
 					]),
 					E('div', {}, [
 						E('div', { 'style': 'font-size:.85em;opacity:.7;' }, _('Updated')),
-						E('span', {}, (s.updated || '—') + (locMsg ? ' — ' + locMsg : ''))
+						E('span', {}, self.txt((s.updated || '—') + (locMsg ? ' — ' + locMsg : '')))
 					])
 				]),
 				E('div', { 'style': 'margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;' }, btns)
@@ -645,10 +656,10 @@ return view.extend({
 								})
 							}, '×'));
 							return E('tr', { 'class': 'tr' }, [
-								E('td', { 'class': 'td' }, item.ep || '—'),
-								E('td', { 'class': 'td' }, item.colo || '—'),
-								E('td', { 'class': 'td' }, pRtt),
-								E('td', { 'class': 'td', 'style': pLossNum > 0 ? 'color:#d97706;font-weight:600;' : null }, pLoss),
+								E('td', { 'class': 'td' }, self.txt(item.ep || '—')),
+								E('td', { 'class': 'td' }, self.txt(item.colo || '—')),
+								E('td', { 'class': 'td' }, self.txt(pRtt)),
+								E('td', { 'class': 'td', 'style': pLossNum > 0 ? 'color:#d97706;font-weight:600;' : null }, self.txt(pLoss)),
 								E('td', { 'class': 'td right', 'style': 'white-space:nowrap;' }, rowBtns)
 							]);
 						})))
@@ -668,13 +679,13 @@ return view.extend({
 						].concat(probeList.map(function (item) {
 							var prRtt = (item.rtt_ms && item.rtt_ms !== '999') ? (item.rtt_ms + ' ' + _('ms')) : '—';
 							var prLoss = (item.loss_pct !== '' && item.loss_pct !== undefined) ? (item.loss_pct + '%') : '—';
-							var vText = verdictMap[item.verdict] || item.verdict || '—';
+							var vText = hasOwn.call(verdictMap, item.verdict) ? verdictMap[item.verdict] : (item.verdict || '—');
 							return E('tr', { 'class': 'tr' }, [
-								E('td', { 'class': 'td' }, item.ep || '—'),
-								E('td', { 'class': 'td' }, item.colo || '—'),
-								E('td', { 'class': 'td' }, vText),
-								E('td', { 'class': 'td' }, prRtt),
-								E('td', { 'class': 'td' }, prLoss)
+								E('td', { 'class': 'td' }, self.txt(item.ep || '—')),
+								E('td', { 'class': 'td' }, self.txt(item.colo || '—')),
+								E('td', { 'class': 'td' }, self.txt(vText)),
+								E('td', { 'class': 'td' }, self.txt(prRtt)),
+								E('td', { 'class': 'td' }, self.txt(prLoss))
 							]);
 						})))
 					]));
@@ -712,7 +723,7 @@ return view.extend({
 					})
 				}, _('Clear log'))
 			]),
-			E('pre', { 'style': 'margin-top:6px;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:.85em;line-height:1.35;padding:8px;background:var(--background-color-medium,#eee);border-radius:4px;' }, rawLog || _('Log is empty yet.'))
+			E('pre', { 'style': 'margin-top:6px;max-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:.85em;line-height:1.35;padding:8px;background:var(--background-color-medium,#eee);border-radius:4px;' }, self.txt(rawLog || _('Log is empty yet.')))
 		]);
 
 		return E('div', { 'class': 'cbi-section', 'id': 'warp-healer-status-box', 'style': 'margin-bottom:16px;' }, [
@@ -790,7 +801,7 @@ return view.extend({
 		o.depends('check_delay', '1');
 
 		o = s.option(form.Value, 'min_speed_kbps', _('Min speed (kbps)'),
-			_('Minimum download speed of 1 MB via Cloudflare during periodic checks, search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps).'));
+			_('Minimum download speed of 2 MB via Cloudflare during periodic checks, search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps).'));
 		o.datatype = 'range(0,50000)';
 		o.default = '500';
 		o.placeholder = '500';

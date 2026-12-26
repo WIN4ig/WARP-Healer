@@ -30,4 +30,5 @@ jobs:
           git add downloads.json
           git commit -q -m "Update downloads badge ($count)"
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::${auth}"
           git -c "http.extraheader=AUTHORIZATION: basic ${auth}" push --force "https://github.com/${GITHUB_REPOSITORY}.git" badges

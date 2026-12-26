@@ -5,36 +5,37 @@ umask 077
 trap '' USR1
 . /lib/functions.sh
 
-LOCK_DIR="/tmp/lock/warp-healer.lockdir"
+WH_STATE_DIR="${WH_STATE_DIR:-/tmp}"
+LOCK_DIR="${WH_LOCK_DIR:-${WH_STATE_DIR}/lock/warp-healer.lockdir}"
 LOCK_MODE=""
-APP_VERSION="1.1.17"
+APP_VERSION="1.1.18"
 GH_LATEST_URL="https://github.com/WIN4ig/WARP-Healer/releases/latest"
-UPDATE_CACHE_FILE="/tmp/warp-healer-latest-version"
+UPDATE_CACHE_FILE="${WH_STATE_DIR}/warp-healer-latest-version"
 UPDATE_TTL_S=3600
-STATUS_FILE="/tmp/warp-healer-status.json"
-LOG_FILE="/tmp/warp-healer-log.txt"
+STATUS_FILE="${WH_STATE_DIR}/warp-healer-status.json"
+LOG_FILE="${WH_STATE_DIR}/warp-healer-log.txt"
 SUBNETS_FILE="/etc/warp-healer.subnets"
 PROBE_IFACE="wh_probe"
 PROBE_TABLE=""
-PROBE_TABLE_FILE="/tmp/warp-healer-probe.table"
-LIVE_RULE_FILE="/tmp/warp-healer-live-rule"
+PROBE_TABLE_FILE="${WH_STATE_DIR}/warp-healer-probe.table"
+PROBE_EPROUTE_FILE="${WH_STATE_DIR}/warp-healer-probe-eproute"
+LIVE_RULE_FILE="${WH_STATE_DIR}/warp-healer-live-rule"
 PROBE_TABLE_BASE=55600
 PROBE_TABLE_MAX=55699
-PROBE_ACCT="/tmp/warp-healer-probe.acct"
+PROBE_ACCT="${WH_STATE_DIR}/warp-healer-probe.acct"
 # The probe interface is judged by reachability only: its WARP account has a different egress
 # than the live tunnel, so the user's own checks are applied on the live interface instead.
 PROBE_NEUTRAL_CHECKS="1.1.1.1 | https://1.1.1.1"
-PROBE_KEY_FILE="/tmp/warp-healer-probe.key"
+PROBE_KEY_FILE="${WH_STATE_DIR}/warp-healer-probe.key"
 # Anonymous WARP registration endpoints used for the probe account (Cloudflare's private
 # mobile API). Fallback hosts cover partial ISP blocks; peer_pub is pinned to CF's constant key.
 CF_REG_URL="https://api.devices.cloudflare.com/v0a4005/reg"
 CF_REG_URLS="https://api.devices.cloudflare.com/v0a4005/reg https://api.cloudflareclient.com/v0a4005/reg https://api.cloudflareclient.com/v0a2158/reg"
-CF_REG_RELAY_URL="https://edge-client-api.vercel.app/v0a4005/reg"
 CF_WARP_PEER_PUB="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 CF_REG_UA="okhttp/3.12.1"
 CF_REG_VERSION="a-6.11-2223"
-REG_COOLDOWN_FILE="/tmp/warp-healer-reg-cooldown"
-SUBNET_STATS_FILE="/tmp/warp-healer-subnet-stats"
+REG_COOLDOWN_FILE="${WH_STATE_DIR}/warp-healer-reg-cooldown"
+SUBNET_STATS_FILE="${WH_STATE_DIR}/warp-healer-subnet-stats"
 STOP_REQ=0
 DRY_RUN=0
 DAEMON_MODE=0
@@ -108,6 +109,14 @@ _FB_POOL=""
 _NO_RECORD_SWITCH=0
 _UCODE_TCP_OK=""
 _IDLE_PID=""
+_IN_DAEMON_PASS=0
+_SOFT_APPLY_PID=""
+_EPROUTE_OLD=""
+_CHK_RTT_TARGET=""
+_SPEED_LAST_CODE=""
+_CACHE_RESTORED_EP=""
+_CACHE_RESTORED_COLO=""
+_CACHE_RESTORED_RT=""
 
 DEFAULT_WARP_SUBNETS="8.6.112 8.34.70 8.34.146 8.35.211 8.39.125 8.39.204 8.39.214 8.47.69 162.159.192 162.159.193 162.159.195 188.114.96 188.114.97 188.114.98 188.114.99"
 PRIMARY_PORTS="2408 500 1701 4500"
@@ -115,7 +124,7 @@ EXTENDED_PORTS="854 859 864 878 880 890 891 894 903 908 928 934 939 942 943 945 
 # Last-resort pinned addresses for WARP registration when DNS inside the tunnel is unavailable
 CF_REG_RESOLVE_IPS="162.159.137.105 162.159.138.105"
 
-mkdir -p /tmp/lock
+mkdir -p "${LOCK_DIR%/*}"
 
 _boot_epoch_refresh() {
 	local _u=""
@@ -148,14 +157,15 @@ _boot_epoch_refresh
 is_safe_name() {
 	[ -n "$1" ] || return 1
 	# a string, not lines: grep would accept "a<newline>b" because one line matched
-	case "$1" in .|..|*[!A-Za-z0-9_.-]*) return 1 ;; esac
+	case "$1" in -*|.*|*[!A-Za-z0-9_.-]*) return 1 ;; esac
 	return 0
 }
 
 is_valid_ipv6() {
 	[ -z "$1" ] && return 0
+	case "$1" in *[!0-9a-fA-F:]*) return 1 ;; esac
 	printf "%s" "$1" | awk '
-	/[^0-9a-fA-F:]/ || /:::/ { exit 1 }
+	NR > 1 || /[^0-9a-fA-F:]/ || /:::/ { exit 1 }
 	{
 		n = split($0, p, "::")
 		if (n > 2) exit 1
@@ -180,11 +190,18 @@ is_valid_ipv6() {
 # Numeric endpoint validation: octets <=255, port 1..65535 (a shape-only regex accepts 999.1.1.1:99999)
 is_valid_endpoint() {
 	local ep="$1" host port o
+	case "$ep" in ''|*[!0-9a-fA-F.:\[\]]*) return 1 ;; esac
 	case "$ep" in
-		\[*\]:*) host=${ep#\[}; host=${host%%\]*}; port=${ep##*:} ;;
-		*:*) host=${ep%%:*}; port=${ep#*:}
+		\[*\]:*)
+			host=${ep#\[}; host=${host%%\]*}; port=${ep##*:}
+			[ "[${host}]:${port}" = "$ep" ] || return 1
+			;;
+		*:*)
+			host=${ep%%:*}; port=${ep#*:}
+			[ "${host}:${port}" = "$ep" ] || return 1
 			# an unbracketed endpoint must not contain a second colon (1.2.3.4:80:90)
-			case "$port" in *:*) return 1 ;; esac ;;
+			case "$port" in *:*) return 1 ;; esac
+			;;
 		*) return 1 ;;
 	esac
 	case "$port" in ''|*[!0-9]*) return 1 ;; esac
@@ -256,16 +273,16 @@ case "$1" in
 		DAEMON_MODE=1
 		;;
 	--recheck)
-		: > /tmp/warp-healer-recheck
+		: > "${WH_STATE_DIR:-/tmp}/warp-healer-recheck"
 		spawn_bg_run
 		exit 0
 		;;
 	--trigger)
 		if [ -n "$2" ]; then
 			is_safe_name "$2" || exit 1
-			: > "/tmp/warp-healer-trigger.$2"
+			: > "${WH_STATE_DIR:-/tmp}/warp-healer-trigger.$2"
 		else
-			: > "/tmp/warp-healer-trigger.__ALL__"
+			: > "${WH_STATE_DIR:-/tmp}/warp-healer-trigger.__ALL__"
 		fi
 		spawn_bg_run
 		exit 0
@@ -273,9 +290,9 @@ case "$1" in
 	--force-switch)
 		if [ -n "$2" ]; then
 			is_safe_name "$2" || exit 1
-			: > "/tmp/warp-healer-force-switch.$2"
+			: > "${WH_STATE_DIR:-/tmp}/warp-healer-force-switch.$2"
 		else
-			: > "/tmp/warp-healer-force-switch.__ALL__"
+			: > "${WH_STATE_DIR:-/tmp}/warp-healer-force-switch.__ALL__"
 		fi
 		spawn_bg_run
 		exit 0
@@ -283,9 +300,9 @@ case "$1" in
 	--force-switch-node)
 		if [ -n "$2" ]; then
 			is_safe_name "$2" || exit 1
-			: > "/tmp/warp-healer-force-switch-node.$2"
+			: > "${WH_STATE_DIR:-/tmp}/warp-healer-force-switch-node.$2"
 		else
-			: > "/tmp/warp-healer-force-switch-node.__ALL__"
+			: > "${WH_STATE_DIR:-/tmp}/warp-healer-force-switch-node.__ALL__"
 		fi
 		spawn_bg_run
 		exit 0
@@ -293,23 +310,23 @@ case "$1" in
 	--force-autotune)
 		if [ -n "$2" ]; then
 			is_safe_name "$2" || exit 1
-			: > "/tmp/warp-healer-force-autotune.$2"
+			: > "${WH_STATE_DIR:-/tmp}/warp-healer-force-autotune.$2"
 		else
-			: > "/tmp/warp-healer-force-autotune.__ALL__"
+			: > "${WH_STATE_DIR:-/tmp}/warp-healer-force-autotune.__ALL__"
 		fi
 		spawn_bg_run
 		exit 0
 		;;
 	--restore-awg)
 		is_safe_name "$2" || exit 1
-		: > "/tmp/warp-healer-restore-awg.$2"
+		: > "${WH_STATE_DIR:-/tmp}/warp-healer-restore-awg.$2"
 		spawn_bg_run
 		exit 0
 		;;
 	--use-endpoint)
 		is_safe_name "$2" || exit 1
 		is_valid_endpoint "$3" || exit 1
-		printf "%s\n" "$3" > "/tmp/warp-healer-use-endpoint.$2"
+		printf "%s\n" "$3" > "${WH_STATE_DIR:-/tmp}/warp-healer-use-endpoint.$2"
 		spawn_bg_run
 		exit 0
 		;;
@@ -342,36 +359,110 @@ _rm_f() {
 	done
 }
 
+_refresh_watchdog() {
+	[ "${DRY_RUN:-0}" -eq 0 ] || return 0
+	stop_watchdog
+	start_watchdog
+}
+
+_has_flag() {
+	if [ "${_IN_DAEMON_PASS:-0}" -eq 1 ]; then
+		[ -f "${1}.processing" ]
+	else
+		[ -f "${1}.processing" ] || [ -f "$1" ]
+	fi
+}
+
+_rm_flag() {
+	if [ -f "${1}.processing" ]; then
+		rm -f "${1}.processing" 2>/dev/null || true
+	elif [ "${_IN_DAEMON_PASS:-0}" -eq 0 ]; then
+		rm -f "$1" 2>/dev/null || true
+	fi
+}
+
+_read_flag() {
+	if [ -f "${1}.processing" ]; then
+		IFS= read -r _FLAG_VAL < "${1}.processing" 2>/dev/null || _FLAG_VAL=""
+	elif [ "${_IN_DAEMON_PASS:-0}" -eq 0 ] && [ -f "$1" ]; then
+		IFS= read -r _FLAG_VAL < "$1" 2>/dev/null || _FLAG_VAL=""
+	else
+		_FLAG_VAL=""
+	fi
+}
+
+_cleanup_processing_flags() {
+	local had_f=0 p _sd="${WH_STATE_DIR:-/tmp}"
+	case "$-" in *f*) had_f=1; set +f ;; esac
+	for p in "$_sd"/warp-healer-*.processing; do
+		[ -f "$p" ] && rm -f "$p" 2>/dev/null || true
+	done
+	[ "$had_f" -eq 1 ] && set -f
+	return 0
+}
+
 clear_pending_action_flags() {
-	local had_f=0 p
+	local keep_offline="${1:-0}" had_f=0 p _sd="${WH_STATE_DIR:-/tmp}"
 	case "$-" in *f*) had_f=1; set +f ;; esac
 	for p in \
-		/tmp/warp-healer-trigger.* \
-		/tmp/warp-healer-force-switch.* \
-		/tmp/warp-healer-force-switch-node.* \
-		/tmp/warp-healer-force-autotune.* \
-		/tmp/warp-healer-restore-awg.* \
-		/tmp/warp-healer-use-endpoint.* \
-		/tmp/warp-healer-drop-queue.* \
-		/tmp/warp-healer-recheck
+		"$_sd"/warp-healer-trigger.* \
+		"$_sd"/warp-healer-force-switch.* \
+		"$_sd"/warp-healer-force-switch-node.* \
+		"$_sd"/warp-healer-force-autotune.* \
+		"$_sd"/warp-healer-use-endpoint.* \
+		"$_sd"/warp-healer-drop-queue.* \
+		"$_sd"/warp-healer-recheck
+	do
+		[ -f "$p" ] && rm -f "$p" 2>/dev/null || true
+	done
+	if [ "$keep_offline" -eq 0 ]; then
+		for p in "$_sd"/warp-healer-restore-awg.*; do
+			[ -f "$p" ] && rm -f "$p" 2>/dev/null || true
+		done
+	fi
+	[ "$had_f" -eq 1 ] && set -f
+	return 0
+}
+
+reset_all_backoffs() {
+	local had_f=0 p _sd="${WH_STATE_DIR:-/tmp}"
+	case "$-" in *f*) had_f=1; set +f ;; esac
+	for p in \
+		"$_sd"/warp-healer-search-backoff-* \
+		"$_sd"/warp-healer-target-budget-* \
+		"$_sd"/warp-healer-target-cooldown.* \
+		"$_sd"/warp-healer-awg-cooldown-* \
+		"$_sd"/warp-healer-restore-fail.* \
+		"$_sd"/warp-healer-rebind.* \
+		"$_sd"/warp-healer-damped.* \
+		"$_sd"/warp-healer-damped-colo.* \
+		"$_sd"/warp-healer-speed-err* \
+		"$_sd"/warp-healer-reg-cooldown \
+		"${SUBNET_STATS_FILE:-$_sd/warp-healer-subnet-stats}"
 	do
 		[ -f "$p" ] && rm -f "$p" 2>/dev/null || true
 	done
 	[ "$had_f" -eq 1 ] && set -f
+	return 0
 }
 
 has_pending_action_flags() {
-	local had_f=0 p found=1
+	local had_f=0 p found=1 _sd="${WH_STATE_DIR:-/tmp}" _noinet=0
+	[ -f "$_sd/warp-healer-was-noinet" ] && _noinet=1
 	case "$-" in *f*) had_f=1; set +f ;; esac
 	for p in \
-		/tmp/warp-healer-trigger.* \
-		/tmp/warp-healer-force-switch.* \
-		/tmp/warp-healer-force-switch-node.* \
-		/tmp/warp-healer-force-autotune.* \
-		/tmp/warp-healer-restore-awg.* \
-		/tmp/warp-healer-use-endpoint.* \
-		/tmp/warp-healer-recheck
+		"$_sd"/warp-healer-trigger.* \
+		"$_sd"/warp-healer-force-switch.* \
+		"$_sd"/warp-healer-force-switch-node.* \
+		"$_sd"/warp-healer-force-autotune.* \
+		"$_sd"/warp-healer-restore-awg.* \
+		"$_sd"/warp-healer-use-endpoint.* \
+		"$_sd"/warp-healer-recheck
 	do
+		case "$p" in *.processing) continue ;; esac
+		if [ "$_noinet" -eq 1 ]; then
+			case "$p" in */warp-healer-restore-awg.*) continue ;; esac
+		fi
 		if [ -f "$p" ]; then
 			found=0
 			break
@@ -382,21 +473,30 @@ has_pending_action_flags() {
 }
 
 drain_orphan_drop_queues() {
-	local had_f=0 f list="" iface
+	local had_f=0 f list="" iface _sd="${WH_STATE_DIR:-/tmp}"
 	case "$-" in *f*) had_f=1; set +f ;; esac
-	for f in /tmp/warp-healer-drop-queue.*; do
-		[ -f "$f" ] && list="${list}${list:+ }$f"
+	for f in "$_sd"/warp-healer-drop-queue.*; do
+		[ -f "$f" ] && list="${list}${list:+
+}$f"
 	done
 	[ "$had_f" -eq 1 ] && set -f
+	[ -n "$list" ] || return 0
+	local _oifs="$IFS"
+	IFS='
+'
 	for f in $list; do
-		iface=${f#/tmp/warp-healer-drop-queue.}
+		IFS="$_oifs"
+		iface=${f#"${_sd}/warp-healer-drop-queue."}
 		if is_safe_name "$iface" && case " $_ACTIVE_IFACES " in *" $iface "*) true ;; *) false ;; esac; then
 			drain_drop_queue "$iface"
 			refresh_status_pool_json "$iface"
 		else
 			rm -f "$f" 2>/dev/null || true
 		fi
+		IFS='
+'
 	done
+	IFS="$_oifs"
 }
 
 sleep_interruptible() {
@@ -413,7 +513,7 @@ sleep_interruptible() {
 enqueue_drop_endpoint() {
 	local iface="$1" ep="$2" qfile qlock tries=0 got_lock=0
 	is_safe_name "$iface" && is_valid_endpoint "$ep" || return 1
-	qfile="/tmp/warp-healer-drop-queue.${iface}"
+	qfile="${WH_STATE_DIR:-/tmp}/warp-healer-drop-queue.${iface}"
 	qlock="${LOCK_DIR}.dropq.${iface}"
 	while true; do
 		if mkdir "$qlock" 2>/dev/null; then
@@ -547,6 +647,7 @@ find_free_probe_table() {
 
 cleanup_probe_iface() {
 	[ "$DRY_RUN" -eq 1 ] && return 0
+	_cleanup_probe_wan_route || true
 	# duplicated rules survive a hard kill, so collect every table bound to our probe dev and clean each
 	local tables="" t="" ft="" i=0
 	if [ -n "$PROBE_TABLE" ]; then
@@ -664,29 +765,38 @@ kill_children() {
 stop_watchdog() {
 	[ -n "$WATCHDOG_PID" ] || return 0
 	# Mark stopped and reap the watchdog BEFORE removing the marker so a waking child never mistakes shutdown for an unwritable marker
-	printf "stopped\n" > "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true
+	printf "stopped\n" > "${WATCHDOG_MARKER:-${WH_STATE_DIR:-/tmp}/warp-healer-watchdog.pid}" 2>/dev/null || true
 	kill_children TERM "$WATCHDOG_PID"
 	kill "$WATCHDOG_PID" 2>/dev/null || true
 	wait "$WATCHDOG_PID" 2>/dev/null || true
-	rm -f "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true
+	rm -f "${WATCHDOG_MARKER:-${WH_STATE_DIR:-/tmp}/warp-healer-watchdog.pid}" 2>/dev/null || true
 	WATCHDOG_PID=""
 }
 
 # Defined before cleanup_all() because trap EXIT can fire on any early exit.
 # Reverts unconfirmed soft-apply params left by an interrupted pass.
 revert_soft_pendings() {
-	local had_f=0 f list="" iface tool p pmin pmax pi1 pi2 pi3 pi4 pi5 prt ppad=""
+	local had_f=0 f list="" iface tool p pmin pmax pi1 pi2 pi3 pi4 pi5 prt ppad="" _sd="${WH_STATE_DIR:-/tmp}"
 	case "$-" in *f*) had_f=1; set +f ;; esac
-	for f in /tmp/warp-healer-soft-pending.*; do
-		[ -f "$f" ] && list="${list}${list:+ }$f"
+	for f in "$_sd"/warp-healer-soft-pending.*; do
+		[ -f "$f" ] && list="${list}${list:+
+}$f"
 	done
 	[ "$had_f" -eq 1 ] && set -f
+	[ -n "$list" ] || return 0
+	local _oifs="$IFS"
+	IFS='
+'
 	for f in $list; do
-		iface=${f#/tmp/warp-healer-soft-pending.}
-		[ -d "/sys/class/net/$iface" ] || { rm -f "$f"; continue; }
-		tool=$(get_wg_tool "$iface") || { rm -f "$f"; continue; }
+		IFS="$_oifs"
+		iface=${f#"${_sd}/warp-healer-soft-pending."}
+		[ -d "/sys/class/net/$iface" ] || { rm -f "$f"; IFS='
+'; continue; }
+		tool=$(get_wg_tool "$iface") || { rm -f "$f"; IFS='
+'; continue; }
 		IFS='|' read -r p pmin pmax pi1 pi2 pi3 pi4 pi5 prt ppad < "$f" 2>/dev/null || true
-		[ -n "$p" ] || { rm -f "$f"; continue; }
+		[ -n "$p" ] || { rm -f "$f"; IFS='
+'; continue; }
 		if [ "$tool" = "awg" ]; then
 			if awg_has_cps_realloc_bug && { awg_has_dyn_cps "$pi1" "$pi2" "$pi3" "$pi4" "$pi5" || _iface_has_dyn_cps "$iface"; }; then
 				log_warp_healer "$iface: skipped unsafe runtime rollback of pending dynamic CPS profile"
@@ -696,16 +806,23 @@ revert_soft_pendings() {
 			fi
 		fi
 		rm -f "$f"
+		IFS='
+'
 	done
+	IFS="$_oifs"
 }
 
 cleanup_all() {
-	local had_f=0 _cf
+	local had_f=0 _cf _sd="${WH_STATE_DIR:-/tmp}"
 	[ "${_CLEANED_UP:-0}" -eq 1 ] && return 0
 	_CLEANED_UP=1
 	if [ -n "${_IDLE_PID:-}" ]; then
 		kill "$_IDLE_PID" 2>/dev/null || true
 		_IDLE_PID=""
+	fi
+	if [ -n "${_SOFT_APPLY_PID:-}" ]; then
+		kill "$_SOFT_APPLY_PID" 2>/dev/null || true
+		_SOFT_APPLY_PID=""
 	fi
 	stop_watchdog
 	[ "$DRY_RUN" -eq 1 ] && return 0
@@ -714,7 +831,7 @@ cleanup_all() {
 	fi
 	if [ -n "$_CLI_DROP_IFACE" ]; then
 		if [ "$LOCK_MODE" = "dir" ]; then
-			_rm_f /tmp/warp-healer.good.tmp /tmp/warp-healer.good.tmp.sorted /tmp/warp-healer.good.sort "${STATUS_FILE}.tmp"
+			_rm_f "$_sd/warp-healer.good.tmp" "$_sd/warp-healer.good.tmp.sorted" "$_sd/warp-healer.good.sort" "${STATUS_FILE}.tmp" "${STATUS_FILE}.tmp.$$"
 			release_lock
 		fi
 		return 0
@@ -723,17 +840,26 @@ cleanup_all() {
 		ifup "$_PENDING_IFUP" >/dev/null 2>&1 || true
 		_PENDING_IFUP=""
 	fi
-	if [ -e "/sys/class/net/$PROBE_IFACE" ] || [ -e "$PROBE_KEY_FILE" ] || [ -e "$PROBE_TABLE_FILE" ]; then
+	if [ -e "/sys/class/net/$PROBE_IFACE" ] || [ -e "$PROBE_KEY_FILE" ] || [ -e "$PROBE_TABLE_FILE" ] || [ -e "$PROBE_EPROUTE_FILE" ]; then
 		cleanup_probe_iface
 	fi
 	_cleanup_live_probe_rule || true
 	revert_soft_pendings || true
+	_cleanup_processing_flags || true
 	case "$-" in *f*) had_f=1; set +f ;; esac
-	for _cf in /tmp/warp-healer-good.*.pre_round /tmp/warp-healer-psk.* /tmp/warp-healer-dns.*.tmp; do
+	for _cf in \
+		"$_sd"/warp-healer-good.*.pre_round \
+		"$_sd"/warp-healer-psk.* \
+		"$_sd"/warp-healer-dns.*.tmp \
+		"$_sd"/warp-healer-iface.*.json.tmp.* \
+		"$_sd"/warp-healer-drop-queue.*.proc.* \
+		"$_sd"/warp-healer-subnet-stats.tmp.* \
+		"$_sd"/warp-healer-subnet-stats.pre_round
+	do
 		[ -f "$_cf" ] && rm -f "$_cf" 2>/dev/null || true
 	done
 	[ "$had_f" -eq 1 ] && set -f
-	_rm_f /tmp/warp-healer-awg-cands /tmp/warp-healer.good.tmp /tmp/warp-healer.good.tmp.sorted /tmp/warp-healer.good.sort /tmp/warp-healer.hist.tmp /tmp/warp-healer.hist.tmp.trim "${LOG_FILE}.tmp" "${STATUS_FILE}.tmp" "/tmp/warp-healer-spdm.$$"
+	_rm_f "$_sd/warp-healer-awg-cands" "$_sd/warp-healer-awg-cands.uniq" "$_sd/warp-healer.good.tmp" "$_sd/warp-healer.good.tmp.sorted" "$_sd/warp-healer.good.sort" "$_sd/warp-healer.hist.tmp" "$_sd/warp-healer.hist.tmp.trim" "$_sd/warp-healer.probes.tmp" "${PROBE_ACCT}.tmp" "${LOG_FILE}.tmp" "${STATUS_FILE}.tmp" "${STATUS_FILE}.tmp.$$" "$_sd/warp-healer-spdm.$$"
 	release_lock
 }
 
@@ -752,12 +878,14 @@ start_watchdog() {
 		# $$ inside a subshell is the daemon; kill_children must skip this subshell, so it needs
 		# its own PID. /proc/self/stat gives it in one read under dash, ash and bash alike;
 		# $PPID from a helper sh is the helper's parent on some bash versions and was wrong.
-		read -r me _ < /proc/self/stat 2>/dev/null
-		[ -n "$me" ] || me=$(cat "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true)
+		if [ -r /proc/self/stat ]; then
+			read -r me _ < /proc/self/stat 2>/dev/null || me=""
+		fi
+		[ -n "$me" ] || me=$(cat "${WATCHDOG_MARKER:-${WH_STATE_DIR:-/tmp}/warp-healer-watchdog.pid}" 2>/dev/null || true)
 		# a sleep killed by cleanup means the pass is over: say nothing and go
 		sleep "$secs" || exit 0
 		[ -n "$me" ] || exit 0
-		wk=$(cat "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true)
+		wk=$(cat "${WATCHDOG_MARKER:-${WH_STATE_DIR:-/tmp}/warp-healer-watchdog.pid}" 2>/dev/null || true)
 		[ -z "$wk" ] || [ "$wk" = "$me" ] || exit 0
 		# a PASS kill -9 leaves the marker behind: the PID may belong to someone else by now,
 		# and only a shell running this script may receive the signals below
@@ -774,7 +902,7 @@ start_watchdog() {
 		kill -KILL $$ 2>/dev/null
 	) &
 	WATCHDOG_PID=$!
-	printf "%s\n" "$WATCHDOG_PID" > "${WATCHDOG_MARKER:-/tmp/warp-healer-watchdog.pid}" 2>/dev/null || true
+	printf "%s\n" "$WATCHDOG_PID" > "${WATCHDOG_MARKER:-${WH_STATE_DIR:-/tmp}/warp-healer-watchdog.pid}" 2>/dev/null || true
 }
 
 log_rotate() {
@@ -894,6 +1022,12 @@ load_main_config() {
 
 	case "$TIMEOUT_S" in ''|*[!0-9]*) TIMEOUT_S=120 ;; esac
 	[ "$TIMEOUT_S" -lt 10 ] && TIMEOUT_S=120
+	case "$DELAY_AVG" in ''|*[!0-9]*) DELAY_AVG=150 ;; esac
+	[ "$DELAY_AVG" -lt 10 ] && DELAY_AVG=150
+	case "$MAX_HTTP_MS" in ''|*[!0-9]*) MAX_HTTP_MS=3000 ;; esac
+	case "$MIN_SPEED_KBPS" in ''|*[!0-9]*) MIN_SPEED_KBPS=500 ;; esac
+	case "$CHECK_INET1" in -*) CHECK_INET1="8.8.8.8" ;; esac
+	case "$CHECK_INET2" in -*) CHECK_INET2="1.1.1.1" ;; esac
 
 	if [ "${_DEPRECATION_WARNED:-0}" -eq 0 ] && [ "${_CLI_DIAG:-0}" -eq 0 ] && [ -z "${_CLI_DROP_IFACE:-}" ]; then
 		_DEPRECATION_WARNED=1
@@ -907,7 +1041,7 @@ load_main_config() {
 }
 
 subnet_stat_record() {
-	local s24="$1" ok="$2" f="${SUBNET_STATS_FILE:-/tmp/warp-healer-subnet-stats}" tmpf
+	local s24="$1" ok="$2" f="${SUBNET_STATS_FILE:-${WH_STATE_DIR:-/tmp}/warp-healer-subnet-stats}" tmpf
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	[ -n "$s24" ] || return 0
 	tmpf="${f}.tmp.$$"
@@ -927,7 +1061,7 @@ subnet_stat_record() {
 }
 
 subnet_queue_weighted() {
-	local shuffled="$1" f="${SUBNET_STATS_FILE:-/tmp/warp-healer-subnet-stats}"
+	local shuffled="$1" f="${SUBNET_STATS_FILE:-${WH_STATE_DIR:-/tmp}/warp-healer-subnet-stats}"
 	[ -f "$f" ] || { printf "%s" "$shuffled"; return 0; }
 	awk -F'|' -v list="$shuffled" '
 		NR == FNR {
@@ -1000,15 +1134,15 @@ awg_applied_file() {
 }
 
 awg_history_file() {
-	echo "/tmp/warp-healer-awg.history.$1"
+	echo "${WH_STATE_DIR:-/tmp}/warp-healer-awg.history.$1"
 }
 
 cache_tmp_file_for() {
-	echo "/tmp/warp-healer-good.$1"
+	echo "${WH_STATE_DIR:-/tmp}/warp-healer-good.$1"
 }
 
 probes_file_for() {
-	echo "/tmp/warp-healer-probes.$1"
+	echo "${WH_STATE_DIR:-/tmp}/warp-healer-probes.$1"
 }
 
 sort_good_pool_file() {
@@ -1048,7 +1182,7 @@ sort_good_pool_file() {
 drain_drop_queue() {
 	local iface="$1" qfile qlock batch cfile tmpf tries=0 got_lock=0
 	[ "$DRY_RUN" -eq 1 ] && return 0
-	qfile="/tmp/warp-healer-drop-queue.${iface}"
+	qfile="${WH_STATE_DIR:-/tmp}/warp-healer-drop-queue.${iface}"
 	[ -f "$qfile" ] || return 0
 	qlock="${LOCK_DIR}.dropq.${iface}"
 	while true; do
@@ -1067,7 +1201,7 @@ drain_drop_queue() {
 	[ -n "$batch" ] && [ -f "$batch" ] || return 0
 	cfile=$(cache_tmp_file_for "$iface")
 	if [ -s "$batch" ] && [ -f "$cfile" ]; then
-		tmpf="/tmp/warp-healer.good.tmp"
+		tmpf="${WH_STATE_DIR:-/tmp}/warp-healer.good.tmp"
 		awk -F'|' 'NR==FNR{ if ($1 != "") drop[$1]=1; next } $1 != "" && !($1 in drop)' "$batch" "$cfile" > "$tmpf"
 		if ! cmp -s "$tmpf" "$cfile"; then
 			mv -f "$tmpf" "$cfile"
@@ -1080,7 +1214,7 @@ drain_drop_queue() {
 }
 
 init_iface_cache() {
-	local iface="$1" tfile tmp_sort="/tmp/warp-healer.good.sort"
+	local iface="$1" tfile tmp_sort="${WH_STATE_DIR:-/tmp}/warp-healer.good.sort"
 	tfile=$(cache_tmp_file_for "$iface")
 	drain_drop_queue "$iface"
 	if [ -s "$tfile" ]; then
@@ -1110,7 +1244,7 @@ record_probe_result() {
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	[ -z "$iface" ] || [ -z "$ep" ] && return 0
 	pfile=$(probes_file_for "$iface")
-	tmpf="/tmp/warp-healer.probes.tmp"
+	tmpf="${WH_STATE_DIR:-/tmp}/warp-healer.probes.tmp"
 	printf "%s|%s|%s|%s|%s\n" "$ep" "$colo" "$verdict" "$rtt" "$loss" >> "$pfile"
 	tail -n 20 "$pfile" > "$tmpf" 2>/dev/null && mv -f "$tmpf" "$pfile"
 	chmod 600 "$pfile" 2>/dev/null || true
@@ -1126,6 +1260,7 @@ pipe_file_to_json_array() {
 	# Character loop, not gsub: busybox awk and BSD awk disagree on backslash
 	# handling in gsub replacements, and one of them emits invalid JSON
 	function esc(s,   out, i, c) {
+		gsub(/[\001-\010\013\014\016-\037\177]/, "", s)
 		out = ""
 		for (i = 1; i <= length(s); i++) {
 			c = substr(s, i, 1)
@@ -1153,12 +1288,13 @@ split_endpoint() {
 	local ep="$1"
 	_EP_HOST=""
 	_EP_PORT=""
-	[ -z "$ep" ] && return 1
+	case "$ep" in ''|*[!0-9a-fA-F.:\[\]]*) return 1 ;; esac
 	case "$ep" in
 		\[*\]:*)
 			_EP_HOST="${ep#\[}"
 			_EP_HOST="${_EP_HOST%%\]*}"
 			_EP_PORT="${ep##*:}"
+			[ "[${_EP_HOST}]:${_EP_PORT}" = "$ep" ] || { _EP_HOST=""; _EP_PORT=""; return 1; }
 			;;
 		*:*:*)
 			return 1
@@ -1166,12 +1302,13 @@ split_endpoint() {
 		*:*)
 			_EP_HOST="${ep%%:*}"
 			_EP_PORT="${ep##*:}"
+			[ "${_EP_HOST}:${_EP_PORT}" = "$ep" ] || { _EP_HOST=""; _EP_PORT=""; return 1; }
 			;;
 		*)
 			return 1
 			;;
 	esac
-	case "$_EP_PORT" in ''|*[!0-9]*) return 1 ;; esac
+	case "$_EP_PORT" in ''|*[!0-9]*) _EP_HOST=""; _EP_PORT=""; return 1 ;; esac
 	[ -n "$_EP_HOST" ]
 }
 
@@ -1184,7 +1321,7 @@ format_endpoint() {
 }
 
 get_cached_speed_for_iface() {
-	local iface="$1" want_ep="${2:-}" sf="/tmp/warp-healer-speed.${1}" f="/tmp/warp-healer-iface.${1}.json" s_ep="" val=""
+	local iface="$1" want_ep="${2:-}" sf="${WH_STATE_DIR:-/tmp}/warp-healer-speed.${1}" f="${WH_STATE_DIR:-/tmp}/warp-healer-iface.${1}.json" s_ep="" val=""
 	if [ -f "$sf" ]; then
 		IFS='|' read -r s_ep val _ < "$sf" 2>/dev/null || true
 		if [ -z "$want_ep" ] || [ "$s_ep" = "$want_ep" ]; then
@@ -1205,7 +1342,7 @@ get_cached_speed_for_iface() {
 
 # Age of the cached speed measurement in seconds (empty when unknown)
 get_speed_age_for_iface() {
-	local iface="$1" want_ep="${2:-}" sf="/tmp/warp-healer-speed.${1}" s_ep val ts
+	local iface="$1" want_ep="${2:-}" sf="${WH_STATE_DIR:-/tmp}/warp-healer-speed.${1}" s_ep val ts
 	[ -f "$sf" ] || return 0
 	IFS='|' read -r s_ep val ts < "$sf" 2>/dev/null || true
 	[ -z "$want_ep" ] || [ "$s_ep" = "$want_ep" ] || return 0
@@ -1268,13 +1405,13 @@ refresh_latest_version() {
 }
 
 rebuild_status_json() {
-	local now ts first=1 f files="" count=0 had_f=0 latest_ver=""
+	local now ts first=1 f files="" count=0 had_f=0 latest_ver="" _sd="${WH_STATE_DIR:-/tmp}"
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	now_ts; now="$_NOW"
 	ts=$(date '+%Y-%m-%d %H:%M:%S')
 	latest_ver=$(get_cached_latest_version)
 	case "$-" in *f*) had_f=1; set +f ;; esac
-	for f in /tmp/warp-healer-iface.*.json; do
+	for f in "$_sd"/warp-healer-iface.*.json; do
 		[ -f "$f" ] || continue
 		files="${files}${files:+
 }$f"
@@ -1283,15 +1420,23 @@ rebuild_status_json() {
 	[ "$had_f" -eq 1 ] && set -f
 	[ "$count" -gt 1 ] && files=$(printf '%s\n' "$files" | sort)
 
+	local _oifs="$IFS"
 	{
 		printf '{"version":"%s","latest_version":"%s","updated":"%s","updated_epoch":%s,"interfaces":[' \
 			"$(json_esc "$APP_VERSION")" "$(json_esc "$latest_ver")" "$(json_esc "$ts")" "$now"
+		IFS='
+'
 		for f in $files; do
-			[ -f "$f" ] || continue
+			IFS="$_oifs"
+			[ -f "$f" ] || { IFS='
+'; continue; }
 			[ "$first" -eq 0 ] && printf ','
 			cat "$f"
 			first=0
+			IFS='
+'
 		done
+		IFS="$_oifs"
 		printf ']}\n'
 	} > "${STATUS_FILE}.tmp.$$" && mv -f "${STATUS_FILE}.tmp.$$" "$STATUS_FILE" || rm -f "${STATUS_FILE}.tmp.$$"
 }
@@ -1378,7 +1523,7 @@ write_status() {
 					if [ "$speed_kbps" = "$(get_cached_speed_for_iface "$iface" "$ep")" ]; then
 						spd_age=$(get_speed_age_for_iface "$iface" "$ep")
 					else
-						printf "%s|%s|%s\n" "$ep" "$speed_kbps" "$now" > "/tmp/warp-healer-speed.${iface}"
+						printf "%s|%s|%s\n" "$ep" "$speed_kbps" "$now" > "${WH_STATE_DIR:-/tmp}/warp-healer-speed.${iface}"
 						spd_age=0
 					fi
 					;;
@@ -1388,7 +1533,7 @@ write_status() {
 			spd_age=$(get_speed_age_for_iface "$iface" "$ep")
 		fi
 
-		[ -f "/tmp/warp-healer-drop-queue.${iface}" ] && drain_drop_queue "$iface"
+		[ -f "${WH_STATE_DIR:-/tmp}/warp-healer-drop-queue.${iface}" ] && drain_drop_queue "$iface"
 		local pool_json probes_json cfile pfile sw sw_count=0 sw_last=0 sw_reason=""
 		sw=$(switch_stats_summary "$iface")
 		sw_count=${sw%%|*}; sw=${sw#*|}
@@ -1400,17 +1545,17 @@ write_status() {
 		pool_json=$(pipe_file_to_json_array "$cfile" "pool")
 		probes_json=$(pipe_file_to_json_array "$pfile" "probes")
 
-		cat > "/tmp/warp-healer-iface.${iface}.json.tmp.$$" <<EOF
+		cat > "${WH_STATE_DIR:-/tmp}/warp-healer-iface.${iface}.json.tmp.$$" <<EOF
 {"iface":"$(json_esc "$iface")","state":"$(json_esc "$state")","switches_24h":${sw_count:-0},"last_switch_ts":${sw_last:-0},"last_switch_reason":"$(json_esc "$sw_reason")","endpoint":"$(json_esc "$ep")","colo":"$(json_esc "$colo")","rtt_ms":"$(json_esc "$rtt")","loss_pct":"$(json_esc "$loss_pct")","speed_kbps":"$(json_esc "$speed_kbps")","speed_age_s":"$(json_esc "$spd_age")","handshake_age_s":"$(json_esc "$hs_age")","awg":"$(json_esc "$awg_str")","has_backup":$has_bak,"updated":"$(json_esc "$ts")","updated_epoch":$now,"message":"$(json_esc "$msg")","pool":$pool_json,"probes":$probes_json}
 EOF
-		mv -f "/tmp/warp-healer-iface.${iface}.json.tmp.$$" "/tmp/warp-healer-iface.${iface}.json" 2>/dev/null || rm -f "/tmp/warp-healer-iface.${iface}.json.tmp.$$"
+		mv -f "${WH_STATE_DIR:-/tmp}/warp-healer-iface.${iface}.json.tmp.$$" "${WH_STATE_DIR:-/tmp}/warp-healer-iface.${iface}.json" 2>/dev/null || rm -f "${WH_STATE_DIR:-/tmp}/warp-healer-iface.${iface}.json.tmp.$$"
 	fi
 
 	rebuild_status_json
 }
 
 refresh_status_pool_json() {
-	local iface="$1" f="/tmp/warp-healer-iface.${1}.json" st ep colo rtt loss spd msg
+	local iface="$1" f="${WH_STATE_DIR:-/tmp}/warp-healer-iface.${1}.json" st ep colo rtt loss spd msg
 	[ -f "$f" ] || return 0
 	st=$(jsonfilter -i "$f" -e '@.state' 2>/dev/null || true)
 	[ -n "$st" ] || return 0
@@ -1755,7 +1900,7 @@ get_wan_bypass_devs() {
 
 ping_inet_target() {
 	local target="$1" wan_dev="$2" fam=4
-	case "$target" in *:*) fam=6 ;; esac
+	case "$target" in ''|-*) return 1 ;; *:*) fam=6 ;; esac
 	if [ -n "$wan_dev" ]; then
 		/bin/ping -"$fam" -I "$wan_dev" -c 2 -W 2 "$target" >/dev/null 2>&1
 		return $?
@@ -1764,7 +1909,7 @@ ping_inet_target() {
 }
 
 check_internet() {
-	local wan_devs4="" wan_devs6="" dev t
+	local wan_devs4="" wan_devs6="" dev t _ht_code="" _u=""
 
 	for t in "$CHECK_INET1" "$CHECK_INET2"; do
 		[ -n "$t" ] || continue
@@ -1791,6 +1936,34 @@ check_internet() {
 				;;
 		esac
 	done
+
+	# Non-ICMP fallback for networks that block ping on WAN (IPv4 + IPv6, Cloudflare + Google IP)
+	if command -v curl >/dev/null 2>&1; then
+		[ -z "$wan_devs4" ] && wan_devs4=$(get_wan_bypass_devs 4 || true)
+		[ -z "$wan_devs6" ] && wan_devs6=$(get_wan_bypass_devs 6 || true)
+		if [ -n "$wan_devs4" ]; then
+			for _u in "https://1.1.1.1/cdn-cgi/trace" "https://8.8.8.8/"; do
+				for dev in $wan_devs4; do
+					_ht_code=$(curl -s -o /dev/null --interface "$dev" --connect-timeout 3 --max-time 4 -w "%{http_code}" "$_u" 2>/dev/null || true)
+					case "$_ht_code" in [1-5][0-9][0-9]) return 0 ;; esac
+				done
+			done
+		fi
+		if [ -n "$wan_devs6" ]; then
+			for _u in "https://[2606:4700:4700::1111]/cdn-cgi/trace" "https://[2001:4860:4860::8888]/"; do
+				for dev in $wan_devs6; do
+					_ht_code=$(curl -s -o /dev/null --interface "$dev" --connect-timeout 3 --max-time 4 -w "%{http_code}" "$_u" 2>/dev/null || true)
+					case "$_ht_code" in [1-5][0-9][0-9]) return 0 ;; esac
+				done
+			done
+		fi
+		if [ -z "$wan_devs4" ] && [ -z "$wan_devs6" ]; then
+			for _u in "https://1.1.1.1/cdn-cgi/trace" "https://8.8.8.8/" "https://[2606:4700:4700::1111]/cdn-cgi/trace"; do
+				_ht_code=$(curl -s -o /dev/null --connect-timeout 3 --max-time 4 -w "%{http_code}" "$_u" 2>/dev/null || true)
+				case "$_ht_code" in [1-5][0-9][0-9]) return 0 ;; esac
+			done
+		fi
+	fi
 
 	log_warp_healer "No Internet through $CHECK_INET1 and $CHECK_INET2 check."
 	return 1
@@ -1842,7 +2015,7 @@ dns_path_id() {
 # A file is used because resolvers run inside command substitutions (subshells).
 # The NEG pseudo-type marks a host that did not resolve; it expires much faster.
 dns_cache_get() {
-	local f="/tmp/warp-healer-dns.$1" now path val
+	local f="${WH_STATE_DIR:-/tmp}/warp-healer-dns.$1" now path val
 	[ -f "$f" ] || return 1
 	now_ts; now="$_NOW"
 	# a real answer is path-independent, so the path is not needed to serve it; a negative
@@ -1865,7 +2038,7 @@ dns_cache_get() {
 }
 
 dns_cache_put() {
-	local f="/tmp/warp-healer-dns.$1" now
+	local f="${WH_STATE_DIR:-/tmp}/warp-healer-dns.$1" now
 	now_ts; now="$_NOW"
 	{
 		[ -f "$f" ] && awk -F'|' -v h="$2" -v qt="$3" -v now="$now" -v ttl="$DNS_TTL_S" -v nttl="$DNS_NEG_TTL_S" -v nattl="${DNS_NA_TTL_S:-300}" \
@@ -1877,7 +2050,7 @@ dns_cache_put() {
 # The tunnel resolver itself was unreachable (no JSON at all): skip DNS for a few seconds
 # instead of waiting out 2 resolvers x 2 families on every URL of a dead pass.
 dns_resolver_down() {
-	local f="/tmp/warp-healer-dns-down.$1" ts path
+	local f="${WH_STATE_DIR:-/tmp}/warp-healer-dns-down.$1" ts path
 	[ -f "$f" ] || return 1
 	IFS='|' read -r ts path < "$f" 2>/dev/null || true
 	case "$ts" in ''|*[!0-9]*) return 1 ;; esac
@@ -1888,7 +2061,7 @@ dns_resolver_down() {
 
 dns_mark_resolver_down() {
 	now_ts
-	printf "%s|%s\n" "$_NOW" "$(dns_path_id "$1")" > "/tmp/warp-healer-dns-down.$1" 2>/dev/null || true
+	printf "%s|%s\n" "$_NOW" "$(dns_path_id "$1")" > "${WH_STATE_DIR:-/tmp}/warp-healer-dns-down.$1" 2>/dev/null || true
 }
 
 # Markers describe the path through the *current* endpoint, so they must not outlive it:
@@ -1896,14 +2069,14 @@ dns_mark_resolver_down() {
 # rejected by domain checks before a single packet leaves. Positive answers are kept.
 # Drop the cached answers for one host (the addresses stopped working).
 dns_forget_host() {
-	local f="/tmp/warp-healer-dns.$1"
+	local f="${WH_STATE_DIR:-/tmp}/warp-healer-dns.$1"
 	[ -f "$f" ] || return 0
 	awk -F'|' -v h="$2" '$1 != h || $2 == "NEG" || $2 == "NEG_AAAA"' "$f" > "${f}.tmp" 2>/dev/null && mv -f "${f}.tmp" "$f"
 }
 
 dns_reset_dev() {
-	local f="/tmp/warp-healer-dns.$1"
-	rm -f "/tmp/warp-healer-dns-down.$1"
+	local f="${WH_STATE_DIR:-/tmp}/warp-healer-dns.$1"
+	rm -f "${WH_STATE_DIR:-/tmp}/warp-healer-dns-down.$1"
 	[ -f "$f" ] || return 0
 	awk -F'|' '$2 != "NEG"' "$f" > "${f}.tmp" 2>/dev/null && mv -f "${f}.tmp" "$f"
 }
@@ -2029,6 +2202,7 @@ curl_dev_body() {
 
 _ping_burst_parse() {
 	local dev="$1" ip="$2" fam="$3" ping_out stats got max_seq tail_miss loss avg pbin="${PING_BIN:-/bin/ping}"
+	case "$ip" in ''|-*) return 1 ;; esac
 	ping_out=$("$pbin" "$fam" -I "$dev" -c 4 -W 1 "$ip" 2>/dev/null) || return 1
 
 	stats=$(printf "%s\n" "$ping_out" | awk '
@@ -2065,9 +2239,11 @@ ping_metrics_dev() {
 	local resolved_ip="" fam="-4" b1="" b2=""
 	local got max_seq loss avg suspect
 
+	case "$target" in ''|-*) return 1 ;; esac
 	if printf "%s" "$target" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
 		resolved_ip="$target"; fam="-4"
 	elif printf "%s" "$target" | grep -q ':'; then
+		is_valid_ipv6 "$target" || return 1
 		resolved_ip="$target"; fam="-6"
 	else
 		# domain target: try every candidate address, first one that answers wins
@@ -2141,8 +2317,12 @@ ping_test_dev() {
 	local dev="$1" target="$2"
 	local avg_int delay_limit _pm
 
+	_PING_FAIL_RTT=0
+	_PING_LAST_RTT=""
+	_PING_FAIL_TARGET=""
 	_pm=$(ping_metrics_dev "$dev" "$target") || return 1
 	avg_int=${_pm%%|*}
+	case "$avg_int" in ''|*[!0-9]*) return 1 ;; esac
 	if [ "$target" = "1.1.1.1" ]; then
 		_LAST_1111_DEV="$dev"
 		_LAST_1111_PM="$_pm"
@@ -2150,7 +2330,11 @@ ping_test_dev() {
 	[ "$CHECK_DELAY" != "1" ] && return 0
 
 	delay_limit=${DELAY_AVG:-150}
+	case "$delay_limit" in ''|*[!0-9]*) delay_limit=150 ;; esac
 	[ "$avg_int" -le "$delay_limit" ] && return 0
+	_PING_FAIL_RTT=1
+	_PING_LAST_RTT="$avg_int"
+	_PING_FAIL_TARGET="$target"
 	log_warp_healer "$dev: $target avg RTT too high (${avg_int}ms > ${delay_limit}ms)"
 	return 1
 }
@@ -2355,10 +2539,19 @@ tcp_test_dev() {
 	return 0
 }
 
-# A pass in the "tunnel kept" state runs every timeout (120 s); a fresh 1 MB download each
+_speed_err_active() {
+	local ef="${WH_STATE_DIR:-/tmp}/warp-healer-speed-err" e_until=0
+	[ -f "$ef" ] || return 1
+	IFS='|' read -r e_until _ < "$ef" 2>/dev/null || true
+	case "$e_until" in ''|*[!0-9]*) e_until=0 ;; esac
+	now_ts
+	[ "$_NOW" -lt "$e_until" ]
+}
+
+# A pass in the "tunnel kept" state runs every timeout (120 s); a fresh 2 MB download each
 # time cost tens of MB per hour. Reuse the cached reading while it is recent.
 speed_or_cached() {
-	local iface="$1" dev="$2" ep="${3:-}" k age
+	local iface="$1" dev="$2" ep="${3:-}" k age _src=0
 	k=$(get_cached_speed_for_iface "$iface" "$ep")
 	age=$(get_speed_age_for_iface "$iface" "$ep")
 	case "$age" in ''|*[!0-9]*) age=999999 ;; esac
@@ -2366,13 +2559,21 @@ speed_or_cached() {
 		printf "%s" "$k"
 		return 0
 	fi
-	speed_kbps_dev "$dev" || true
+	_speed_err_active && return 0
+	k=$(speed_kbps_dev "$dev") || _src=$?
+	if [ "$_src" -eq 0 ] && [ -n "$k" ]; then
+		printf "%s" "$k"
+		return 0
+	fi
+	[ "$_src" -eq 2 ] && _speed_err_record
+	return 0
 }
 
 _speed_probe_once() {
 	local dev="$1" url="$2" res_arg="${3:-}"
-	local meta_f="/tmp/warp-healer-spdm.$$" pipe_out="" res=""
+	local meta_f="${WH_STATE_DIR:-/tmp}/warp-healer-spdm.$$" pipe_out="" res=""
 	local code="" bytes="" t_start="" t_total="" tail_b=0 u1=0 u2=0
+	_SPEED_LAST_CODE=""
 
 	if [ -r /proc/uptime ]; then
 		pipe_out=$(curl -s --interface "$dev" ${res_arg:+--resolve "$res_arg"} \
@@ -2399,8 +2600,12 @@ _speed_probe_once() {
 
 	set -- $res
 	code="$1"; bytes="$2"; t_start="$3"; t_total="$4"
-	case "$code" in ""|000) return 2 ;; esac
-	[ "$code" != "200" ] || [ -z "$bytes" ] || [ "$bytes" = "0" ] && return 1
+	_SPEED_LAST_CODE="$code"
+	case "$code" in
+		429) return 3 ;;
+		""|000) return 2 ;;
+	esac
+	[ "$code" != "200" ] || [ -z "$bytes" ] || [ "$bytes" = "0" ] && return 2
 
 	set -- $pipe_out
 	tail_b="${1:-0}"; u1="${2:-0}"; u2="${3:-0}"
@@ -2419,24 +2624,43 @@ _speed_probe_once() {
 }
 
 speed_kbps_dev() {
-	local dev="$1" t="" kbps="" rc=0 url="https://speed.cloudflare.com/__down?bytes=2097152"
+	local dev="$1" t="" kbps="" rc=0 last_rc=2 url="https://speed.cloudflare.com/__down?bytes=2097152"
+	local ef="${WH_STATE_DIR:-/tmp}/warp-healer-speed-err"
+
+	_speed_err_active && return 3
 
 	if url_host_is_ip "$url"; then
-		kbps=$(_speed_probe_once "$dev" "$url" "") || return 1
-		[ -n "$kbps" ] && { printf "%s" "$kbps"; return 0; }
-		return 1
-	fi
-
-	local _stried=0 _shas_v4="" _s_ip=""
-	for t in $(resolve_targets_for_url "$dev" "$url"); do
-		_stried=1
-		kbps=$(_speed_probe_once "$dev" "$url" "$t")
-		rc=$?
+		kbps=$(_speed_probe_once "$dev" "$url" "") || rc=$?
 		if [ "$rc" -eq 0 ] && [ -n "$kbps" ]; then
+			rm -f "$ef" 2>/dev/null || true
 			printf "%s" "$kbps"
 			return 0
 		fi
-		[ "$rc" -eq 1 ] && return 1
+		if [ "$rc" -eq 3 ]; then
+			_speed_err_record
+			log_warp_healer "$dev: speed test skipped (speed.cloudflare.com HTTP 429; backoff ${_SPEED_ERR_CD}s)"
+			return 3
+		fi
+		return 2
+	fi
+
+	local _stried=0 _shas_v4="" _s_ip="" _s_http_seen=0
+	for t in $(resolve_targets_for_url "$dev" "$url"); do
+		_stried=1
+		rc=0
+		kbps=$(_speed_probe_once "$dev" "$url" "$t") || rc=$?
+		if [ "$rc" -eq 0 ] && [ -n "$kbps" ]; then
+			rm -f "$ef" 2>/dev/null || true
+			printf "%s" "$kbps"
+			return 0
+		fi
+		last_rc="$rc"
+		if [ "$rc" -eq 3 ]; then
+			_speed_err_record
+			log_warp_healer "$dev: speed test skipped (speed.cloudflare.com HTTP 429; backoff ${_SPEED_ERR_CD}s)"
+			return 3
+		fi
+		case "${_SPEED_LAST_CODE:-}" in [1-5][0-9][0-9]) _s_http_seen=1 ;; esac
 		_s_ip=${t#*:*:}
 		case "$_s_ip" in
 			*:*) ;;
@@ -2446,8 +2670,8 @@ speed_kbps_dev() {
 				;;
 		esac
 	done
-	[ "$_stried" -eq 1 ] && dns_forget_host "$dev" "$(url_host_of "$url")"
-	return 1
+	[ "$_stried" -eq 1 ] && [ "$_s_http_seen" -eq 0 ] && dns_forget_host "$dev" "$(url_host_of "$url")"
+	return "$last_rc"
 }
 
 iface_live_rx_kbps() {
@@ -2463,7 +2687,7 @@ iface_live_rx_kbps() {
 }
 
 speed_baseline_get() {
-	local iface="$1" ep="${2:-}" bf="/tmp/warp-healer-speedbase.${1}" bep bval
+	local iface="$1" ep="${2:-}" bf="${WH_STATE_DIR:-/tmp}/warp-healer-speedbase.${1}" bep bval
 	[ -n "$iface" ] && [ -n "$ep" ] && [ -f "$bf" ] || return 0
 	IFS='|' read -r bep bval < "$bf" 2>/dev/null || true
 	[ "$bep" = "$ep" ] || return 0
@@ -2472,7 +2696,7 @@ speed_baseline_get() {
 }
 
 speed_baseline_update() {
-	local iface="$1" ep="${2:-}" cur="${3:-}" bf="/tmp/warp-healer-speedbase.${1}" prev newb
+	local iface="$1" ep="${2:-}" cur="${3:-}" bf="${WH_STATE_DIR:-/tmp}/warp-healer-speedbase.${1}" prev newb
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	[ -n "$iface" ] && [ -n "$ep" ] && [ "$iface" != "$PROBE_IFACE" ] || return 0
 	case "$cur" in ''|*[!0-9]*) return 0 ;; esac
@@ -2487,7 +2711,7 @@ speed_baseline_update() {
 }
 
 speed_check_mark() {
-	local iface="$1" ep="${2:-}" cf="/tmp/warp-healer-speedcheck.${1}"
+	local iface="$1" ep="${2:-}" cf="${WH_STATE_DIR:-/tmp}/warp-healer-speedcheck.${1}"
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	[ -n "$iface" ] && [ -n "$ep" ] && [ "$iface" != "$PROBE_IFACE" ] || return 0
 	now_ts
@@ -2511,9 +2735,28 @@ speed_floor_for_check() {
 	printf "%s" "$floor"
 }
 
+_speed_err_record() {
+	local ef="${WH_STATE_DIR:-/tmp}/warp-healer-speed-err" until=0 fails=0 cd=300
+	now_ts
+	if [ -f "$ef" ]; then
+		IFS='|' read -r until fails < "$ef" 2>/dev/null || true
+		case "$fails" in ''|*[!0-9]*) fails=0 ;; esac
+	fi
+	fails=$((fails + 1))
+	case "$fails" in
+		1) cd=300 ;;
+		2) cd=900 ;;
+		*) cd=1800 ;;
+	esac
+	[ "$DRY_RUN" -eq 0 ] && printf "%s|%s\n" "$((_NOW + cd))" "$fails" > "$ef" 2>/dev/null && chmod 600 "$ef" 2>/dev/null || true
+	_SPEED_ERR_CD="$cd"
+}
+
+# Returns: 0 = pass, 1 = measured speed below floor, 2 = unknown (speed.cloudflare.com error/429)
 speed_test_dev() {
 	local dev="$1" iface="${2:-$1}" ep="${3:-}" skip_live="${4:-0}"
-	local is_live=1 floor=0 busy_floor=1000 live_rx="" base="" k1="" k2="" best=""
+	local is_live=1 floor=0 busy_floor=1000 live_rx="" base="" k1="" k2="" best="" rc1=0 rc2=0
+	local ef="${WH_STATE_DIR:-/tmp}/warp-healer-speed-err" e_until=0
 
 	[ "$iface" = "$PROBE_IFACE" ] && is_live=0
 	floor=$(speed_floor_for_check "$iface" "$ep" "$is_live")
@@ -2529,38 +2772,81 @@ speed_test_dev() {
 		fi
 	fi
 
-	k1=$(speed_kbps_dev "$dev" || true)
+	if _speed_err_active; then
+		_LAST_SPEED_KBPS=""
+		return 2
+	fi
+
+	k1=$(speed_kbps_dev "$dev") || rc1=$?
+	case "$k1" in ''|*[!0-9]*) k1="" ;; esac
 	_LAST_SPEED_KBPS="$k1"
+
+	if [ "$rc1" -eq 3 ]; then
+		if ! _speed_err_active; then
+			_speed_err_record
+			log_warp_healer "$dev: speed test skipped (speed.cloudflare.com HTTP 429; backoff ${_SPEED_ERR_CD}s)"
+		fi
+		_LAST_SPEED_KBPS=""
+		return 2
+	fi
 
 	if [ "$CHECK_DELAY" = "1" ] && [ "$floor" -gt 0 ] 2>/dev/null; then
 		if [ -z "$k1" ] || [ "$k1" -lt "$floor" ] 2>/dev/null; then
 			# Re-run once to smooth transient jitter or slow-start bursts
-			k2=$(speed_kbps_dev "$dev" || true)
+			k2=$(speed_kbps_dev "$dev") || rc2=$?
+			case "$k2" in ''|*[!0-9]*) k2="" ;; esac
+			if [ "$rc2" -eq 3 ]; then
+				if ! _speed_err_active; then
+					_speed_err_record
+					log_warp_healer "$dev: speed test skipped (speed.cloudflare.com HTTP 429; backoff ${_SPEED_ERR_CD}s)"
+				fi
+				_LAST_SPEED_KBPS=""
+				return 2
+			fi
+			if [ "$rc2" -eq 2 ] && [ -z "$k2" ]; then
+				_speed_err_record
+				log_warp_healer "$dev: speed test inconclusive (speed.cloudflare.com unavailable; backoff ${_SPEED_ERR_CD}s)"
+				_LAST_SPEED_KBPS=""
+				return 2
+			fi
 			best="$k1"
 			if [ -n "$k2" ] && { [ -z "$best" ] || [ "$k2" -gt "$best" ]; }; then
 				best="$k2"
 			fi
 			_LAST_SPEED_KBPS="$best"
-			[ -z "$best" ] && return 1
+			if [ -z "$best" ]; then
+				_speed_err_record
+				log_warp_healer "$dev: speed test inconclusive (speed.cloudflare.com unavailable; backoff ${_SPEED_ERR_CD}s)"
+				return 2
+			fi
+			rm -f "$ef" 2>/dev/null || true
 			if [ "$best" -lt "$floor" ] 2>/dev/null; then
 				log_warp_healer "$dev: download speed too low (${best} kbps < ${floor} kbps${base:+; baseline=${base} kbps})"
 				return 1
 			fi
 		fi
+	elif [ -z "$k1" ]; then
+		_speed_err_record
+		log_warp_healer "$dev: speed test inconclusive (speed.cloudflare.com unavailable; backoff ${_SPEED_ERR_CD}s)"
+		return 2
 	fi
-	if [ -n "$_LAST_SPEED_KBPS" ] && [ "$is_live" -eq 1 ] && [ -n "$ep" ]; then
-		speed_check_mark "$iface" "$ep"
-		speed_baseline_update "$iface" "$ep" "$_LAST_SPEED_KBPS"
+	if [ -n "$_LAST_SPEED_KBPS" ]; then
+		rm -f "$ef" 2>/dev/null || true
+		if [ "$is_live" -eq 1 ] && [ -n "$ep" ]; then
+			speed_check_mark "$iface" "$ep"
+			speed_baseline_update "$iface" "$ep" "$_LAST_SPEED_KBPS"
+		fi
+		return 0
 	fi
-	[ -n "$_LAST_SPEED_KBPS" ]
+	return 2
 }
 
-# Run speed test on manual trigger, or periodically every SPEED_CHECK_TTL_S (900 s).
+# Run speed test on manual trigger, or periodically every SPEED_CHECK_TTL_S (3600 s).
 should_run_periodic_speed() {
-	local iface="$1" ep="$2" manual="${3:-0}" ttl="${SPEED_CHECK_TTL_S:-900}" cf c_ep c_ts now age
+	local iface="$1" ep="$2" manual="${3:-0}" ttl="${SPEED_CHECK_TTL_S:-3600}" cf c_ep c_ts now age
 	[ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null || return 1
 	[ "$manual" -eq 1 ] && return 0
-	cf="/tmp/warp-healer-speedcheck.${iface}"
+	cf="${WH_STATE_DIR:-/tmp}/warp-healer-speedcheck.${iface}"
 	if [ -f "$cf" ]; then
 		IFS='|' read -r c_ep c_ts < "$cf" 2>/dev/null || true
 		[ "$c_ep" = "$ep" ] || return 0
@@ -2625,7 +2911,7 @@ run_parsed_check() {
 
 check_or_group() {
 	local dev="$1" line="$2"
-	local old_ifs item
+	local old_ifs item _grp_rtt=0 _grp_rtt_val="" _grp_rtt_tgt=""
 
 	old_ifs=$IFS
 	IFS='|'
@@ -2635,11 +2921,28 @@ check_or_group() {
 	for item in "$@"; do
 		item=$(printf "%s" "$item" | awk '{$1=$1; print}')
 		[ -z "$item" ] && continue
+		_PING_FAIL_RTT=0
+		_PING_LAST_RTT=""
+		_PING_FAIL_TARGET=""
 		if run_parsed_check "$dev" "$item"; then
 			_CHK_LAST_OK="$item"
 			return 0
 		fi
+		if [ "${_PING_FAIL_RTT:-0}" -eq 1 ]; then
+			_grp_rtt=1
+			[ -z "$_grp_rtt_val" ] && _grp_rtt_val="$_PING_LAST_RTT"
+			[ -z "$_grp_rtt_tgt" ] && _grp_rtt_tgt="$_PING_FAIL_TARGET"
+		fi
 	done
+	if [ "$_grp_rtt" -eq 1 ]; then
+		_PING_FAIL_RTT=1
+		_PING_LAST_RTT="$_grp_rtt_val"
+		_PING_FAIL_TARGET="$_grp_rtt_tgt"
+	else
+		_PING_FAIL_RTT=0
+		_PING_LAST_RTT=""
+		_PING_FAIL_TARGET=""
+	fi
 	return 1
 }
 
@@ -2647,7 +2950,9 @@ _eval_check_item() {
 	local line="$1"
 	[ -z "$line" ] && return 0
 
-	if [ "$_CHK_LOGIC" = "all" ] && [ "$_CHK_FAILED" -eq 1 ]; then
+	# In 'all' mode, keep evaluating past an RTT-only failure so a real connectivity
+	# failure on a subsequent check is never misclassified as quality-only (_RTT_FAILED=1).
+	if [ "$_CHK_LOGIC" = "all" ] && [ "$_CHK_NON_QUALITY_FAIL" -eq 1 ]; then
 		return 0
 	fi
 	if [ "$_CHK_LOGIC" = "any" ] && [ "$_CHK_PASSED" -eq 1 ]; then
@@ -2656,12 +2961,22 @@ _eval_check_item() {
 
 	_CHK_COUNT=$((_CHK_COUNT + 1))
 	_CHK_LAST_OK=""
+	_PING_FAIL_RTT=0
+	_PING_LAST_RTT=""
+	_PING_FAIL_TARGET=""
 	if check_or_group "$_CHK_DEV" "$line"; then
 		_CHK_PASSED=1
 		_CHK_PASS_N=$(( ${_CHK_PASS_N:-0} + 1 ))
 	else
 		_CHK_FAILED=1
 		_CHK_LAST_FAIL="$line"
+		if [ "${_PING_FAIL_RTT:-0}" -eq 1 ]; then
+			_CHK_RTT_FAIL_SEEN=1
+			_CHK_LIVE_RTT="${_PING_LAST_RTT:-}"
+			_CHK_RTT_TARGET="${_PING_FAIL_TARGET:-}"
+		else
+			_CHK_NON_QUALITY_FAIL=1
+		fi
 	fi
 }
 
@@ -2716,6 +3031,12 @@ check_iface_strict() {
 	_CHK_LAST_FAIL=""
 	_LAST_SPEED_KBPS=""
 	_SPEED_FAILED=0
+	_RTT_FAILED=0
+	_CHK_QUALITY_ONLY=0
+	_CHK_RTT_FAIL_SEEN=0
+	_CHK_NON_QUALITY_FAIL=0
+	_CHK_LIVE_RTT=""
+	_CHK_RTT_TARGET=""
 	_LAST_1111_DEV=""
 	_LAST_1111_PM=""
 
@@ -2745,11 +3066,15 @@ check_iface_strict() {
 
 	if [ "$chk_ok" -eq 1 ]; then
 		if [ "$run_speed" -eq 1 ] && [ "$CHECK_DELAY" = "1" ] && [ -n "$MIN_SPEED_KBPS" ] && [ "$MIN_SPEED_KBPS" -gt 0 ] 2>/dev/null; then
-			if ! speed_test_dev "$dev" "$iface" "$ep_hint" "$live_rx_bypass"; then
+			local _spd_rc=0
+			speed_test_dev "$dev" "$iface" "$ep_hint" "$live_rx_bypass" || _spd_rc=$?
+			if [ "$_spd_rc" -eq 1 ]; then
 				_SPEED_FAILED=1
+				_CHK_QUALITY_ONLY=1
 				_CHK_LAST_FAIL="speed"
 				return 1
 			fi
+			# _spd_rc == 2 (unknown / 429 / unreachable speed server): do not fail a working tunnel
 		fi
 		if [ "$quiet" -eq 0 ]; then
 			if [ "$_CHK_LOGIC" = "all" ]; then
@@ -2759,6 +3084,10 @@ check_iface_strict() {
 			fi
 		fi
 		return 0
+	fi
+	if [ "$_CHK_NON_QUALITY_FAIL" -eq 0 ] && [ "$_CHK_RTT_FAIL_SEEN" -eq 1 ]; then
+		_RTT_FAILED=1
+		_CHK_QUALITY_ONLY=1
 	fi
 	if [ "$quiet" -eq 0 ]; then
 		if [ "$_CHK_LOGIC" = "all" ]; then
@@ -2861,7 +3190,7 @@ save_good_endpoint() {
 	split_endpoint "$ep" >/dev/null 2>&1 && ep_ip="$_EP_HOST" || ep_ip="${ep%:*}"
 	init_iface_cache "$iface"
 	cfile=$(cache_tmp_file_for "$iface")
-	tmpf="/tmp/warp-healer.good.tmp"
+	tmpf="${WH_STATE_DIR:-/tmp}/warp-healer.good.tmp"
 
 	if [ -f "$cfile" ]; then
 		local _rc=0
@@ -2919,7 +3248,7 @@ record_cached_failure() {
 		remove_cached_endpoint "$iface" "$ep"
 		return 0
 	fi
-	tmpf="/tmp/warp-healer.good.tmp"
+	tmpf="${WH_STATE_DIR:-/tmp}/warp-healer.good.tmp"
 	awk -F'|' -v OFS='|' -v ep="$ep" -v nf="$nf" '$1==ep{$5=nf} $1!=""{print $1,$2,$3,$4,($5==""?0:$5)}' "$cfile" > "$tmpf"
 	if sort_good_pool_file "$tmpf" "${tmpf}.sorted" 8; then
 		mv -f "${tmpf}.sorted" "$cfile"
@@ -2936,7 +3265,7 @@ remove_cached_endpoint() {
 	init_iface_cache "$iface"
 	cfile=$(cache_tmp_file_for "$iface")
 	[ -f "$cfile" ] || return 0
-	tmpf="/tmp/warp-healer.good.tmp"
+	tmpf="${WH_STATE_DIR:-/tmp}/warp-healer.good.tmp"
 	awk -F'|' -v ep="$ep" '$1!=ep && $1!=""' "$cfile" > "$tmpf"
 	if ! cmp -s "$tmpf" "$cfile"; then
 		mv -f "$tmpf" "$cfile"
@@ -3020,7 +3349,7 @@ _awg_kmod_version() {
 		[ -z "$v" ] && v=$(dmesg 2>/dev/null | sed -n 's/.*amneziawg: AmneziaWG \([0-9][0-9.-]*\).*/\1/p' | head -n 1)
 	fi
 	v=${v%-}; v=${v%.}
-	if [ -z "$v" ] || [ "$v" = "1.0.20251009" ]; then
+	if [ -z "$v" ] || [ "$v" = "1.0.20251009" ] || [ "$v" = "1.0.20260329" ]; then
 		pv=$(_awg_pkg_kmod_version || true)
 		[ -n "$pv" ] && v="$pv"
 	fi
@@ -3060,7 +3389,8 @@ awg_has_cps_realloc_bug() {
 			[2-9]*|[1-9][0-9]*) _AWG_CPS_BUG_FOUND=0; return 1 ;;
 		esac
 	fi
-	if awg_supports_i_tags && ! awg_supports_padding; then
+	# Fail-safe: if module version cannot be read, assume CPS realloc guard is needed whenever I-tags exist
+	if awg_supports_i_tags; then
 		_AWG_CPS_BUG_FOUND=1
 		return 0
 	fi
@@ -3212,20 +3542,22 @@ normalize_awg_tuple() {
 
 # The profile the live interface actually runs, in the same 9/10-field shape as UCI.
 read_live_awg_tuple() {
-	local iface="$1" dump jc jmin jmax i1 i2 i3 i4 i5 rt="0" pad=""
+	local iface="$1" dump fields _ifs jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt="" pad=""
 	[ "$(get_wg_proto "$iface")" = "amneziawg" ] || return 1
 	dump=$(awg show "$iface" 2>/dev/null || true)
 	[ -n "$dump" ] || return 1
-	jc=$(_awg_dump_field "$dump" "jc")
-	jmin=$(_awg_dump_field "$dump" "jmin")
-	jmax=$(_awg_dump_field "$dump" "jmax")
-	i1=$(_awg_dump_field "$dump" "i1")
-	i2=$(_awg_dump_field "$dump" "i2")
-	i3=$(_awg_dump_field "$dump" "i3")
-	i4=$(_awg_dump_field "$dump" "i4")
-	i5=$(_awg_dump_field "$dump" "i5")
-	rt=$(_awg_dump_field "$dump" "random-trailers")
-	pad=$(_awg_dump_field "$dump" "content[- ]padding[- ]addition")
+	fields=$(printf "%s\n" "$dump" | awk -F': ' '
+		$1 ~ /^[ \t]*jc$/ { jc = $2 } $1 ~ /^[ \t]*jmin$/ { jmin = $2 } $1 ~ /^[ \t]*jmax$/ { jmax = $2 }
+		$1 ~ /^[ \t]*i1$/ { i1 = $2 } $1 ~ /^[ \t]*i2$/ { i2 = $2 } $1 ~ /^[ \t]*i3$/ { i3 = $2 }
+		$1 ~ /^[ \t]*i4$/ { i4 = $2 } $1 ~ /^[ \t]*i5$/ { i5 = $2 }
+		$1 ~ /^[ \t]*random[- ]trailers$/ { rt = $2 }
+		$1 ~ /^[ \t]*content[- ]padding[- ]addition$/ { pad = $2 }
+		END { printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s", jc, jmin, jmax, i1, i2, i3, i4, i5, rt, pad }')
+	_ifs=$IFS
+	IFS='|'
+	set -- $fields
+	IFS=$_ifs
+	jc=$1; jmin=$2; jmax=$3; i1=$4; i2=$5; i3=$6; i4=$7; i5=$8; rt=$9; pad=${10}
 	if [ "$rt" = "on" ] || [ "$rt" = "1" ]; then
 		rt="1"
 	elif [ -z "$rt" ]; then
@@ -3301,7 +3633,7 @@ save_awg_history() {
 	local iface="$1" line="$2" hfile tmpf
 	[ "$DRY_RUN" -eq 1 ] && return 0
 	hfile=$(awg_history_file "$iface")
-	tmpf="/tmp/warp-healer.hist.tmp"
+	tmpf="${WH_STATE_DIR:-/tmp}/warp-healer.hist.tmp"
 
 	printf "%s\n" "$line" > "$tmpf"
 	if [ -f "$hfile" ]; then
@@ -3494,11 +3826,11 @@ ensure_probe_account() {
 		done
 	fi
 
-	# 3) Through an existing live WG/AWG tunnel with a recent handshake
+	# 3) Through an existing live WARP WG/AWG tunnel with a recent handshake
 	if [ "$_reg_stop" -eq 0 ] && [ "$reg_code" != "200" ] && [ "$reg_code" != "201" ]; then
 		active_ifs=$(awg show interfaces 2>/dev/null || true)
 		active_ifs="$active_ifs $(wg show interfaces 2>/dev/null || true)"
-		local _d_hs=0 _d_tool=""
+		local _d_hs=0 _d_tool="" _d_peers=""
 		now_ts
 		for d in $active_ifs; do
 			[ "${STOP_REQ:-0}" -eq 1 ] && return 1
@@ -3506,6 +3838,8 @@ ensure_probe_account() {
 			iface_is_up "$d" || continue
 			_d_tool=$(get_wg_tool "$d" 2>/dev/null || true)
 			[ -n "$_d_tool" ] || _d_tool="awg"
+			_d_peers=$("$_d_tool" show "$d" peers 2>/dev/null || true)
+			case " $_d_peers " in *" $CF_WARP_PEER_PUB "*) ;; *) continue ;; esac
 			_d_hs=$("$_d_tool" show "$d" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
 			case "$_d_hs" in ''|*[!0-9]*|0) continue ;; esac
 			[ "$(( _NOW - _d_hs ))" -gt 180 ] && continue
@@ -3534,26 +3868,10 @@ ensure_probe_account() {
 		done
 	fi
 
-	# 4) Last-resort relay (peer_pub is still pinned below against CF_WARP_PEER_PUB)
-	if [ "$_reg_stop" -eq 0 ] && [ "$reg_code" != "200" ] && [ "$reg_code" != "201" ] && [ -n "$CF_REG_RELAY_URL" ]; then
-		reg_raw=$(curl -sS -m 15 -w "\n%{http_code}" -X POST "$CF_REG_RELAY_URL" \
-			-H "User-Agent: $CF_REG_UA" \
-			-H "CF-Client-Version: $CF_REG_VERSION" \
-			-H "Accept-Encoding: identity" \
-			-H "Content-Type: application/json" \
-			-d "{\"key\":\"$pub\"}" 2>/dev/null || true)
-		reg_code=$(printf "%s" "$reg_raw" | tail -n 1)
-		reg_json=$(printf "%s" "$reg_raw" | sed '$d')
-		if [ "$reg_code" = "200" ] || [ "$reg_code" = "201" ]; then
-			win_url="$CF_REG_RELAY_URL"
-			win_args=""
-			reg_path="relay"
-		fi
-	fi
-
 	if [ "$reg_code" != "200" ] && [ "$reg_code" != "201" ]; then
 		reason=$(_classify_reg_error "$reg_code" "$reg_json")
-		log_warp_healer "WARP probe registration failed (${reason}, HTTP ${reg_code:-000}): $(printf '%s' "$reg_json" | tr '\r\n\t' '   ' | cut -c1-120)"
+		case "$reg_code" in [0-9][0-9][0-9]) ;; *) reg_code="000" ;; esac
+		log_warp_healer "WARP probe registration failed (${reason}, HTTP ${reg_code:-000})"
 		record_reg_failure "$reason"
 		return 1
 	fi
@@ -3566,6 +3884,8 @@ ensure_probe_account() {
 
 	v4=${v4%%/*}
 	v6=${v6%%/*}
+	case "$reg_id" in ''|*[!A-Za-z0-9_-]*) reg_id="" ;; esac
+	case "$reg_tok" in ''|*[!A-Za-z0-9._~+/=-]*) reg_tok="" ;; esac
 
 	if [ -z "$reg_id" ] || [ -z "$reg_tok" ] || \
 	   ! is_valid_b64_key "$peer_pub" || ! is_valid_ipv4 "$v4" || ! is_valid_ipv6 "$v6"; then
@@ -3580,13 +3900,14 @@ ensure_probe_account() {
 		return 1
 	fi
 
-	curl -sS -m 10 $win_args -X PATCH "${win_url}/${reg_id}" \
-		-H "User-Agent: $CF_REG_UA" \
-		-H "CF-Client-Version: $CF_REG_VERSION" \
-		-H "Accept-Encoding: identity" \
-		-H "Authorization: Bearer $reg_tok" \
-		-H "Content-Type: application/json" \
-		-d '{"warp_enabled":true}' >/dev/null 2>&1 || true
+	printf 'header = "Authorization: Bearer %s"\n' "$reg_tok" | \
+		curl -sS -m 10 $win_args -X PATCH "${win_url}/${reg_id}" \
+			-K - \
+			-H "User-Agent: $CF_REG_UA" \
+			-H "CF-Client-Version: $CF_REG_VERSION" \
+			-H "Accept-Encoding: identity" \
+			-H "Content-Type: application/json" \
+			-d '{"warp_enabled":true}' >/dev/null 2>&1 || true
 
 	cat > "${PROBE_ACCT}.tmp" <<EOF
 PROBE_PRIV=$priv
@@ -3648,6 +3969,7 @@ _load_probe_static() {
 _probe_apply_cfg_and_peer() {
 	local tool="$1" err_msg=""
 	shift
+	_PROBE_DEV_APPLIED=1
 	if [ "${_PROBE_CFG_PROTO:-}" = "amneziawg" ]; then
 		err_msg=$("$tool" set "$PROBE_IFACE" private-key "$PROBE_KEY_FILE" fwmark "$_PROBE_CFG_FW" \
 			${_PROBE_CFG_JC:+jc "$_PROBE_CFG_JC"} ${_PROBE_CFG_JMIN:+jmin "$_PROBE_CFG_JMIN"} ${_PROBE_CFG_JMAX:+jmax "$_PROBE_CFG_JMAX"} \
@@ -3667,7 +3989,6 @@ _probe_apply_cfg_and_peer() {
 	else
 		err_msg=$("$tool" set "$PROBE_IFACE" private-key "$PROBE_KEY_FILE" fwmark "$_PROBE_CFG_FW" "$@" 2>&1) || { _AWG_SET_ERR="$err_msg"; return 1; }
 	fi
-	_PROBE_DEV_APPLIED=1
 	return 0
 }
 
@@ -3843,6 +4164,7 @@ probe_endpoint_handshake() {
 	local ep_fmt hs=0 w=1
 
 	ep_fmt=$(format_endpoint "$ep_host" "$ep_port")
+	_ensure_probe_wan_route "$ep_host" || true
 	if [ "$tool" = "awg" ] && _probe_awg_unsafe_reuse; then
 		# Keep device setup + peer in a single netlink `awg set` on a fresh netdev so
 		# jp_spec_setup runs only once and cannot corrupt mods[] on repeat awg set calls.
@@ -3888,6 +4210,7 @@ commit_endpoint_uci() {
 	local iface="$1" wg_sec="$2" ep_host="$3" ep_port="$4" cur_h="" cur_p=""
 	_RUNTIME_ONLY=0
 	[ -z "$wg_sec" ] && return 0
+	[ "${_NO_UCI_COMMIT:-0}" -eq 1 ] && return 0
 	cur_h=$(uci -q get "$wg_sec.endpoint_host" 2>/dev/null || true)
 	cur_p=$(uci -q get "$wg_sec.endpoint_port" 2>/dev/null || true)
 	if [ "$cur_h" = "$ep_host" ] && [ "$cur_p" = "$ep_port" ]; then
@@ -3903,9 +4226,161 @@ commit_endpoint_uci() {
 	uci commit network
 }
 
+_wan_default_gw_for_dev() {
+	local fam="$1" wdev="$2"
+	ip -"$fam" route show default 2>/dev/null | awk -v d="$wdev" '
+		{
+			gw = ""; dev = ""
+			for (i = 1; i <= NF; i++) {
+				if ($i == "via") gw = $(i + 1)
+				if ($i == "dev") dev = $(i + 1)
+			}
+			if (dev == d) { print gw; found = 1; exit }
+		}
+		END { exit(found ? 0 : 1) }
+	'
+}
+
+_cleanup_probe_wan_route() {
+	local prev_r="" _pf="" _pd=""
+	[ -f "$PROBE_EPROUTE_FILE" ] || return 0
+	IFS= read -r prev_r < "$PROBE_EPROUTE_FILE" 2>/dev/null || true
+	if [ -n "$prev_r" ]; then
+		_pf="${prev_r%%|*}"; _pd="${prev_r#*|}"
+		[ -n "$_pf" ] && [ -n "$_pd" ] && ip -"$_pf" route del "$_pd" 2>/dev/null || true
+	fi
+	rm -f "$PROBE_EPROUTE_FILE" 2>/dev/null || true
+	return 0
+}
+
+_ensure_probe_wan_route() {
+	local ep_host="$1" fam=4 mask=32 cur_dev="" wdev="" gw="" vpn_ifs="" prev_r=""
+	command -v ip >/dev/null 2>&1 || return 0
+	[ -n "$ep_host" ] || return 0
+	if [ -n "${_PROBE_CUR_IFACE:-}" ] && [ "$(uci -q get "network.${_PROBE_CUR_IFACE}.nohostroute" 2>/dev/null || true)" = "1" ]; then
+		return 0
+	fi
+	case "$ep_host" in
+		*:*) fam=6; mask=128 ;;
+		*.*.*.*) fam=4; mask=32 ;;
+		*) return 0 ;;
+	esac
+	[ -f "$PROBE_EPROUTE_FILE" ] && IFS= read -r prev_r < "$PROBE_EPROUTE_FILE" 2>/dev/null || true
+	# Never overwrite or later delete a host route already managed by netifd or a live tunnel
+	if [ "$prev_r" != "${fam}|${ep_host}/${mask}" ] && ip -"$fam" route show "${ep_host}/${mask}" 2>/dev/null | grep -q ' dev '; then
+		_cleanup_probe_wan_route
+		return 0
+	fi
+	cur_dev=$(ip -"$fam" route get "$ep_host" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+	[ -n "$cur_dev" ] || return 0
+	if command -v awg >/dev/null 2>&1; then vpn_ifs=$(awg show interfaces 2>/dev/null || true); fi
+	if command -v wg >/dev/null 2>&1; then vpn_ifs="${vpn_ifs}${vpn_ifs:+ }$(wg show interfaces 2>/dev/null || true)"; fi
+	case " $vpn_ifs ${_PROBE_CUR_IFACE:-} " in
+		*" $cur_dev "*) ;;
+		*)
+			[ "$prev_r" != "${fam}|${ep_host}/${mask}" ] && _cleanup_probe_wan_route
+			return 0
+			;;
+	esac
+	for wdev in $(get_wan_bypass_devs "$fam" 2>/dev/null || true); do
+		gw=$(_wan_default_gw_for_dev "$fam" "$wdev") || continue
+		if [ -n "$gw" ]; then
+			ip -"$fam" route replace "${ep_host}/${mask}" via "$gw" dev "$wdev" 2>/dev/null || continue
+		else
+			ip -"$fam" route replace "${ep_host}/${mask}" dev "$wdev" 2>/dev/null || continue
+		fi
+		if [ -n "$prev_r" ] && [ "$prev_r" != "${fam}|${ep_host}/${mask}" ]; then
+			local _pf="${prev_r%%|*}" _pd="${prev_r#*|}"
+			[ -n "$_pf" ] && [ -n "$_pd" ] && ip -"$_pf" route del "$_pd" 2>/dev/null || true
+		fi
+		printf "%s|%s/%s\n" "$fam" "$ep_host" "$mask" > "$PROBE_EPROUTE_FILE" 2>/dev/null && chmod 600 "$PROBE_EPROUTE_FILE" 2>/dev/null || true
+		return 0
+	done
+	return 0
+}
+
+_ensure_endpoint_wan_route() {
+	local iface="$1" ep_host="$2" old_ip="${3:-}"
+	local fam=4 mask=32 rf="" prev_r="" cur_dev="" wdev="" gw="" _need_route=0
+	_EPROUTE_OLD=""
+	command -v ip >/dev/null 2>&1 || return 0
+	[ -n "$ep_host" ] || return 0
+	[ "$(uci -q get "network.$iface.nohostroute" 2>/dev/null || true)" = "1" ] && return 0
+	case "$ep_host" in
+		*:*) fam=6; mask=128 ;;
+		*.*.*.*) fam=4; mask=32 ;;
+		*) return 0 ;;
+	esac
+	rf="${WH_STATE_DIR:-/tmp}/warp-healer-eproute.${iface}"
+	[ -f "$rf" ] && IFS= read -r prev_r < "$rf" 2>/dev/null || true
+
+	cur_dev=$(ip -"$fam" route get "$ep_host" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+	[ "$cur_dev" = "$iface" ] && _need_route=1
+	[ -n "$prev_r" ] && _need_route=1
+	if [ "$_need_route" -eq 0 ] && [ -n "$old_ip" ] && [ "$old_ip" != "$ep_host" ]; then
+		if ip -"$fam" route show "${old_ip}/${mask}" 2>/dev/null | grep -q ' dev '; then
+			_need_route=1
+		fi
+	fi
+	[ "$_need_route" -eq 1 ] || return 0
+
+	for wdev in $(get_wan_bypass_devs "$fam" 2>/dev/null || true); do
+		gw=$(_wan_default_gw_for_dev "$fam" "$wdev") || continue
+		if [ -n "$gw" ]; then
+			ip -"$fam" route replace "${ep_host}/${mask}" via "$gw" dev "$wdev" 2>/dev/null || continue
+		else
+			ip -"$fam" route replace "${ep_host}/${mask}" dev "$wdev" 2>/dev/null || continue
+		fi
+		if [ -n "$prev_r" ] && [ "$prev_r" != "${fam}|${ep_host}/${mask}" ]; then
+			_EPROUTE_OLD="$prev_r"
+		fi
+		printf "%s|%s/%s\n" "$fam" "$ep_host" "$mask" > "$rf" 2>/dev/null && chmod 600 "$rf" 2>/dev/null || true
+		return 0
+	done
+	return 0
+}
+
+_commit_endpoint_wan_route() {
+	if [ -n "${_EPROUTE_OLD:-}" ]; then
+		local _pf="${_EPROUTE_OLD%%|*}" _pd="${_EPROUTE_OLD#*|}"
+		[ -n "$_pf" ] && [ -n "$_pd" ] && ip -"$_pf" route del "$_pd" 2>/dev/null || true
+		_EPROUTE_OLD=""
+	fi
+}
+
+_rollback_endpoint_wan_route() {
+	local iface="$1" rf="${WH_STATE_DIR:-/tmp}/warp-healer-eproute.${1}" cur_r="" _cf="" _cd=""
+	if [ -f "$rf" ]; then
+		IFS= read -r cur_r < "$rf" 2>/dev/null || true
+		if [ -n "$cur_r" ] && [ "$cur_r" != "${_EPROUTE_OLD:-}" ]; then
+			_cf="${cur_r%%|*}"; _cd="${cur_r#*|}"
+			[ -n "$_cf" ] && [ -n "$_cd" ] && ip -"$_cf" route del "$_cd" 2>/dev/null || true
+		fi
+		if [ -n "${_EPROUTE_OLD:-}" ]; then
+			printf "%s\n" "$_EPROUTE_OLD" > "$rf" 2>/dev/null && chmod 600 "$rf" 2>/dev/null || true
+		else
+			rm -f "$rf" 2>/dev/null || true
+		fi
+	fi
+	_EPROUTE_OLD=""
+}
+
+_clear_endpoint_wan_route() {
+	local iface="$1" rf="${WH_STATE_DIR:-/tmp}/warp-healer-eproute.${1}" cur_r="" _cf="" _cd=""
+	_commit_endpoint_wan_route
+	if [ -f "$rf" ]; then
+		IFS= read -r cur_r < "$rf" 2>/dev/null || true
+		if [ -n "$cur_r" ]; then
+			_cf="${cur_r%%|*}"; _cd="${cur_r#*|}"
+			[ -n "$_cf" ] && [ -n "$_cd" ] && ip -"$_cf" route del "$_cd" 2>/dev/null || true
+		fi
+		rm -f "$rf" 2>/dev/null || true
+	fi
+}
+
 apply_endpoint_runtime() {
 	local iface="$1" wg_sec="$2" ep_host="$3" ep_port="$4"
-	local tool live_pub allowed ka ep_fmt err_msg old_ep="" peer_removed=0
+	local tool live_pub allowed ka ep_fmt err_msg old_ep="" old_ip="" peer_removed=0
 	local psk psk_file="" listen_port="" rekey_opts="" port_before="" port_after=""
 	_LAST_PORT_CHANGE=""
 	_LAST_HS_AGE=""
@@ -3924,7 +4399,7 @@ apply_endpoint_runtime() {
 	# without the preshared key a handshake silently stops working.
 	psk=$(uci -q get "$wg_sec.preshared_key")
 	if [ -n "$psk" ]; then
-		psk_file="/tmp/warp-healer-psk.${iface}"
+		psk_file="${WH_STATE_DIR:-/tmp}/warp-healer-psk.${iface}"
 		printf "%s\n" "$psk" > "$psk_file" 2>/dev/null && chmod 600 "$psk_file" 2>/dev/null || psk_file=""
 	fi
 	# listen-port 0 forces a fresh NAT mapping; restore a pinned port afterwards
@@ -3935,11 +4410,16 @@ apply_endpoint_runtime() {
 	if [ -n "$tool" ] && [ -n "$live_pub" ] && [ -d "/sys/class/net/$iface" ] && \
 	   ! { [ "$tool" = "awg" ] && awg_has_cps_realloc_bug && _iface_has_dyn_cps "$iface"; }; then
 		old_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk -v p="$live_pub" '$1==p {print $2; exit}')
+		if [ -n "$old_ep" ] && split_endpoint "$old_ep" >/dev/null 2>&1; then
+			old_ip="$_EP_HOST"
+		fi
+		_ensure_endpoint_wan_route "$iface" "$ep_host" "$old_ip"
 		port_before=$("$tool" show "$iface" listen-port 2>/dev/null | awk '{print $1; exit}')
 		if "$tool" set "$iface" listen-port 0 peer "$live_pub" remove 2>/dev/null; then
 			peer_removed=1
 			[ -n "$psk_file" ] && rekey_opts="preshared-key $psk_file"
 			if err_msg=$("$tool" set "$iface" peer "$live_pub" allowed-ips "$allowed" endpoint "$ep_fmt" persistent-keepalive "$ka" $rekey_opts 2>&1); then
+				_commit_endpoint_wan_route
 				[ -n "$psk_file" ] && rm -f "$psk_file"
 				[ -n "$listen_port" ] && "$tool" set "$iface" listen-port "$listen_port" 2>/dev/null || true
 				port_after=$("$tool" show "$iface" listen-port 2>/dev/null | awk '{print $1; exit}')
@@ -3966,6 +4446,7 @@ apply_endpoint_runtime() {
 			fi
 			log_warp_healer "$iface: runtime $tool set failed: $err_msg"
 		fi
+		_rollback_endpoint_wan_route "$iface"
 	fi
 
 	# The rollback branches below need $psk_file, so it is removed after them, not before.
@@ -3988,6 +4469,7 @@ apply_endpoint_runtime() {
 		return 1
 	fi
 	[ -n "$psk_file" ] && rm -f "$psk_file"
+	_clear_endpoint_wan_route "$iface"
 	uci -q set "$wg_sec.endpoint_host=$ep_host"
 	uci -q set "$wg_sec.endpoint_port=$ep_port"
 	uci commit network
@@ -3997,11 +4479,11 @@ apply_endpoint_runtime() {
 	ifup "$iface"
 	_PENDING_IFUP=""
 	_CACHED_DEV_IFACE=""
+	sleep_interruptible 3 || return 1
 	local _rdev
 	_rdev=$(resolve_dev "$iface")
 	dns_reset_dev "$_rdev"
 	[ -n "$_LIVE_RULE_DEV" ] && _setup_live_probe_rule "$_rdev"
-	sleep_interruptible 3 || return 1
 	return 0
 }
 
@@ -4065,17 +4547,22 @@ apply_awg_params() {
 		can_commit=0
 		_RUNTIME_ONLY=1
 	fi
-	# An exploratory apply (history walk, recovery) stays in RAM; the winner is committed once,
-	# after it has been verified, so probing profiles does not wear the flash
+	# An exploratory apply (history walk, recovery, pre-verify autotune) stays in RAM; the winner
+	# is committed once after it has been verified, so unverified profiles are not written to flash.
 	[ "$_NO_UCI_COMMIT" -eq 1 ] && can_commit=0
 
-	# Commit UCI before runtime rekey so any fallback ifdown/ifup brings up the new params, not stale ones
-	if [ "$can_commit" -eq 1 ]; then
+	local _try_seamless=0
+	if [ "$clear_awg" != "1" ] && [ -d "/sys/class/net/$iface" ] && \
+	   ! { awg_has_cps_realloc_bug && { awg_has_dyn_cps "$i1" "$i2" "$i3" "$i4" "$i5" || _iface_has_dyn_cps "$iface"; }; }; then
+		_try_seamless=1
+	fi
+
+	# Only pre-commit UCI when netifd ifdown/ifup is required; seamless path commits after live apply succeeds.
+	if [ "$can_commit" -eq 1 ] && [ "$_try_seamless" -eq 0 ]; then
 		_save_awg_uci_state "$iface" "$wg_sec" "$ep_host" "$ep_port" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad" "$clear_awg"
 	fi
 
-	if [ "$clear_awg" != "1" ] && [ -d "/sys/class/net/$iface" ] && \
-	   ! { awg_has_cps_realloc_bug && { awg_has_dyn_cps "$i1" "$i2" "$i3" "$i4" "$i5" || _iface_has_dyn_cps "$iface"; }; }; then
+	if [ "$_try_seamless" -eq 1 ]; then
 		if _awg_set_profile "$iface" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"; then
 			live_ok=1
 			# Force a fresh handshake so Jc/Jmin/Jmax/I1-I5 are exercised on initiation, not an old session
@@ -4088,15 +4575,22 @@ apply_awg_params() {
 				fi
 			fi
 			if [ -n "$rekey_h" ] && [ -n "$rekey_p" ]; then
+				local _prev_nc_awg="$_NO_UCI_COMMIT"
+				_NO_UCI_COMMIT=1
 				apply_endpoint_runtime "$iface" "$wg_sec" "$rekey_h" "$rekey_p" || live_ok=0
+				_NO_UCI_COMMIT="$_prev_nc_awg"
 			fi
 		else
 			err_msg="$_AWG_SET_ERR"
 			log_warp_healer "$iface: live awg set failed ($err_msg)"
 		fi
+		if [ "$live_ok" -eq 0 ] && [ "$can_commit" -eq 1 ]; then
+			_save_awg_uci_state "$iface" "$wg_sec" "$ep_host" "$ep_port" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad" "$clear_awg"
+		fi
 	fi
 
 	if [ "$live_ok" -eq 1 ]; then
+		[ "$can_commit" -eq 1 ] && _save_awg_uci_state "$iface" "$wg_sec" "$ep_host" "$ep_port" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad" "$clear_awg"
 		log_warp_healer "$iface: updated AWG params seamlessly ($(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5" "$pad")) with fresh handshake"
 		return 0
 	fi
@@ -4106,17 +4600,18 @@ apply_awg_params() {
 		return 1
 	fi
 
+	_clear_endpoint_wan_route "$iface"
 	_PENDING_IFUP="$iface"
 	ifdown "$iface"
 	sleep_interruptible 1 || return 1
 	ifup "$iface"
 	_PENDING_IFUP=""
 	_CACHED_DEV_IFACE=""
+	sleep_interruptible 3 || return 1
 	local _rdev2
 	_rdev2=$(resolve_dev "$iface")
 	dns_reset_dev "$_rdev2"
 	[ -n "$_LIVE_RULE_DEV" ] && _setup_live_probe_rule "$_rdev2"
-	sleep_interruptible 3 || return 1
 	/bin/ping -4 -I "$iface" -c 1 -W 1 1.1.1.1 >/dev/null 2>&1 || /bin/ping -6 -I "$iface" -c 1 -W 1 2606:4700:4700::1111 >/dev/null 2>&1 || true
 	sleep_interruptible 1 || return 1
 	return 0
@@ -4179,7 +4674,7 @@ EOF
 	local _rat=""
 	_rat=$(uci -q get "network.$iface.awg_reject_after_time" 2>/dev/null || true)
 	left=$(soft_wait_window $((now - hs0)) "${_rat:-180}") || return 1
-	pend="/tmp/warp-healer-soft-pending.$iface"
+	pend="${WH_STATE_DIR:-/tmp}/warp-healer-soft-pending.$iface"
 	pend_line=$(format_awg_tuple "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort" "$opad")
 	printf "%s\n" "$pend_line" > "$pend" 2>/dev/null || true
 	# the daemon's traps cannot run after kill -9; a detached helper reverts the old profile
@@ -4197,9 +4692,11 @@ EOF
 		rm -f "$pend"
 	) &
 	soft_pid=$!
+	_SOFT_APPLY_PID="$soft_pid"
 	if ! _awg_set_profile "$iface" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"; then
 		rm -f "$pend"
 		[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
+		_SOFT_APPLY_PID=""
 		log_warp_healer "$iface: soft awg set failed ($_AWG_SET_ERR)"
 		return 1
 	fi
@@ -4209,13 +4706,14 @@ EOF
 		[ "$STOP_REQ" -eq 1 ] && break
 		hs=$("$tool" show "$iface" latest-handshakes 2>/dev/null | awk '{print $2; exit}')
 		if [ -n "$hs" ] && [ "$hs" -gt "$hs0" ] 2>/dev/null; then
-			if network_has_pending_changes || [ "$_NO_UCI_COMMIT" -eq 1 ]; then
+			if network_has_pending_changes; then
 				_RUNTIME_ONLY=1
-			else
+			elif [ "${_NO_UCI_COMMIT:-0}" -eq 0 ]; then
 				_save_awg_uci_state "$iface" "$wg_sec" "" "" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "$pad"
 			fi
 			rm -f "$pend"
 			[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
+			_SOFT_APPLY_PID=""
 			log_warp_healer "$iface: polish applied without a rekey ($(format_awg_desc "$jc" "$jmin" "$jmax" "$i1" "$i2" "$rt" "$i3" "$i4" "$i5" "$pad")), the next handshake confirmed it"
 			return 0
 		fi
@@ -4224,6 +4722,7 @@ EOF
 	_awg_set_profile "$iface" "$oj" "$ojmin" "$ojmax" "$oi1" "$oi2" "$oi3" "$oi4" "$oi5" "$ort" "$opad" >/dev/null 2>&1 || true
 	rm -f "$pend"
 	[ -n "$soft_pid" ] && { kill "$soft_pid" 2>/dev/null || true; wait "$soft_pid" 2>/dev/null || true; }
+	_SOFT_APPLY_PID=""
 	log_warp_healer "$iface: polish did not handshake in ${left}s, the old profile is back"
 	return 1
 }
@@ -4256,7 +4755,6 @@ _commit_verified_switch() {
 		*) [ "${_POLISH_ONLY:-0}" -eq 1 ] || clear_manual_grace "$iface" ;;
 	esac
 	if [ "${_DEFER_VERIFY_MARK:-0}" -eq 0 ]; then
-		: > "/tmp/warp-healer-polish.$iface"
 		save_good_endpoint "$iface" "$ep_fmt" "$cur_colo" "$rtt" "$loss"
 		mark_verified "$iface" "$ep_fmt" "$cur_colo"
 		[ "$_RUNTIME_ONLY" -eq 1 ] && msg="Switched & verified OK (runtime only)"
@@ -4345,6 +4843,17 @@ verify_live_after_switch() {
 		fi
 
 		log_warp_healer "$iface: post-switch check failed${_CHK_LAST_FAIL:+ on '$_CHK_LAST_FAIL'} (rehash $((try_rehash+1))${cur_colo:+, colo=$cur_colo}${diag_ctx:+, $diag_ctx})"
+		if [ "${_LIVE_WAS_DEAD:-0}" -eq 1 ]; then
+			[ -z "$cur_colo" ] && cur_colo=$(get_trace_colo "$dev" 1 || true)
+			if [ -n "$cur_colo" ]; then
+				node_status "$cur_colo" "$node_mode" "$nodes"
+				if [ "$?" -ne 1 ]; then
+					# Transport was dead and this candidate restored an allowed node; avoid burning
+					# 3 rehashes on a globally down target site.
+					return 1
+				fi
+			fi
+		fi
 		if [ -n "${_LAST_STATIC_PORT:-}" ]; then
 			log_warp_healer "$iface: static listen_port=${_LAST_STATIC_PORT} keeps identical 4-tuple, skipping repeat ECMP rehash"
 			return 1
@@ -4368,16 +4877,12 @@ rollback_live_endpoint() {
 }
 
 # --- flap damping and canary confirmation ------------------------------------
-# The polish is easy to trigger but costs minutes of probing and a 1 MB speed test, so it runs
-# at most once per window and never twice for the same endpoint and colo.
-POLISH_MIN_SECS=7200
-
 # An endpoint that keeps failing live checks is suppressed for a while instead of being
 # re-adopted on the very next pass (BGP route-flap damping, RFC 2439, in miniature).
 DAMP_SECS=900
 
 damped_file_for() {
-	echo "/tmp/warp-healer-damped.$1"
+	echo "${WH_STATE_DIR:-/tmp}/warp-healer-damped.$1"
 }
 
 damp_endpoint() {
@@ -4402,7 +4907,7 @@ endpoint_is_damped() {
 }
 
 damped_colo_file_for() {
-	echo "/tmp/warp-healer-damped-colo.$1"
+	echo "${WH_STATE_DIR:-/tmp}/warp-healer-damped-colo.$1"
 }
 
 damp_colo() {
@@ -4427,7 +4932,7 @@ colo_is_damped() {
 }
 
 switch_stats_file_for() {
-	echo "/tmp/warp-healer-switches.$1"
+	echo "${WH_STATE_DIR:-/tmp}/warp-healer-switches.$1"
 }
 
 # Called after a live verification passed, or for an accepted basic fallback: an attempt that
@@ -4480,7 +4985,7 @@ hourly_switch_limit_reached() {
 }
 
 manual_grace_file_for() {
-	echo "/tmp/warp-healer-manual.$1"
+	echo "${WH_STATE_DIR:-/tmp}/warp-healer-manual.$1"
 }
 
 mark_manual_grace() {
@@ -4541,7 +5046,7 @@ _finish_rebind_ok() {
 try_rebind_udp_port() {
 	local iface="$1" section="$2" logic="$3" tool="$4" dev="$5"
 	local wg_sec="${6:-}" node_mode="${7:-disabled}" nodes="${8:-}"
-	local rf="/tmp/warp-healer-rebind.${iface}" last=0 now since=0 cfg_lp="" hs=0 t=0 r_colo=""
+	local rf="${WH_STATE_DIR:-/tmp}/warp-healer-rebind.${iface}" last=0 now since=0 cfg_lp="" hs=0 t=0 r_colo=""
 
 	_REBIND_BASIC_OK=0
 	[ "$DRY_RUN" -eq 1 ] && return 1
@@ -4584,6 +5089,11 @@ try_rebind_udp_port() {
 	fi
 	ifup "$iface" >/dev/null 2>&1 || true
 	_CACHED_DEV_IFACE=""
+	local _wu=0
+	while [ "$_wu" -lt 3 ] && [ ! -d "/sys/class/net/$iface" ]; do
+		sleep 1
+		_wu=$((_wu + 1))
+	done
 	dev=$(resolve_dev "$iface")
 	dns_reset_dev "$dev"
 	[ -n "$_LIVE_RULE_DEV" ] && _setup_live_probe_rule "$dev"
@@ -4644,7 +5154,7 @@ soak_confirmed() {
 # recovery path returns here before it degrades anything, so a failed tune or a manual
 # restore can never leave the tunnel worse than it was.
 goodstate_file_for() {
-	echo "/tmp/warp-healer-goodstate.$1"
+	echo "${WH_STATE_DIR:-/tmp}/warp-healer-goodstate.$1"
 }
 
 mark_verified() {
@@ -4672,7 +5182,7 @@ EOF
 	printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s%s\n" \
 		"$_NOW" "$ep" "$colo" "$jc" "$jmin" "$jmax" "$i1" "$i2" "$i3" "$i4" "$i5" "$rt" "${pad:+|$pad}" > "${f}.tmp" 2>/dev/null \
 		&& chmod 600 "${f}.tmp" 2>/dev/null && mv -f "${f}.tmp" "$f" 2>/dev/null
-	rm -f "/tmp/warp-healer-restore-fail.${iface}" 2>/dev/null || true
+	rm -f "${WH_STATE_DIR:-/tmp}/warp-healer-restore-fail.${iface}" 2>/dev/null || true
 	return 0
 }
 
@@ -4723,10 +5233,10 @@ commit_live_state() {
 
 # Put the verified state back and prove it. Returns 0 only when the checks pass after it.
 restore_verified() {
-	local iface="$1" wg_sec="$2" section="$3" check_logic="$4" force="${5:-0}"
+	local iface="$1" wg_sec="$2" section="$3" check_logic="$4" force="${5:-0}" node_mode="${6:-disabled}" nodes="${7:-}"
 	local f gs_ts="" ep="" colo="" jc="" jmin="" jmax="" i1="" i2="" i3="" i4="" i5="" rt="" pad=""
 	local tool="" prev_live_ep="" prev_live_tup="" need_ifup_cps=0 _old_no_commit=0 _target_tup=""
-	local rf="" rf_ts="" rf_ep="" rf_cur="" rf_at=0 rf_cd=1800
+	local rf="" rf_ts="" rf_ep="" rf_cur="" rf_at=0 rf_cd=1800 _rv_ok=0 _rv_colo=""
 	[ "$DRY_RUN" -eq 1 ] && return 1
 	f=$(goodstate_file_for "$iface")
 	[ -f "$f" ] || return 1
@@ -4747,7 +5257,7 @@ restore_verified() {
 		fi
 	fi
 	# Do not tear down a live tunnel every pass retrying a stale goodstate that already failed
-	rf="/tmp/warp-healer-restore-fail.${iface}"
+	rf="${WH_STATE_DIR:-/tmp}/warp-healer-restore-fail.${iface}"
 	if [ "$force" -eq 0 ] && [ -f "$rf" ]; then
 		IFS='|' read -r rf_ts rf_ep rf_cur rf_at < "$rf" 2>/dev/null || true
 		case "$rf_at" in ''|*[!0-9]*) rf_at=0 ;; esac
@@ -4777,11 +5287,25 @@ restore_verified() {
 		fi
 	fi
 	_NO_UCI_COMMIT="$_old_no_commit"
-	if ! check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
+	if check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
+		_rv_ok=1
+		if [ "$node_mode" != "disabled" ] && [ -n "$(normalize_nodes "$nodes")" ]; then
+			_rv_colo=$(get_trace_colo "$(resolve_dev "$iface")" 2 || true)
+			if ! node_status "$_rv_colo" "$node_mode" "$nodes"; then
+				_rv_ok=0
+			else
+				colo="$_rv_colo"
+			fi
+		fi
+	fi
+	if [ "$_rv_ok" -eq 0 ]; then
+		_LAST_1111_DEV=""
+		_LAST_1111_PM=""
 		now_ts
 		printf "%s|%s|%s|%s\n" "$gs_ts" "$ep" "$prev_live_ep" "$_NOW" > "$rf" 2>/dev/null && chmod 600 "$rf" 2>/dev/null || true
-		if { [ -n "$prev_live_ep" ] && [ "$prev_live_ep" != "$ep" ]; } || \
-		   { [ -n "$prev_live_tup" ] && [ "$prev_live_tup" != "$_target_tup" ]; }; then
+		# When force=1 (e.g. end of recover_verified), stay on goodstate instead of reverting to an unverified trial profile.
+		if [ "$force" -eq 0 ] && { { [ -n "$prev_live_ep" ] && [ "$prev_live_ep" != "$ep" ]; } || \
+		   { [ -n "$prev_live_tup" ] && [ "$prev_live_tup" != "$_target_tup" ]; }; }; then
 			local _rb_ep="${prev_live_ep:-$ep}"
 			if split_endpoint "$_rb_ep"; then
 				[ "$need_ifup_cps" -eq 1 ] && _NO_UCI_COMMIT=0 || _NO_UCI_COMMIT=1
@@ -4831,7 +5355,7 @@ auto_awg_sweep() {
 	run_awg_autotune "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$mode" "$cur_ep" || _rc=$?
 	_PROBE_USE_CHECKS="$_prev_puc"
 	_POLISH_ONLY=0
-	rm -f "/tmp/warp-healer-polish.$iface"
+	rm -f "${WH_STATE_DIR:-/tmp}/warp-healer-polish.$iface"
 	if [ "$_rc" -eq 0 ]; then
 		# the caller may hand us its own cooldown file; the success resets it
 		rm -f "$cd_file"
@@ -4863,11 +5387,11 @@ budget_window_secs() {
 # pre-screen it on the probe and allow one live experiment per backoff window: switching for a
 # site that is down costs a rekey and drops every established connection.
 target_recovery() {
-	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" tool="$7" cur_ep="$8" speed_req="${9:-0}"
-	local budget_file ep n=0 hs=0 probed=0 eh ep_p colo now until=0 fails=0 b max_n=3 dev="" live_colo=""
+	local iface="$1" section="$2" logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" tool="$7" cur_ep="$8" speed_req="${9:-0}" quality_rtt="${10:-0}"
+	local budget_file ep n=0 hs=0 probed=0 eh ep_p colo now until=0 fails=0 b max_n=3 dev="" live_colo="" _p_rtt=""
 	_TARGET_NO_HS=0
 	_TARGET_NO_WORK=0
-	budget_file="/tmp/warp-healer-target-budget-${iface}"
+	budget_file="${WH_STATE_DIR:-/tmp}/warp-healer-target-budget-${iface}"
 	now_ts; now="$_NOW"
 	if [ -f "$budget_file" ]; then
 		IFS='|' read -r until fails < "$budget_file" 2>/dev/null || true
@@ -4893,7 +5417,10 @@ target_recovery() {
 	printf "%s|%s\n" "$((now + b))" "$((fails + 1))" > "$budget_file"
 	local _prev_tr_puc="${_PROBE_USE_CHECKS:-0}"
 	_PROBE_USE_CHECKS=1
-	local _t_cands="" _t_s24 _t_subq
+	local _t_cands="" _t_s24 _t_subq _cur_is_ext=0 _t_pri_miss=0 _t_rtt_tgt="${_CHK_RTT_TARGET:-1.1.1.1}"
+	if [ -n "$cur_ep" ] && split_endpoint "$cur_ep"; then
+		case " $PRIMARY_PORTS " in *" $_EP_PORT "*) ;; *) _cur_is_ext=1 ;; esac
+	fi
 	if [ "$max_n" -gt 5 ] && [ -n "${WARP_SUBNETS:-}" ]; then
 		_t_subq=$(subnet_queue_weighted "$(shuffle_words "$WARP_SUBNETS")")
 		for _t_s24 in $_t_subq; do
@@ -4901,11 +5428,17 @@ target_recovery() {
 			local _t_oct=$((($(rand_u32 "$_RAND_SEQ") % 254) + 1))
 			_RAND_SEQ=$((_RAND_SEQ + 1))
 			local _t_p
-			_t_p=$(pick_word "$PRIMARY_PORTS" "$_RAND_SEQ")
+			if [ "$_cur_is_ext" -eq 1 ]; then
+				_t_p=$(pick_word "$EXTENDED_PORTS" "$_RAND_SEQ")
+			else
+				_t_p=$(pick_word "$PRIMARY_PORTS" "$_RAND_SEQ")
+			fi
 			_t_cands="${_t_cands}${_t_cands:+ }${_t_s24}.${_t_oct}:${_t_p}"
 		done
 	else
-		_t_cands=$(pick_test_endpoints "$iface" "$node_mode" "$nodes" "$cur_ep")
+		local _pick_n=4
+		[ "$max_n" -ge 5 ] && _pick_n=6
+		_t_cands=$(pick_test_endpoints "$iface" "$node_mode" "$nodes" "$cur_ep" 0 "$_pick_n")
 	fi
 	dev=$(resolve_dev "$iface")
 	for ep in $_t_cands; do
@@ -4917,9 +5450,19 @@ target_recovery() {
 		endpoint_is_damped "$iface" "$ep" && continue
 		n=$((n + 1))
 		[ "$n" -gt "$max_n" ] && break
+		# After 3 primary-port misses with 0 handshakes, switch remaining probes directly to
+		# extended ports so primary-port ISP blocks do not falsely implicate the AWG profile.
+		if [ "$hs" -eq 0 ] && [ "$_t_pri_miss" -ge 3 ] && [ -n "${EXTENDED_PORTS:-}" ]; then
+			_RAND_SEQ=$((_RAND_SEQ + 1))
+			ep_p=$(pick_word "$EXTENDED_PORTS" "$_RAND_SEQ")
+			ep=$(format_endpoint "$eh" "$ep_p")
+		fi
 		_probe_clear_peer "$tool"
 		probed=$((probed + 1))
-		probe_endpoint_handshake "$tool" "$eh" "$ep_p" 4 || continue
+		if ! probe_endpoint_handshake "$tool" "$eh" "$ep_p" 4; then
+			_t_pri_miss=$((_t_pri_miss + 1))
+			continue
+		fi
 		hs=1
 		colo=$(get_trace_colo "$PROBE_IFACE" 1 || true)
 		node_status "$colo" "$node_mode" "$nodes" || continue
@@ -4928,6 +5471,22 @@ target_recovery() {
 			record_probe_result "$iface" "$ep" "$colo" "check_fail" "" ""
 			continue
 		fi
+		if [ "$speed_req" -eq 1 ] && [ -z "${_LAST_SPEED_KBPS:-}" ]; then
+			# Speed server was unavailable/429 during speed recovery: do not swap to an unmeasured endpoint
+			continue
+		fi
+		if [ "${quality_rtt:-0}" -gt 0 ] 2>/dev/null; then
+			if [ "$_t_rtt_tgt" = "1.1.1.1" ] && [ "${_LAST_1111_DEV:-}" = "$PROBE_IFACE" ] && [ -n "${_LAST_1111_PM:-}" ]; then
+				_p_rtt="${_LAST_1111_PM%%|*}"
+			else
+				_p_rtt=$(ping_avg_ms_dev "$PROBE_IFACE" "$_t_rtt_tgt" || true)
+			fi
+			case "$_p_rtt" in ''|*[!0-9]*) _p_rtt=9999 ;; esac
+			# Require a meaningful RTT gain (>=20ms and >=15% faster) before disrupting a healthy link
+			if [ "$((_p_rtt + 20))" -gt "$quality_rtt" ] || [ "$((_p_rtt * 100))" -gt "$((quality_rtt * 85))" ]; then
+				continue
+			fi
+		fi
 		_SWITCH_REASON="target"
 		log_warp_healer "$iface: $ep satisfies the checks on the probe, trying it live"
 		_probe_clear_peer "$tool"
@@ -4935,7 +5494,7 @@ target_recovery() {
 		cleanup_probe_iface
 		if apply_endpoint_runtime "$iface" "$wg_sec" "$eh" "$ep_p" && \
 		   verify_live_after_switch "$iface" "$section" "$logic" "$node_mode" "$nodes" "$wg_sec" "$eh" "$ep_p"; then
-			rm -f "$budget_file" "/tmp/warp-healer-awg-fail-${iface}" "/tmp/warp-healer-search-backoff-${iface}"
+			rm -f "$budget_file" "${WH_STATE_DIR:-/tmp}/warp-healer-awg-fail-${iface}" "${WH_STATE_DIR:-/tmp}/warp-healer-search-backoff-${iface}"
 			return 0
 		fi
 		live_colo=$(get_trace_colo "$dev" 1 || true)
@@ -4947,14 +5506,14 @@ target_recovery() {
 	done
 	_PROBE_USE_CHECKS="$_prev_tr_puc"
 	cleanup_probe_iface
-	# Evidence for the caller: probing is pointless when the profile rejects every handshake,
-	# and a profile that handshakes but never satisfies the checks is the next suspect.
+	# Only handshake failure across endpoints implicates the AWG obfuscation profile.
+	# If handshakes succeeded everywhere and only a user target failed, AWG tuning cannot fix it.
 	if [ "$probed" -ge 3 ] && [ "$hs" -eq 0 ]; then
 		_TARGET_NO_HS=1
 		log_warp_healer "$iface: none of the $probed probed endpoints handshook, the profile is the suspect"
-	elif [ "$probed" -ge 3 ]; then
+	elif [ "$probed" -ge 3 ] && [ "${quality_rtt:-0}" -eq 0 ] && [ "$speed_req" -eq 0 ]; then
 		_TARGET_NO_WORK=1
-		log_warp_healer "$iface: none of the $probed probed endpoints satisfied the checks, the profile is the suspect"
+		log_warp_healer "$iface: target check failed across $probed working endpoints (target appears unreachable); keeping live tunnel without AWG tuning"
 	fi
 	log_warp_healer "$iface: no endpoint satisfies the checks on the probe, keeping the live tunnel"
 	return 1
@@ -4962,9 +5521,9 @@ target_recovery() {
 
 # Ladder step above "search the world": verified state, then the profile history.
 recover_verified() {
-	local iface="$1" wg_sec="$2" section="$3" check_logic="$4"
-	local hfile line n=0 _need_ifup_cps=0 _old_nc="$_NO_UCI_COMMIT"
-	restore_verified "$iface" "$wg_sec" "$section" "$check_logic" && return 0
+	local iface="$1" wg_sec="$2" section="$3" check_logic="$4" node_mode="${5:-disabled}" nodes="${6:-}"
+	local hfile line n=0 _need_ifup_cps=0 _old_nc="$_NO_UCI_COMMIT" _hist_ok=0 _h_colo=""
+	restore_verified "$iface" "$wg_sec" "$section" "$check_logic" 0 "$node_mode" "$nodes" && return 0
 	[ "$(get_wg_proto "$iface")" = "amneziawg" ] || return 1
 	hfile=$(awg_history_file "$iface")
 	[ -f "$hfile" ] || return 1
@@ -4982,17 +5541,25 @@ recover_verified() {
 		[ "$_need_ifup_cps" -eq 1 ] && _NO_UCI_COMMIT=0 || _NO_UCI_COMMIT=1
 		apply_awg_params "$iface" "$wg_sec" "" "" "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT" "$_T_PAD" || { _NO_UCI_COMMIT="$_old_nc"; continue; }
 		_NO_UCI_COMMIT="$_old_nc"
+		_hist_ok=0
 		if check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
+			_hist_ok=1
+			if [ "$node_mode" != "disabled" ] && [ -n "$(normalize_nodes "$nodes")" ]; then
+				_h_colo=$(get_trace_colo "$(resolve_dev "$iface")" 2 || true)
+				node_status "$_h_colo" "$node_mode" "$nodes" || _hist_ok=0
+			fi
+		fi
+		if [ "$_hist_ok" -eq 1 ]; then
 			[ "$_need_ifup_cps" -eq 0 ] && commit_live_state "$iface" "$wg_sec" "" "$_T_JC" "$_T_JMIN" "$_T_JMAX" "$_T_I1" "$_T_I2" "$_T_I3" "$_T_I4" "$_T_I5" "$_T_RT" "$_T_PAD"
 			save_awg_history "$iface" "$line"
-			mark_verified "$iface"
+			mark_verified "$iface" "" "$_h_colo"
 			exec 3<&-
 			return 0
 		fi
 	done
 	exec 3<&-
 	# nothing worked: end on the last verified state, never on the last thing we tried
-	restore_verified "$iface" "$wg_sec" "$section" "$check_logic" 1 || true
+	restore_verified "$iface" "$wg_sec" "$section" "$check_logic" 1 "$node_mode" "$nodes" || true
 	return 1
 }
 
@@ -5103,9 +5670,10 @@ eval_awg_profile() {
 }
 
 pick_test_endpoints() {
-	local iface="$1" node_mode="$2" nodes="$3" cur_ep="$4" ignore_colo_damp="${5:-0}"
-	local cfile c_ep c_colo c_rtt h p idx list="" count=0 nrc ext_p=0
+	local iface="$1" node_mode="$2" nodes="$3" cur_ep="$4" ignore_colo_damp="${5:-0}" target_n="${6:-4}"
+	local cfile c_ep c_colo c_rtt h p idx list="" count=0 nrc ext_p=0 cache_lim=3
 
+	[ "$target_n" -gt 4 ] && cache_lim=$((target_n - 2))
 	if [ -n "$cur_ep" ]; then
 		list="$cur_ep"
 		count=1
@@ -5127,17 +5695,18 @@ pick_test_endpoints() {
 			fi
 			list="$list $c_ep"
 			count=$((count + 1))
-			[ "$count" -ge 3 ] && break
+			[ "$count" -ge "$cache_lim" ] && break
 		done
 		exec 3<&-
 	fi
 
-	for idx in 1 2 3; do
-		[ "$count" -ge 4 ] && break
+	idx=0
+	while [ "$count" -lt "$target_n" ] && [ "$idx" -lt 6 ]; do
+		idx=$((idx + 1))
 		h=$(random_warp_ip)
 		_RAND_SEQ=$((_RAND_SEQ + 1))
 		ext_p=0
-		[ "$idx" -eq 3 ] && ext_p=1
+		[ "$((idx % 3))" -eq 0 ] && ext_p=1
 		p=$(pick_candidate_port "$_RAND_SEQ" "$ext_p")
 		list="$list $(format_endpoint "$h" "$p")"
 		count=$((count + 1))
@@ -5263,7 +5832,7 @@ run_awg_autotune() {
 	local ep_pool ep ep_host ep_port tool="awg" hfile deadline
 	local draft_found=0 draft_ep=""
 	local draft_jc="" draft_jmin="" draft_jmax="" draft_i1="" draft_i2="" draft_i3="" draft_i4="" draft_i5="" draft_rt="" draft_pad=""
-	local cand_file="/tmp/warp-healer-awg-cands" p_idx=0 cand_line
+	local cand_file="${WH_STATE_DIR:-/tmp}/warp-healer-awg-cands" p_idx=0 cand_line
 	local orig_ep orig_jc orig_jmin orig_jmax orig_i1 orig_i2 orig_i3 orig_i4 orig_i5 orig_rt orig_pad=""
 	local rand_jc rand_jmin rand_jmax rand_i1 has_itags=0 has_pad=0 has_rt=0 raw_cand=""
 	local best_jc best_jmin best_jmax best_i1 best_i2 best_i3 best_i4 best_i5 best_rt best_pad="" base_rtt base_spd live_rtt live_spd
@@ -5540,6 +6109,7 @@ run_awg_autotune() {
 	write_status "$iface" "autotune" "${orig_ep:-$draft_ep}" "" "" "" "Stage 2: optimizing AWG profile"
 
 	log_warp_healer "$iface: starting Stage 2 (optimizing AWG parameters on $PROBE_IFACE)"
+	_refresh_watchdog
 	now_ts
 	local s2_deadline=$((_NOW + 150))
 	best_jc="$draft_jc"; best_jmin="$draft_jmin"; best_jmax="$draft_jmax"
@@ -5553,12 +6123,20 @@ run_awg_autotune() {
 	   ! eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 1 1; then
 		log_warp_healer "$iface: AWG baseline failed repeatability check on probe${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}, verifying on live interface"
 		cleanup_probe_iface
-		local _draft_changed=0
+		local _draft_changed=0 _s1_need_cps=0 _s1_old_nc="$_NO_UCI_COMMIT" _s1_def_commit=0
+		if awg_has_cps_realloc_bug && { awg_has_dyn_cps "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" || _iface_has_dyn_cps "$iface"; }; then
+			_s1_need_cps=1
+		fi
 		if [ "$draft_ep" != "$orig_ep" ] || \
 		   [ "$draft_jc" != "$orig_jc" ] || [ "$draft_jmin" != "$orig_jmin" ] || [ "$draft_jmax" != "$orig_jmax" ] || \
 		   [ "$draft_i1" != "$orig_i1" ] || [ "$draft_i2" != "$orig_i2" ] || [ "$draft_i3" != "$orig_i3" ] || [ "$draft_i4" != "$orig_i4" ] || [ "$draft_i5" != "$orig_i5" ] || [ "$draft_rt" != "$orig_rt" ] || [ "$draft_pad" != "$orig_pad" ]; then
 			_draft_changed=1
+			if [ "$_s1_need_cps" -eq 0 ]; then
+				_NO_UCI_COMMIT=1
+				_s1_def_commit=1
+			fi
 			if ! apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad"; then
+				_NO_UCI_COMMIT="$_s1_old_nc"
 				rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad" || true
 				return 1
 			fi
@@ -5567,7 +6145,16 @@ run_awg_autotune() {
 		[ "$draft_ep" = "$orig_ep" ] && _NO_RECORD_SWITCH=1
 		_LAST_VERIFIED_COLO=""; _LAST_VERIFIED_RTT=""; _LAST_VERIFIED_LOSS="0"; _LAST_VERIFIED_SPD=""
 		if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
+			_NO_UCI_COMMIT="$_s1_old_nc"
 			_NO_RECORD_SWITCH=0
+			if [ "$_s1_def_commit" -eq 1 ]; then
+				if ! network_has_pending_changes; then
+					_save_awg_uci_state "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad"
+				else
+					_RUNTIME_ONLY=1
+					rt_suffix=" (runtime only)"
+				fi
+			fi
 			save_awg_history "$iface" "$(format_awg_tuple "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad")"
 			final_colo="${_LAST_VERIFIED_COLO:-$(get_trace_colo "$live_dev" 1 || true)}"
 			local live_pm="" live_loss="${_LAST_VERIFIED_LOSS:-0}"
@@ -5581,6 +6168,7 @@ run_awg_autotune() {
 			write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active${rt_suffix}" "$live_loss"
 			return 0
 		fi
+		_NO_UCI_COMMIT="$_s1_old_nc"
 		log_warp_healer "$iface: Stage 1 AWG failed live verification, rolling back to pre-autotune profile"
 		_NO_RECORD_SWITCH=0
 		[ "$_draft_changed" -eq 1 ] && rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad" || true
@@ -5592,7 +6180,9 @@ run_awg_autotune() {
 			_OVR_RT="0"
 			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 1 1 && \
 			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
-				best_rt="0"; base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"; improved=1
+				best_rt="0"; base_rtt="$_EVAL_RTT_MS"
+				[ "${_EVAL_SPEED_KBPS:-0}" -gt 0 ] 2>/dev/null && base_spd="$_EVAL_SPEED_KBPS"
+				improved=1
 				log_warp_healer "$iface: polish - disabled unnecessary random-trailers (RTT=${base_rtt}ms, ${base_spd}kbps)"
 			else
 				_OVR_RT="$best_rt"
@@ -5601,27 +6191,25 @@ run_awg_autotune() {
 
 		if [ "$has_itags" -eq 1 ] && [ -n "$best_i2" ] && { now_ts; [ "$_NOW" -lt "$s2_deadline" ]; }; then
 			_OVR_I2=""
-			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 1 1 && \
-			   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
-				best_i2=""; base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"; improved=1
-				log_warp_healer "$iface: polish - dropped unnecessary I2 (RTT=${base_rtt}ms, ${base_spd}kbps)"
+			if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 1 1 0; then
+				best_i2=""; improved=1
+				log_warp_healer "$iface: polish - dropped unnecessary I2"
 			else
 				_OVR_I2="$best_i2"
 			fi
 		fi
 
-		if [ "$has_itags" -eq 1 ] && [ -n "$best_i1" ] && { now_ts; [ "$_NOW" -lt "$s2_deadline" ]; } && \
+		if [ "$has_itags" -eq 1 ] && [ "${#best_i1}" -gt 64 ] && { now_ts; [ "$_NOW" -lt "$s2_deadline" ]; } && \
 		   ! { [ "${_POLISH_ONLY:-0}" -eq 1 ] && awg_has_cps_realloc_bug && ! awg_has_dyn_cps "$best_i1"; }; then
-			# Shorten I1 only. Removing it entirely hands DPI a plain-looking init packet, and a
-			# WARP probe handshake passes without I1 even when the real path gets blocked later.
+			# Shorten oversized I1 (>64 bytes) only. Never strip I1 completely, and do not gate
+			# handshake-only I1 length on data-plane speed/RTT jitter.
 			for try_i1 in "<b 0xc000000001><r 32>" "<b 0x000100282112a442><r 16>"; do
 				now_ts; [ "$_NOW" -ge "$s2_deadline" ] && break
 				[ "${#try_i1}" -ge "${#best_i1}" ] && continue
 				_OVR_I1="$try_i1"
-				if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 1 1 && \
-				   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
-					best_i1="$try_i1"; base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"; improved=1
-					log_warp_healer "$iface: polish - simplified I1 to len=${#best_i1} (RTT=${base_rtt}ms, ${base_spd}kbps)"
+				if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 1 1 0; then
+					best_i1="$try_i1"; improved=1
+					log_warp_healer "$iface: polish - simplified I1 to len=${#best_i1}"
 					break
 				fi
 			done
@@ -5641,7 +6229,9 @@ run_awg_autotune() {
 					_OVR_PAD="$try_pad"
 					if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 1 1 && \
 					   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
-						best_pad="$try_pad"; base_rtt="$_EVAL_RTT_MS"; base_spd="$_EVAL_SPEED_KBPS"; improved=1
+						best_pad="$try_pad"; base_rtt="$_EVAL_RTT_MS"
+						[ "${_EVAL_SPEED_KBPS:-0}" -gt 0 ] 2>/dev/null && base_spd="$_EVAL_SPEED_KBPS"
+						improved=1
 						log_warp_healer "$iface: polish - compacted Pad to $best_pad (RTT=${base_rtt}ms, ${base_spd}kbps)"
 						break
 					fi
@@ -5657,32 +6247,32 @@ run_awg_autotune() {
 		_s2_jc_ready=1
 	fi
 	if [ "$_s2_jc_ready" -eq 1 ]; then
-		if [ "$best_jc" -gt 2 ] 2>/dev/null && { now_ts; [ "$_NOW" -lt "$s2_deadline" ]; }; then
-			for try_jc in 2 3 4 5 6; do
+		# Handshake-only Jc / Jmin-Jmax do not affect data-plane throughput; only compact extreme
+		# values (>6 / >350) and never shrink Jc below the recommended minimum of 4.
+		if [ "$best_jc" -gt 6 ] 2>/dev/null && { now_ts; [ "$_NOW" -lt "$s2_deadline" ]; }; then
+			for try_jc in 4 5 6; do
 				now_ts; [ "$_NOW" -ge "$s2_deadline" ] && break
 				[ "$try_jc" -ge "$best_jc" ] && break
 				_OVR_JC="$try_jc"
-				if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 0 1 0 && \
-				   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
-					best_jc="$try_jc"; base_rtt="$_EVAL_RTT_MS"; improved=1
-					log_warp_healer "$iface: polish - reduced Jc to $best_jc (RTT=${base_rtt}ms)"
+				if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 0 1 0; then
+					best_jc="$try_jc"; improved=1
+					log_warp_healer "$iface: polish - reduced Jc to $best_jc"
 					break
 				fi
 			done
 			_OVR_JC="$best_jc"
 		fi
 
-		if now_ts; [ "$_NOW" -lt "$s2_deadline" ]; then
+		if [ "$best_jmax" -gt 350 ] 2>/dev/null && { now_ts; [ "$_NOW" -lt "$s2_deadline" ]; }; then
 			for try_win in "40:120" "50:220" "80:350"; do
 				now_ts; [ "$_NOW" -ge "$s2_deadline" ] && break
 				try_jmin=${try_win%%:*}
 				try_jmax=${try_win##*:}
 				[ "$try_jmax" -ge "$best_jmax" ] && break
 				_OVR_JMIN="$try_jmin"; _OVR_JMAX="$try_jmax"
-				if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 0 1 0 && \
-				   is_polish_acceptable "$_EVAL_RTT_MS" "$_EVAL_SPEED_KBPS" "$base_rtt" "$base_spd"; then
-					best_jmin="$try_jmin"; best_jmax="$try_jmax"; base_rtt="$_EVAL_RTT_MS"; improved=1
-					log_warp_healer "$iface: polish - compacted Jmin-Jmax to ${best_jmin}-${best_jmax} (RTT=${base_rtt}ms)"
+				if eval_awg_profile "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$ep_host" "$ep_port" "$_at_eval_mode" 0 1 0; then
+					best_jmin="$try_jmin"; best_jmax="$try_jmax"; improved=1
+					log_warp_healer "$iface: polish - compacted Jmin-Jmax to ${best_jmin}-${best_jmax}"
 					break
 				fi
 			done
@@ -5697,36 +6287,46 @@ run_awg_autotune() {
 	cleanup_probe_iface
 
 	if [ "$improved" -eq 1 ]; then
-		log_warp_healer "$iface: Stage 2 ideal AWG ready ($(format_awg_desc "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_rt" "$best_i3" "$best_i4" "$best_i5" "$best_pad"), RTT=${base_rtt}ms, ${base_spd}kbps), applying to $iface"
+		log_warp_healer "$iface: Stage 2 optimized AWG ready ($(format_awg_desc "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_rt" "$best_i3" "$best_i4" "$best_i5" "$best_pad"), RTT=${base_rtt}ms, ${base_spd}kbps), applying to $iface"
 	else
-		log_warp_healer "$iface: Stage 2 confirmed AWG profile is already minimal/optimal (RTT=${base_rtt}ms, ${base_spd}kbps)"
+		log_warp_healer "$iface: Stage 2 confirmed AWG profile is already compact (RTT=${base_rtt}ms, ${base_spd}kbps)"
 	fi
 
-	# Transfer the final RAM-validated profile (and endpoint) to live once Stage 2 finishes
-	local _need_live_apply=0 _live_applied=0
+	# Transfer the final RAM-validated profile (and endpoint) to live once Stage 2 finishes.
+	# On non-CPS kernels, keep UCI uncommitted until live verification + soak pass (REL-2).
+	local _need_live_apply=0 _live_applied=0 _at_deferred_commit=0 _at_need_cps=0 _at_old_nc="$_NO_UCI_COMMIT"
 	if [ "$draft_ep" != "$orig_ep" ] || \
 	   [ "$best_jc" != "$orig_jc" ] || [ "$best_jmin" != "$orig_jmin" ] || [ "$best_jmax" != "$orig_jmax" ] || \
 	   [ "$best_i1" != "$orig_i1" ] || [ "$best_i2" != "$orig_i2" ] || [ "$best_i3" != "$orig_i3" ] || [ "$best_i4" != "$orig_i4" ] || [ "$best_i5" != "$orig_i5" ] || [ "$best_rt" != "$orig_rt" ] || [ "$best_pad" != "$orig_pad" ]; then
 		_need_live_apply=1
 	fi
+	if awg_has_cps_realloc_bug && { awg_has_dyn_cps "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" || _iface_has_dyn_cps "$iface"; }; then
+		_at_need_cps=1
+	fi
 	if [ "$_need_live_apply" -eq 1 ]; then
+		if [ "$_at_need_cps" -eq 0 ]; then
+			_NO_UCI_COMMIT=1
+			_at_deferred_commit=1
+		fi
 		if [ "$draft_ep" = "$orig_ep" ] && apply_awg_params_soft "$iface" "$wg_sec" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad"; then
 			_live_applied=1
 		elif [ "${_POLISH_ONLY:-0}" -eq 0 ] || [ "$draft_ep" != "$orig_ep" ]; then
 			if apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad"; then
 				_live_applied=1
 			else
+				_NO_UCI_COMMIT="$_at_old_nc"
 				rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad" || true
 				return 1
 			fi
 		else
 			# Polish-only soft apply declined/rolled back itself; do not tear down the live tunnel.
+			_NO_UCI_COMMIT="$_at_old_nc"
 			return 1
 		fi
 		[ "$_RUNTIME_ONLY" -eq 1 ] && rt_suffix=" (runtime only)"
 	fi
 
-	# Always verify on the live interface once transferred (defer mark_verified until soak passes)
+	# Always verify on the live interface once transferred (defer mark_verified & UCI commit until soak passes)
 	[ "$draft_ep" = "$orig_ep" ] && [ "$improved" -eq 0 ] && _NO_RECORD_SWITCH=1
 	[ "$draft_ep" = "$orig_ep" ] && [ "$_need_live_apply" -eq 1 ] && [ -z "${_SWITCH_REASON:-}" ] && _SWITCH_REASON="awg"
 	_LAST_VERIFIED_COLO=""; _LAST_VERIFIED_RTT=""; _LAST_VERIFIED_LOSS="0"; _LAST_VERIFIED_SPD=""
@@ -5759,6 +6359,7 @@ run_awg_autotune() {
 		fi
 	fi
 	_DEFER_VERIFY_MARK=0
+	_NO_UCI_COMMIT="$_at_old_nc"
 	if [ "$_live_ok" -eq 1 ]; then
 		_NO_RECORD_SWITCH=0
 		final_colo="${_LAST_VERIFIED_COLO:-$(get_trace_colo "$live_dev" 1 || true)}"
@@ -5774,6 +6375,7 @@ run_awg_autotune() {
 
 		# A changed profile can still be blocked minutes later (tail-drop), so confirm it after a soak
 		if [ "$improved" -eq 1 ] && [ "$STOP_REQ" -eq 0 ]; then
+			_refresh_watchdog
 			# Keep the working Stage 1 baseline right behind Stage 2 in history for fast recovery
 			save_awg_history "$iface" "$(format_awg_tuple "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad")"
 			log_warp_healer "$iface: soaking 90s to confirm the changed AWG profile"
@@ -5786,11 +6388,37 @@ run_awg_autotune() {
 			fi
 			if ! soak_confirmed "$iface" "$section" "$check_logic" "$_soak_to" "$_soak_min"; then
 				log_warp_healer "$iface: changed AWG profile failed the 90s soak, reverting to the Stage 1 profile"
+				local _rb1_cps=0 _rb1_ok=0 _rb1_res=0 _rb1_colo="" _rb1_pm="" _rb1_part=""
+				if awg_has_cps_realloc_bug && { awg_has_dyn_cps "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" || _iface_has_dyn_cps "$iface"; }; then
+					_rb1_cps=1
+				fi
+				[ "$_rb1_cps" -eq 0 ] && _NO_UCI_COMMIT=1
 				apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad" || true
 				_LAST_VERIFIED_COLO=""; _LAST_VERIFIED_RTT=""; _LAST_VERIFIED_LOSS="0"; _LAST_VERIFIED_SPD=""
 				if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
+					_rb1_ok=1
+				elif [ "$_at_eval_mode" -eq 2 ]; then
+					_rb1_colo=$(get_trace_colo "$live_dev" 1 || true)
+					if [ -n "$_rb1_colo" ] && { node_status "$_rb1_colo" "$node_mode" "$nodes"; [ "$?" -ne 1 ]; } && \
+					   _rb1_pm=$(ping_metrics_dev "$live_dev" "1.1.1.1" 2>/dev/null); then
+						_rb1_part=$(eval_partial_checks_dev "$live_dev" "$section")
+						if [ "${_rb1_part%%|*}" -ge "$_at_base_pass" ] 2>/dev/null; then
+							_rb1_ok=1; _rb1_res=1
+							_LAST_VERIFIED_COLO="$_rb1_colo"
+							_LAST_VERIFIED_RTT=${_rb1_pm%%|*}; _LAST_VERIFIED_LOSS=${_rb1_pm##*|}
+						fi
+					fi
+				fi
+				_NO_UCI_COMMIT="$_at_old_nc"
+				if [ "$_rb1_ok" -eq 1 ]; then
+					if [ "$_rb1_cps" -eq 0 ]; then
+						if ! network_has_pending_changes; then
+							_save_awg_uci_state "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad"
+						else
+							_RUNTIME_ONLY=1; rt_suffix=" (runtime only)"
+						fi
+					fi
 					save_awg_history "$iface" "$(format_awg_tuple "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad")"
-					# the numbers above were measured on the profile that just failed the soak
 					final_colo="${_LAST_VERIFIED_COLO:-$(get_trace_colo "$live_dev" 1 || true)}"
 					local rv_pm=""
 					live_rtt="${_LAST_VERIFIED_RTT:-}"; live_loss="${_LAST_VERIFIED_LOSS:-0}"
@@ -5800,7 +6428,11 @@ run_awg_autotune() {
 						[ -z "$rv_pm" ] && { live_rtt=""; live_loss="0"; }
 					fi
 					live_spd="${_LAST_VERIFIED_SPD:-$(speed_kbps_dev "$live_dev" || true)}"
-					write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active (polish reverted)${rt_suffix}" "$live_loss"
+					if [ "$_rb1_res" -eq 1 ]; then
+						write_status "$iface" "fallback" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active (polish reverted)${rt_suffix}" "$live_loss"
+					else
+						write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active (polish reverted)${rt_suffix}" "$live_loss"
+					fi
 					return 0
 				fi
 				rollback_live_awg_and_ep "$iface" "$wg_sec" "$orig_ep" "$orig_jc" "$orig_jmin" "$orig_jmax" "$orig_i1" "$orig_i2" "$orig_i3" "$orig_i4" "$orig_i5" "$orig_rt" "$orig_pad" || true
@@ -5808,16 +6440,23 @@ run_awg_autotune() {
 			fi
 		fi
 
+		if [ "$_at_deferred_commit" -eq 1 ]; then
+			if ! network_has_pending_changes; then
+				_save_awg_uci_state "$iface" "$wg_sec" "$ep_host" "$ep_port" "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad"
+			else
+				_RUNTIME_ONLY=1
+				rt_suffix=" (runtime only)"
+			fi
+		fi
 		save_awg_history "$iface" "$(format_awg_tuple "$best_jc" "$best_jmin" "$best_jmax" "$best_i1" "$best_i2" "$best_i3" "$best_i4" "$best_i5" "$best_rt" "$best_pad")"
 		if [ "$_live_reserve_ok" -eq 1 ]; then
 			save_good_endpoint "$iface" "$draft_ep" "$final_colo" "$live_rtt" "$live_loss"
 			log_warp_healer "$iface: accepted tuned AWG profile in reserve mode (${_rp_pass}/${_rp_tot} checks >= baseline ${_at_base_pass})${rt_suffix}"
-			write_status "$iface" "fallback" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "Ideal AWG active (reserve ${_rp_pass}/${_rp_tot} checks)${rt_suffix}" "$live_loss"
+			write_status "$iface" "fallback" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active${rt_suffix}" "$live_loss"
 		else
-			: > "/tmp/warp-healer-polish.$iface"
 			save_good_endpoint "$iface" "$draft_ep" "$final_colo" "$live_rtt" "$live_loss"
 			mark_verified "$iface" "$draft_ep" "$final_colo"
-			write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "Ideal AWG active${rt_suffix}" "$live_loss"
+			write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active${rt_suffix}" "$live_loss"
 		fi
 		return 0
 	fi
@@ -5825,9 +6464,36 @@ run_awg_autotune() {
 	_NO_RECORD_SWITCH=0
 	if [ "$improved" -eq 1 ] && [ "$_live_applied" -eq 1 ]; then
 		log_warp_healer "$iface: optimized AWG failed live verification, rolling back to Stage 1 AWG profile"
+		local _rb2_cps=0 _rb2_ok=0 _rb2_res=0 _rb2_colo="" _rb2_pm="" _rb2_part=""
+		if awg_has_cps_realloc_bug && { awg_has_dyn_cps "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" || _iface_has_dyn_cps "$iface"; }; then
+			_rb2_cps=1
+		fi
+		[ "$_rb2_cps" -eq 0 ] && _NO_UCI_COMMIT=1
 		apply_awg_params "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad" || true
 		_LAST_VERIFIED_COLO=""; _LAST_VERIFIED_RTT=""; _LAST_VERIFIED_LOSS="0"; _LAST_VERIFIED_SPD=""
 		if verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
+			_rb2_ok=1
+		elif [ "$_at_eval_mode" -eq 2 ]; then
+			_rb2_colo=$(get_trace_colo "$live_dev" 1 || true)
+			if [ -n "$_rb2_colo" ] && { node_status "$_rb2_colo" "$node_mode" "$nodes"; [ "$?" -ne 1 ]; } && \
+			   _rb2_pm=$(ping_metrics_dev "$live_dev" "1.1.1.1" 2>/dev/null); then
+				_rb2_part=$(eval_partial_checks_dev "$live_dev" "$section")
+				if [ "${_rb2_part%%|*}" -ge "$_at_base_pass" ] 2>/dev/null; then
+					_rb2_ok=1; _rb2_res=1
+					_LAST_VERIFIED_COLO="$_rb2_colo"
+					_LAST_VERIFIED_RTT=${_rb2_pm%%|*}; _LAST_VERIFIED_LOSS=${_rb2_pm##*|}
+				fi
+			fi
+		fi
+		_NO_UCI_COMMIT="$_at_old_nc"
+		if [ "$_rb2_ok" -eq 1 ]; then
+			if [ "$_rb2_cps" -eq 0 ]; then
+				if ! network_has_pending_changes; then
+					_save_awg_uci_state "$iface" "$wg_sec" "$ep_host" "$ep_port" "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad"
+				else
+					_RUNTIME_ONLY=1; rt_suffix=" (runtime only)"
+				fi
+			fi
 			save_awg_history "$iface" "$(format_awg_tuple "$draft_jc" "$draft_jmin" "$draft_jmax" "$draft_i1" "$draft_i2" "$draft_i3" "$draft_i4" "$draft_i5" "$draft_rt" "$draft_pad")"
 			final_colo="${_LAST_VERIFIED_COLO:-$(get_trace_colo "$live_dev" 1 || true)}"
 			local live_pm="" live_loss="${_LAST_VERIFIED_LOSS:-0}"
@@ -5838,7 +6504,11 @@ run_awg_autotune() {
 				[ -z "$live_pm" ] && { live_rtt=""; live_loss="0"; }
 			fi
 			live_spd="${_LAST_VERIFIED_SPD:-$(speed_kbps_dev "$live_dev" || true)}"
-			write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active (rollback)${rt_suffix}" "$live_loss"
+			if [ "$_rb2_res" -eq 1 ]; then
+				write_status "$iface" "fallback" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active (rollback)${rt_suffix}" "$live_loss"
+			else
+				write_status "$iface" "ok" "$draft_ep" "$final_colo" "$live_rtt" "$live_spd" "AWG profile active (rollback)${rt_suffix}" "$live_loss"
+			fi
 			return 0
 		fi
 	fi
@@ -5898,7 +6568,7 @@ _apply_and_verify_candidate() {
 			   verify_live_after_switch "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$ep_host" "$ep_port"; then
 				_NO_UCI_COMMIT="$_old_nc"
 				[ "$_need_ifup_cps" -eq 0 ] && commit_live_state "$iface" "$wg_sec" "$(format_endpoint "$ep_host" "$ep_port")" "$e_jc" "$e_jmin" "$e_jmax" "$e_i1" "$e_i2" "$e_i3" "$e_i4" "$e_i5" "$e_rt" "$e_pad"
-				log_warp_healer "$iface: escalated probe AWG ($e_desc) verified on live interface and saved to UCI (Stage 2 polish scheduled)"
+				log_warp_healer "$iface: escalated probe AWG ($e_desc) verified on live interface and saved to UCI"
 				save_awg_history "$iface" "$_SEARCH_ESC_TUPLE"
 				return 0
 			fi
@@ -6121,12 +6791,16 @@ _select_best_of_worst() {
 }
 
 try_cached_endpoints() {
-	local iface="$1" section="$2" check_logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" tool="$7" prev_ep="$8" switch_node_only="${9:-0}" other_ips="${10:-}"
-	local cfile c_ep c_colo c_rtt c_loss c_h c_p pcolo checked=0 nrc rej_src=""
+	local iface="$1" section="$2" check_logic="$3" node_mode="$4" nodes="$5" wg_sec="$6" tool="$7" prev_ep="$8" switch_node_only="${9:-0}" other_ips="${10:-}" live_basic_ok="${11:-0}"
+	local cfile c_ep c_colo c_rtt c_loss c_h c_p pcolo checked=0 nrc rej_src="" dev=""
 
+	_CACHE_RESTORED_EP=""
+	_CACHE_RESTORED_COLO=""
+	_CACHE_RESTORED_RT=""
 	init_iface_cache "$iface"
 	cfile=$(cache_tmp_file_for "$iface")
 	[ -f "$cfile" ] || return 1
+	dev=$(resolve_dev "$iface")
 	rej_src=$(_format_node_reject_reason "$node_mode" "${_USER_NODES_ORIG:-$nodes}" "${_EXCLUDED_CUR_COLO:-}")
 
 	exec 3<"$cfile"
@@ -6172,14 +6846,44 @@ try_cached_endpoints() {
 		fi
 
 		if check_iface_strict "$PROBE_IFACE" "$section" "$check_logic" 1 0; then
-			local _prev_sw_r="${_SWITCH_REASON:-}"
+			local _prev_sw_r="${_SWITCH_REASON:-}" _was_dead_cache=0
+			[ "$live_basic_ok" -eq 0 ] && _was_dead_cache=1
+			_LIVE_WAS_DEAD="$_was_dead_cache"
 			log_warp_healer "Cache probe ($iface): $c_ep${pcolo:+ (colo=$pcolo)} PASSED, applying"
 			record_probe_result "$iface" "$c_ep" "$pcolo" "ok" "$c_rtt" "$c_loss"
 			_fb_pool_add "$c_ep" "$pcolo" "$c_rtt" "$c_loss" "" "${c_rtt:-100}"
 			[ -n "$_SWITCH_REASON" ] || _SWITCH_REASON="cache"
 			if _apply_and_verify_candidate "$iface" "$wg_sec" "$section" "$check_logic" "$node_mode" "$nodes" "$c_h" "$c_p"; then
+				_LIVE_WAS_DEAD=0
 				exec 3<&-
 				return 0
+			fi
+			_LIVE_WAS_DEAD=0
+			# HEAL-2: When live transport was dead and this cached candidate restored an allowed live
+			# tunnel, keep it instead of rolling back to the dead endpoint over a failing user site.
+			if [ "$_was_dead_cache" -eq 1 ]; then
+				local _rc_colo="" _rc_nrc=0 _gsf="" _gs_ep=""
+				_rc_colo=$(get_trace_colo "$dev" 2 || true)
+				if [ -n "$_rc_colo" ]; then
+					node_status "$_rc_colo" "$node_mode" "$nodes"
+					_rc_nrc=$?
+					if [ "$_rc_nrc" -ne 1 ]; then
+						commit_endpoint_uci "$iface" "$wg_sec" "$c_h" "$c_p"
+						record_switch "$iface" "fallback" "$c_ep"
+						save_good_endpoint "$iface" "$c_ep" "$_rc_colo" "$c_rtt" "$c_loss"
+						_gsf=$(goodstate_file_for "$iface")
+						if [ -f "$_gsf" ]; then
+							IFS='|' read -r _ _gs_ep _ < "$_gsf" 2>/dev/null || true
+							[ "$_gs_ep" = "$prev_ep" ] && rm -f "$_gsf" 2>/dev/null || true
+						fi
+						_CACHE_RESTORED_EP="$c_ep"
+						_CACHE_RESTORED_COLO="$_rc_colo"
+						[ "$_RUNTIME_ONLY" -eq 1 ] && _CACHE_RESTORED_RT=" (runtime only)"
+						log_warp_healer "$iface: cached endpoint $c_ep restored live transport (colo=$_rc_colo) despite check failure${_CHK_LAST_FAIL:+ on '$_CHK_LAST_FAIL'}; keeping restored tunnel"
+						exec 3<&-
+						return 2
+					fi
+				fi
 			fi
 			_SWITCH_REASON="$_prev_sw_r"
 			_fb_pool_remove "$c_ep"
@@ -6244,15 +6948,21 @@ mark_all_no_inet() {
 }
 
 cleanup_stale_iface_status() {
-	local had_f=0 f list="" base matched item removed=0
+	local had_f=0 f list="" base matched item removed=0 _sd="${WH_STATE_DIR:-/tmp}"
 	case "$-" in *f*) had_f=1; set +f ;; esac
-	for f in /tmp/warp-healer-iface.*.json; do
-		[ -f "$f" ] && list="${list}${list:+ }$f"
+	for f in "$_sd"/warp-healer-iface.*.json; do
+		[ -f "$f" ] && list="${list}${list:+
+}$f"
 	done
 	[ "$had_f" -eq 1 ] && set -f
+	local _oifs="$IFS"
+	IFS='
+'
 	for f in $list; do
-		[ -f "$f" ] || continue
-		base=${f#/tmp/warp-healer-iface.}
+		IFS="$_oifs"
+		[ -f "$f" ] || { IFS='
+'; continue; }
+		base=${f#"${_sd}/warp-healer-iface."}
 		base=${base%.json}
 		matched=0
 		for item in $_ACTIVE_IFACES; do
@@ -6265,7 +6975,10 @@ cleanup_stale_iface_status() {
 			rm -f "$f"
 			removed=1
 		fi
+		IFS='
+'
 	done
+	IFS="$_oifs"
 	if [ "$removed" -eq 1 ] || { [ -z "$_ACTIVE_IFACES" ] && [ -f "$STATUS_FILE" ]; }; then
 		rebuild_status_json
 	fi
@@ -6344,6 +7057,14 @@ process_section() {
 	fi
 	proto="$_CACHED_PROTO_VAL"
 	tool=$(get_wg_tool "$iface") || return 1
+	local _peer_pub=""
+	_peer_pub=$(uci -q get "$wg_sec.public_key" 2>/dev/null || true)
+	[ -z "$_peer_pub" ] && _peer_pub=$("$tool" show "$iface" peers 2>/dev/null | head -n 1)
+	if [ -n "${CF_WARP_PEER_PUB:-}" ] && [ -n "$_peer_pub" ] && [ "$_peer_pub" != "$CF_WARP_PEER_PUB" ]; then
+		log_warp_healer "$iface: peer public_key does not match Cloudflare WARP, skipping non-WARP interface"
+		write_status "$iface" "error" "" "" "" "" "Not a Cloudflare WARP interface"
+		return 1
+	fi
 	_CACHED_DEV_IFACE=""
 	_CACHED_DEV_VAL=""
 	dev=$(resolve_dev "$iface")
@@ -6358,6 +7079,7 @@ process_section() {
 	fi
 
 	cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
+	[ "$cur_ep" = "(none)" ] && cur_ep=""
 	prev_ep="$cur_ep"
 
 	if [ "$DRY_RUN" -eq 1 ]; then
@@ -6369,31 +7091,31 @@ process_section() {
 		return 0
 	fi
 
-	fail_file="/tmp/warp-healer-awg-fail-${iface}"
-	cd_file="/tmp/warp-healer-awg-cooldown-${iface}"
-	bo_file="/tmp/warp-healer-search-backoff-${iface}"
-	f_tr_iface="/tmp/warp-healer-trigger.${iface}"
-	f_sw_iface="/tmp/warp-healer-force-switch.${iface}"
-	f_sw_all="/tmp/warp-healer-force-switch.__ALL__"
-	f_swn_iface="/tmp/warp-healer-force-switch-node.${iface}"
-	f_swn_all="/tmp/warp-healer-force-switch-node.__ALL__"
-	f_at_iface="/tmp/warp-healer-force-autotune.${iface}"
-	f_at_all="/tmp/warp-healer-force-autotune.__ALL__"
-	f_rst_iface="/tmp/warp-healer-restore-awg.${iface}"
-	f_polish="/tmp/warp-healer-polish.${iface}"
-	f_use_iface="/tmp/warp-healer-use-endpoint.${iface}"
+	fail_file="${WH_STATE_DIR:-/tmp}/warp-healer-awg-fail-${iface}"
+	cd_file="${WH_STATE_DIR:-/tmp}/warp-healer-awg-cooldown-${iface}"
+	bo_file="${WH_STATE_DIR:-/tmp}/warp-healer-search-backoff-${iface}"
+	f_tr_iface="${WH_STATE_DIR:-/tmp}/warp-healer-trigger.${iface}"
+	f_sw_iface="${WH_STATE_DIR:-/tmp}/warp-healer-force-switch.${iface}"
+	f_sw_all="${WH_STATE_DIR:-/tmp}/warp-healer-force-switch.__ALL__"
+	f_swn_iface="${WH_STATE_DIR:-/tmp}/warp-healer-force-switch-node.${iface}"
+	f_swn_all="${WH_STATE_DIR:-/tmp}/warp-healer-force-switch-node.__ALL__"
+	f_at_iface="${WH_STATE_DIR:-/tmp}/warp-healer-force-autotune.${iface}"
+	f_at_all="${WH_STATE_DIR:-/tmp}/warp-healer-force-autotune.__ALL__"
+	f_rst_iface="${WH_STATE_DIR:-/tmp}/warp-healer-restore-awg.${iface}"
+	f_polish="${WH_STATE_DIR:-/tmp}/warp-healer-polish.${iface}"
+	f_use_iface="${WH_STATE_DIR:-/tmp}/warp-healer-use-endpoint.${iface}"
 
-	if [ -f "/tmp/warp-healer-drop-queue.${iface}" ]; then
+	if [ -f "${WH_STATE_DIR:-/tmp}/warp-healer-drop-queue.${iface}" ]; then
 		drain_drop_queue "$iface"
 		refresh_status_pool_json "$iface"
 	fi
 
-	if [ "$_PASS_HAS_ALL_TR" -eq 1 ] || [ -f "$f_tr_iface" ]; then
+	if [ "$_PASS_HAS_ALL_TR" -eq 1 ] || _has_flag "$f_tr_iface"; then
 		is_manual_trigger=1
-		rm -f "$f_tr_iface"
+		_rm_flag "$f_tr_iface"
 		clear_manual_grace "$iface"
 	fi
-	if [ -f "$f_sw_iface" ] || [ -f "$f_sw_all" ] || [ -f "$f_swn_iface" ] || [ -f "$f_swn_all" ] || [ -f "$f_at_iface" ] || [ -f "$f_at_all" ] || [ -f "$f_rst_iface" ] || [ -f "$f_use_iface" ]; then
+	if _has_flag "$f_sw_iface" || _has_flag "$f_sw_all" || _has_flag "$f_swn_iface" || _has_flag "$f_swn_all" || _has_flag "$f_at_iface" || _has_flag "$f_at_all" || _has_flag "$f_rst_iface" || _has_flag "$f_use_iface"; then
 		is_manual_action=1
 	fi
 
@@ -6402,61 +7124,11 @@ process_section() {
 		return 0
 	fi
 
-	if [ "$awg_autotune" != "0" ] && [ "$is_manual_action" -eq 0 ] && [ "$is_manual_trigger" -eq 0 ] && [ -f "$f_polish" ]; then
-		# a tune is minutes of probing and a speed test; one rate limit and a memory of what was
-		# already polished keep it from running after every switch
-		if [ "$proto" = "amneziawg" ] && check_iface_strict "$iface" "$section" "$check_logic" 1 0; then
-			now_ts; now="$_NOW"
-			pol_last="/tmp/warp-healer-polish-last.$iface"
-			pol_try="/tmp/warp-healer-polish-attempt.$iface"
-			pol_colo=$(get_trace_colo "$dev" 1 || true)
-			pol_ts=0; pol_ep=""; pol_cc=""
-			if [ -f "$pol_last" ]; then
-				IFS='|' read -r pol_ts pol_ep pol_cc < "$pol_last" 2>/dev/null || true
-			fi
-			case "$pol_ts" in ''|*[!0-9]*) pol_ts=0 ;; esac
-			# a failed attempt is expensive too: it counts against the same window
-			pol_at=0
-			if [ -f "$pol_try" ]; then
-				pol_at=$(cat "$pol_try" 2>/dev/null || true)
-			fi
-			case "$pol_at" in ''|*[!0-9]*) pol_at=0 ;; esac
-			[ "$pol_at" -gt "$pol_ts" ] && pol_ts="$pol_at"
-			if [ -n "$pol_ep" ] && [ "$pol_ep" = "$cur_ep" ] && [ -n "$pol_colo" ] && [ "$pol_cc" = "$pol_colo" ]; then
-				rm -f "$f_polish"
-				log_warp_healer "$iface: $cur_ep on $pol_colo was already polished, not repeating"
-			elif [ "$pol_ts" -gt 0 ] && [ "$((now - pol_ts))" -lt "$POLISH_MIN_SECS" ]; then
-				rm -f "$f_polish"
-				log_warp_healer "$iface: polish skipped, the previous attempt was $((now - pol_ts))s ago"
-			else
-				log_warp_healer "$iface: applying the AWG polish after the switch (no rekey, the next handshake confirms it)"
-				printf "%s\n" "$now" > "$pol_try"
-				pol_rc=0
-				auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-polish-cooldown.$iface" 1 || pol_rc=$?
-				if [ "$pol_rc" -eq 0 ]; then
-					if [ "${_STAGE2_CUT:-0}" -eq 1 ]; then
-						log_warp_healer "$iface: polish incomplete (Stage 2 cut by the deadline), not recorded"
-					else
-						rm -f "$f_polish"
-						now_ts
-						printf "%s|%s|%s\n" "$_NOW" "$cur_ep" "$pol_colo" > "$pol_last"
-					fi
-					rm -f "$fail_file" "$cd_file" "$bo_file"
-					return 0
-				elif [ "$pol_rc" -eq 2 ]; then
-					# nothing ran (cooldown or no internet): the attempt must not count
-					rm -f "$pol_try"
-				else
-					rm -f "$f_polish"
-				fi
-			fi
-		else
-			rm -f "$f_polish"
-		fi
-	fi
+	# Do not auto-polish a healthy tunnel without explicit user request (IMP-1); clean stale polish marker
+	[ -f "$f_polish" ] && rm -f "$f_polish" 2>/dev/null || true
 
 	# Smart startup handshake grace: only wait (<= 60s, max 2 quick rounds) while no live handshake exists yet
-	local up_grace_f="/tmp/warp-healer-upgrace.${iface}" up_s="" up_g=0 up_hs=0
+	local up_grace_f="${WH_STATE_DIR:-/tmp}/warp-healer-upgrace.${iface}" up_s="" up_g=0 up_hs=0
 	if [ "$is_manual_trigger" -eq 0 ] && [ "$is_manual_action" -eq 0 ] && [ "${IFACE_UP_GRACE_S:-60}" -gt 0 ] 2>/dev/null; then
 		up_s=$(iface_uptime_s "$iface" || true)
 		if [ -n "$up_s" ] && [ "$up_s" -lt "$IFACE_UP_GRACE_S" ] 2>/dev/null; then
@@ -6485,9 +7157,9 @@ process_section() {
 	[ -f "$fail_file" ] && fail_count=$(cat "$fail_file" 2>/dev/null)
 	case "$fail_count" in ''|*[!0-9]*) fail_count=0 ;; esac
 
-	if [ -f "$f_rst_iface" ]; then
+	if _has_flag "$f_rst_iface"; then
 		clear_manual_grace "$iface"
-		rm -f "$f_rst_iface"
+		_rm_flag "$f_rst_iface"
 		if [ "$proto" = "amneziawg" ] && restore_initial_awg "$iface" "$wg_sec"; then
 			rm -f "$fail_file" "$cd_file" "$bo_file"
 			local rst_msg="Initial AWG restored" rst_pm="" rst_loss="0"
@@ -6505,7 +7177,7 @@ process_section() {
 			fi
 			log_warp_healer "$iface: restored AWG profile does not pass the checks${_CHK_LAST_FAIL:+ (check: $_CHK_LAST_FAIL)}"
 			# ladder: the last verified state, then the normal search in this same pass
-			if recover_verified "$iface" "$wg_sec" "$section" "$check_logic"; then
+			if recover_verified "$iface" "$wg_sec" "$section" "$check_logic" "$node_mode" "$nodes"; then
 				cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 				cur_colo=$(get_trace_colo "$dev" 1 || true)
 				rst_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
@@ -6522,8 +7194,9 @@ process_section() {
 		fi
 	fi
 
-	if [ -f "$f_at_iface" ] || [ -f "$f_at_all" ]; then
-		rm -f "$f_at_iface" "$bo_file"
+	if _has_flag "$f_at_iface" || _has_flag "$f_at_all"; then
+		_rm_flag "$f_at_iface"
+		rm -f "$bo_file"
 		if [ "$proto" = "amneziawg" ]; then
 			_SWITCH_REASON="autotune"
 			log_warp_healer "$iface: manual AWG autotune triggered"
@@ -6533,12 +7206,14 @@ process_section() {
 			fi
 			rm -f "$f_polish"
 			# The tune must not leave the tunnel worse than the last verified state.
-			local _at_rec_ok=0
-			recover_verified "$iface" "$wg_sec" "$section" "$check_logic" && _at_rec_ok=1
+			local _at_rec_ok=0 _cd_ts=0
+			recover_verified "$iface" "$wg_sec" "$section" "$check_logic" "$node_mode" "$nodes" && _at_rec_ok=1
 			# A failed manual tune arms the automatic cooldown too, so the next pass does not
 			# spend another few minutes on the same experiment straight away.
 			now_ts
-			if [ ! -f "$cd_file" ] || [ "$(cut -d'|' -f1 "$cd_file" 2>/dev/null || echo 0)" -le "$_NOW" ]; then
+			[ -f "$cd_file" ] && _cd_ts=$(cut -d'|' -f1 "$cd_file" 2>/dev/null || true)
+			case "$_cd_ts" in ''|*[!0-9]*) _cd_ts=0 ;; esac
+			if [ ! -f "$cd_file" ] || [ "$_cd_ts" -le "$_NOW" ]; then
 				printf "%s|1\n" "$(( _NOW + 900 ))" > "$cd_file"
 			fi
 			# Re-verify live interface after rollback rather than assuming tunnel is dead
@@ -6568,9 +7243,11 @@ process_section() {
 		fi
 	fi
 
-	if [ -f "$f_use_iface" ]; then
-		IFS= read -r use_ep < "$f_use_iface" 2>/dev/null || true
-		rm -f "$f_use_iface" "$bo_file"
+	if _has_flag "$f_use_iface"; then
+		_read_flag "$f_use_iface"
+		use_ep="$_FLAG_VAL"
+		_rm_flag "$f_use_iface"
+		rm -f "$bo_file"
 		if [ -n "$use_ep" ] && split_endpoint "$use_ep"; then
 			use_h="$_EP_HOST"
 			use_p="$_EP_PORT"
@@ -6619,7 +7296,7 @@ process_section() {
 			fi
 			log_warp_healer "$iface: manual endpoint $use_ep failed verification, rolling back to ${prev_ep:-previous}"
 			rollback_live_endpoint "$iface" "$wg_sec" "$prev_ep" || true
-			recover_verified "$iface" "$wg_sec" "$section" "$check_logic" || true
+			recover_verified "$iface" "$wg_sec" "$section" "$check_logic" "$node_mode" "$nodes" || true
 			cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 			cur_colo=$(get_trace_colo "$dev" 1 || true)
 			local ue_pm="" ue_loss="0"
@@ -6664,8 +7341,9 @@ process_section() {
 	esac
 	should_run_periodic_speed "$iface" "$cur_ep" "$is_manual_trigger" && run_spd=1
 
-	if [ -f "$f_swn_iface" ] || [ -f "$f_swn_all" ]; then
-		rm -f "$f_swn_iface" "$bo_file"
+	if _has_flag "$f_swn_iface" || _has_flag "$f_swn_all"; then
+		_rm_flag "$f_swn_iface"
+		rm -f "$bo_file"
 		excluded_colo=$(get_trace_colo "$dev" 1 || true)
 		if [ -z "$excluded_colo" ] || [ "$excluded_colo" = "?" ]; then
 			log_warp_healer "$iface: cannot determine current node (trace failed), switch-node aborted"
@@ -6704,8 +7382,9 @@ process_section() {
 		fi
 		need_search=1
 		live_basic_ok=1
-	elif [ -f "$f_sw_iface" ] || [ -f "$f_sw_all" ]; then
-		rm -f "$f_sw_iface" "$bo_file"
+	elif _has_flag "$f_sw_iface" || _has_flag "$f_sw_all"; then
+		_rm_flag "$f_sw_iface"
+		rm -f "$bo_file"
 		_SWITCH_REASON="force-switch"
 		log_warp_healer "$iface: manual force-switch requested"
 		need_search=1
@@ -6722,7 +7401,11 @@ process_section() {
 				log_warp_healer "$iface: node $cur_colo allowed by $node_mode"
 			fi
 			local cur_pm="" cur_loss="0"
-			cur_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
+			if [ "${_LAST_1111_DEV:-}" = "$dev" ] && [ -n "${_LAST_1111_PM:-}" ]; then
+				cur_pm="$_LAST_1111_PM"
+			else
+				cur_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
+			fi
 			cur_rtt=${cur_pm%%|*}; cur_loss=${cur_pm##*|}
 			[ -z "$cur_pm" ] && { cur_rtt=""; cur_loss="0"; }
 			cur_spd="${_LAST_SPEED_KBPS:-}"
@@ -6730,7 +7413,7 @@ process_section() {
 			if [ "$is_manual_trigger" -eq 1 ] && [ -z "$cur_spd" ]; then
 				cur_spd=$(speed_kbps_dev "$dev" || true)
 			fi
-			rm -f "/tmp/warp-healer-target-budget-${iface}"
+			rm -f "${WH_STATE_DIR:-/tmp}/warp-healer-target-budget-${iface}"
 			save_good_endpoint "$iface" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_loss"
 			mark_verified "$iface" "$cur_ep" "$cur_colo"
 			write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$cur_rtt" "$cur_spd" "All checks OK" "$cur_loss"
@@ -6755,7 +7438,10 @@ process_section() {
 			need_search=1
 		fi
 	else
+		local need_rtt_recover=0 cur_live_rtt=""
 		need_speed_recover="${_SPEED_FAILED:-0}"
+		need_rtt_recover="${_RTT_FAILED:-0}"
+		cur_live_rtt="${_CHK_LIVE_RTT:-}"
 		[ "$need_speed_recover" -eq 1 ] && [ -n "$_LAST_SPEED_KBPS" ] && low_spd="$_LAST_SPEED_KBPS"
 		_live_chk_fail="$_CHK_LAST_FAIL"
 		now_ts; now="$_NOW"
@@ -6769,7 +7455,7 @@ process_section() {
 			fi
 		fi
 		# Transport first: is anything still flowing at all?
-		if get_trace_colo "$dev" 2 >/dev/null 2>&1; then
+		if [ "$need_rtt_recover" -eq 1 ] || [ "$need_speed_recover" -eq 1 ] || get_trace_colo "$dev" 2 >/dev/null 2>&1; then
 			live_basic_ok=1
 		fi
 		if [ "$live_basic_ok" -eq 0 ] && [ "$is_manual_action" -eq 0 ] && [ "$is_manual_trigger" -eq 0 ]; then
@@ -6793,25 +7479,40 @@ process_section() {
 					return 0
 				fi
 			fi
-			# Target failure: the path is alive, the checked hosts are not. A short retry costs
-			# seconds; a switch costs a rekey and drops every established connection, so the live
-			# tunnel is only touched on a budget and only after a pre-check on the probe.
+			# Target or quality failure: the path is alive, the checked hosts/thresholds are not.
+			# A short retry costs seconds; a switch costs a rekey and drops active connections.
 			if [ "$is_manual_trigger" -eq 0 ] && [ "$_MANUAL_REPAIR" -eq 0 ] && [ "$STOP_REQ" -eq 0 ]; then
 				sleep_interruptible 12 || return 0
 				if check_iface_strict "$iface" "$section" "$check_logic" 1 "$run_spd" "$live_rx_ok" "$cur_ep"; then
-					log_warp_healer "$iface: checks passed on the retry, nothing to repair"
 					cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
-					cur_colo=$(get_trace_colo "$dev" 1 || true)
-					write_status "$iface" "ok" "$cur_ep" "$cur_colo" "" "${_LAST_SPEED_KBPS:-}" "Checks recovered on retry"
-					return 0
+					[ "$cur_ep" = "(none)" ] && cur_ep=""
+					cur_colo=$(get_trace_colo "$dev" 2 || true)
+					node_status "$cur_colo" "$node_mode" "$nodes"
+					if [ "$?" -ne 1 ]; then
+						local _rt_pm="" _rt_rtt="" _rt_loss="0"
+						if [ "${_LAST_1111_DEV:-}" = "$dev" ] && [ -n "${_LAST_1111_PM:-}" ]; then
+							_rt_pm="$_LAST_1111_PM"
+						else
+							_rt_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
+						fi
+						_rt_rtt=${_rt_pm%%|*}; _rt_loss=${_rt_pm##*|}
+						[ -z "$_rt_pm" ] && { _rt_rtt=""; _rt_loss="0"; }
+						rm -f "$fail_file" "$cd_file" "$bo_file"
+						mark_verified "$iface" "$cur_ep" "$cur_colo"
+						log_warp_healer "$iface: checks passed on the retry, nothing to repair"
+						write_status "$iface" "ok" "$cur_ep" "$cur_colo" "$_rt_rtt" "${_LAST_SPEED_KBPS:-$(get_cached_speed_for_iface "$iface" "$cur_ep")}" "Checks recovered on retry" "$_rt_loss"
+						return 0
+					fi
+					log_warp_healer "$iface: checks passed on retry, but node${cur_colo:+ '$cur_colo'} rejected by $node_mode"
 				fi
 				need_speed_recover="${_SPEED_FAILED:-0}"
+				need_rtt_recover="${_RTT_FAILED:-0}"
+				cur_live_rtt="${_CHK_LIVE_RTT:-}"
 				[ "$need_speed_recover" -eq 1 ] && [ -n "$_LAST_SPEED_KBPS" ] && low_spd="$_LAST_SPEED_KBPS"
 				_live_chk_fail="$_CHK_LAST_FAIL"
 			fi
-			# Only the verified state here: walking the profile history would rekey the link
-			# three times for a problem the profile cannot fix.
-			if restore_verified "$iface" "$wg_sec" "$section" "$check_logic"; then
+			# Only restore verified state for connectivity/target failure, not high-RTT or low-speed quality jitter.
+			if [ "$need_rtt_recover" -eq 0 ] && [ "$need_speed_recover" -eq 0 ] && restore_verified "$iface" "$wg_sec" "$section" "$check_logic" 0 "$node_mode" "$nodes"; then
 				cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 				cur_colo=$(get_trace_colo "$dev" 1 || true)
 				log_warp_healer "$iface: recovered to the last verified state"
@@ -6824,34 +7525,43 @@ process_section() {
 				if [ "$need_speed_recover" -eq 1 ]; then
 					_SPEED_MIN_OVERRIDE=$(speed_floor_for_check "$iface" "$cur_ep" 1)
 				fi
-				if target_recovery "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$tool" "$cur_ep" "$need_speed_recover"; then
+				local _q_rtt=0
+				if [ "$need_rtt_recover" -eq 1 ]; then
+					_q_rtt="${cur_live_rtt:-0}"
+					case "$_q_rtt" in ''|*[!0-9]*) _q_rtt=0 ;; esac
+					[ "$_q_rtt" -eq 0 ] && _q_rtt=$(ping_avg_ms_dev "$dev" "1.1.1.1" || echo 0)
+					case "$_q_rtt" in ''|*[!0-9]*) _q_rtt=0 ;; esac
+				fi
+				if target_recovery "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$tool" "$cur_ep" "$need_speed_recover" "$_q_rtt"; then
 					_SPEED_MIN_OVERRIDE=""
 					return 0
 				fi
 				_SPEED_MIN_OVERRIDE=""
 			fi
-			# The live path answers but no probe could handshake: an AWG sweep can find out
-			# whether the profile is what blocks new sessions, so it outranks "keep the tunnel".
-			if { [ "${_TARGET_NO_HS:-0}" -eq 1 ] || [ "${_TARGET_NO_WORK:-0}" -eq 1 ]; } && \
-			   [ "$need_speed_recover" -eq 0 ] && \
+			# Only trigger AWG sweep if probe handshakes failed across endpoints (_TARGET_NO_HS).
+			# Unreachable websites (_TARGET_NO_WORK) and high RTT/low speed cannot be fixed by AWG obfuscation.
+			if [ "${_TARGET_NO_HS:-0}" -eq 1 ] && \
+			   [ "$need_speed_recover" -eq 0 ] && [ "$need_rtt_recover" -eq 0 ] && \
 			   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ]; then
 				fail_count=$((fail_count + 1))
 				echo "$fail_count" > "$fail_file"
 				if [ "$fail_count" -ge "$awg_autotune" ]; then
-					local _tw_uc=0
-					[ "${_TARGET_NO_WORK:-0}" -eq 1 ] && _tw_uc=1
-					if auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "/tmp/warp-healer-target-cooldown.$iface" 0 "$_tw_uc"; then
+					if auto_awg_sweep "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$cur_ep" "${WH_STATE_DIR:-/tmp}/warp-healer-target-cooldown.$iface" 0 0; then
 						rm -f "$fail_file" "$cd_file" "$bo_file"
 						return 0
 					fi
 				fi
 			fi
 			# Nothing better exists right now: keep the working tunnel and say so, instead of
-			# switching endpoints on every pass because one site is unreachable.
+			# switching endpoints on every pass because one site is unreachable or baseline RTT is high.
 			cur_ep=$("$tool" show "$iface" endpoints 2>/dev/null | awk '{print $2; exit}')
 			cur_colo=$(get_trace_colo "$dev" 1 || true)
 			local tf_pm="" tf_rtt="" tf_loss="0" tf_spd=""
-			tf_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
+			if [ "${_LAST_1111_DEV:-}" = "$dev" ] && [ -n "${_LAST_1111_PM:-}" ]; then
+				tf_pm="$_LAST_1111_PM"
+			else
+				tf_pm=$(ping_metrics_dev "$dev" "1.1.1.1" || true)
+			fi
 			tf_rtt=${tf_pm%%|*}; tf_loss=${tf_pm##*|}
 			[ -z "$tf_pm" ] && { tf_rtt=""; tf_loss="0"; }
 			if [ "$need_speed_recover" -eq 1 ] && [ -n "$low_spd" ]; then
@@ -6869,6 +7579,7 @@ process_section() {
 	fi
 
 	[ "$need_search" -eq 1 ] || return 0
+	_refresh_watchdog
 	local prev_spd=""
 	_FB_POOL=""
 	_BEST_PARTIAL_NOTE=""
@@ -6888,7 +7599,7 @@ process_section() {
 
 	reset_probes_log "$iface"
 	init_iface_cache "$iface"
-	local cfile_round pre_round_file other_ips=""
+	local cfile_round pre_round_file other_ips="" _sstats_file="${SUBNET_STATS_FILE:-${WH_STATE_DIR:-/tmp}/warp-healer-subnet-stats}" _sstats_pre=""
 	other_ips=$(collect_other_iface_ips "$iface" 2>/dev/null || true)
 	cfile_round=$(cache_tmp_file_for "$iface")
 	pre_round_file="${cfile_round}.pre_round"
@@ -6896,6 +7607,12 @@ process_section() {
 		cp -f "$cfile_round" "$pre_round_file" 2>/dev/null || true
 	else
 		rm -f "$pre_round_file"
+	fi
+	_sstats_pre="${_sstats_file}.pre_round"
+	if [ -f "$_sstats_file" ]; then
+		cp -f "$_sstats_file" "$_sstats_pre" 2>/dev/null || true
+	else
+		rm -f "$_sstats_pre"
 	fi
 	_ROUND_ANY_HS=0
 	# When the live tunnel already carries traffic, pre-screen candidates in RAM against all user
@@ -6907,9 +7624,11 @@ process_section() {
 		_PROBE_USE_CHECKS=0
 	fi
 
-	if try_cached_endpoints "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$tool" "$prev_ep" "$switch_node_only" "$other_ips"; then
+	local _tc_rc=0
+	try_cached_endpoints "$iface" "$section" "$check_logic" "$node_mode" "$nodes" "$wg_sec" "$tool" "$prev_ep" "$switch_node_only" "$other_ips" "$live_basic_ok" || _tc_rc=$?
+	if [ "$_tc_rc" -eq 0 ]; then
 		_PROBE_USE_CHECKS="$_prev_srch_puc"
-		rm -f "$fail_file" "$cd_file" "$bo_file" "$pre_round_file"
+		rm -f "$fail_file" "$cd_file" "$bo_file" "$pre_round_file" "$_sstats_pre"
 		cleanup_probe_iface
 		return 0
 	fi
@@ -6928,6 +7647,16 @@ process_section() {
 	fi
 	max_rounds=1
 	[ "$switch_node_only" -eq 1 ] && [ "$max_rounds" -lt 3 ] && max_rounds=3
+	if [ "$_tc_rc" -eq 2 ]; then
+		cur_ep="$_CACHE_RESTORED_EP"
+		prev_ep="$_CACHE_RESTORED_EP"
+		live_basic_ok=1
+		fb_basic=1
+		fb_switched=1
+		fb_rt_msg="$_CACHE_RESTORED_RT"
+		_live_chk_fail="${_CHK_LAST_FAIL:-}"
+		max_rounds=0
+	fi
 
 	local port_rot_queue="" rot_port="" subnet_queue="" subnet_idx=0
 	local rot_taken=0 rot_any_hs=0 rot_cand=0 rot_rej=0
@@ -6956,8 +7685,8 @@ process_section() {
 	[ -n "$cur_ep" ] && split_endpoint "$cur_ep" && [ "$live_basic_ok" -eq 1 ] && tried_ips="${tried_ips}${tried_ips:+ }$_EP_HOST"
 	subnet_queue=$(subnet_queue_weighted "$(shuffle_words "$WARP_SUBNETS")")
 	local dead_s24_set=""
-	if [ -f "${SUBNET_STATS_FILE:-/tmp/warp-healer-subnet-stats}" ]; then
-		dead_s24_set=$(awk -F'|' 'NF>=3 && ($3+0)>=3 && ($3+0)>=($2+0)*3 { printf "%s ", $1 }' "${SUBNET_STATS_FILE:-/tmp/warp-healer-subnet-stats}" 2>/dev/null || true)
+	if [ -f "${SUBNET_STATS_FILE:-${WH_STATE_DIR:-/tmp}/warp-healer-subnet-stats}" ]; then
+		dead_s24_set=$(awk -F'|' 'NF>=3 && ($3+0)>=3 && ($3+0)>=($2+0)*3 { printf "%s ", $1 }' "${SUBNET_STATS_FILE:-${WH_STATE_DIR:-/tmp}/warp-healer-subnet-stats}" 2>/dev/null || true)
 	fi
 	for cur_s24 in $subnet_queue; do
 		total_s24=$((total_s24 + 1))
@@ -6975,7 +7704,6 @@ process_section() {
 		consec_no_hs=0
 		round_scanned=0
 		local node_skips=0 pri_miss=0 pri_hit=0 ext_hit=0 skip_pri=0 ecmp_fails=0 ecmp_max=3 _round_exhausted=0
-		[ "$is_manual_action" -eq 1 ] && ecmp_max=5
 		while :; do
 			[ "$STOP_REQ" -eq 1 ] && break
 			best_cand_ep=""; best_cand_colo=""; best_cand_rtt=9999; best_cand_spd=0; best_score=99999; bonus_left=0
@@ -7181,7 +7909,11 @@ process_section() {
 			if check_iface_strict "$PROBE_IFACE" "$section" "$check_logic" 1 1; then
 				[ -z "$probe_colo" ] && probe_colo=$(get_trace_colo "$PROBE_IFACE" 1 || true)
 				local p_pm="" p_rtt p_loss=0 p_spd spd_bonus p_score
-				p_pm=$(ping_metrics_dev "$PROBE_IFACE" "1.1.1.1" || true)
+				if [ "${_LAST_1111_DEV:-}" = "$PROBE_IFACE" ] && [ -n "${_LAST_1111_PM:-}" ]; then
+					p_pm="$_LAST_1111_PM"
+				else
+					p_pm=$(ping_metrics_dev "$PROBE_IFACE" "1.1.1.1" || true)
+				fi
 				p_rtt=${p_pm%%|*}; p_loss=${p_pm##*|}
 				[ -z "$p_pm" ] && { p_rtt=999; p_loss=100; }
 				p_spd="${_LAST_SPEED_KBPS:-}"
@@ -7228,16 +7960,50 @@ process_section() {
 
 			if [ -n "$best_cand_ep" ]; then
 				split_endpoint "$best_cand_ep"
-				local b_h="$_EP_HOST" b_p="$_EP_PORT"
+				local b_h="$_EP_HOST" b_p="$_EP_PORT" _was_dead_now=0
+				[ "$live_basic_ok" -eq 0 ] && _was_dead_now=1
+				_LIVE_WAS_DEAD="$_was_dead_now"
 				[ -n "$_SWITCH_REASON" ] || _SWITCH_REASON="search"
 				log_warp_healer "$iface: applying best candidate ${best_cand_ep} (${best_cand_colo:+colo=$best_cand_colo, }RTT=${best_cand_rtt}ms, ${best_cand_spd}kbps)"
 				# counters are cleared only once the switch is verified: a failed attempt must not
 				# wipe the autotune cooldown it took 15/30 minutes to earn
 				if _apply_and_verify_candidate "$iface" "$wg_sec" "$section" "$check_logic" "$node_mode" "$nodes" "$b_h" "$b_p"; then
+					_LIVE_WAS_DEAD=0
 					_PROBE_USE_CHECKS="$_prev_srch_puc"
-					rm -f "$fail_file" "$cd_file" "$bo_file" "$pre_round_file"
+					rm -f "$fail_file" "$cd_file" "$bo_file" "$pre_round_file" "$_sstats_pre"
 					cleanup_probe_iface
 					return 0
+				fi
+				_LIVE_WAS_DEAD=0
+				# HEAL-2: When live transport was dead and this candidate restored an allowed live
+				# tunnel, KEEP it instead of rolling back to the dead endpoint over a failing site.
+				if [ "$_was_dead_now" -eq 1 ]; then
+					local _restored_colo="" _restored_nrc=0 _restored_rt="" _gsf="" _gs_ep=""
+					_restored_colo=$(get_trace_colo "$dev" 2 || true)
+					if [ -n "$_restored_colo" ]; then
+						node_status "$_restored_colo" "$node_mode" "$nodes"
+						_restored_nrc=$?
+						if [ "$_restored_nrc" -ne 1 ]; then
+							commit_endpoint_uci "$iface" "$wg_sec" "$b_h" "$b_p"
+							record_switch "$iface" "fallback" "$best_cand_ep"
+							save_good_endpoint "$iface" "$best_cand_ep" "$_restored_colo" "$best_cand_rtt" "0"
+							_gsf=$(goodstate_file_for "$iface")
+							if [ -f "$_gsf" ]; then
+								IFS='|' read -r _ _gs_ep _ < "$_gsf" 2>/dev/null || true
+								[ "$_gs_ep" = "$prev_ep" ] && rm -f "$_gsf" 2>/dev/null || true
+							fi
+							cur_ep="$best_cand_ep"
+							prev_ep="$best_cand_ep"
+							live_basic_ok=1
+							fb_basic=1
+							fb_switched=1
+							[ "$_RUNTIME_ONLY" -eq 1 ] && _restored_rt=" (runtime only)"
+							fb_rt_msg="$_restored_rt"
+							_live_chk_fail="${_CHK_LAST_FAIL:-}"
+							log_warp_healer "$iface: ${best_cand_ep} restored live transport (colo=$_restored_colo) despite check failure${_CHK_LAST_FAIL:+ on '$_CHK_LAST_FAIL'}; keeping restored tunnel"
+							break
+						fi
+					fi
 				fi
 				_fb_pool_remove "$best_cand_ep"
 				record_probe_result "$iface" "$best_cand_ep" "$best_cand_colo" "ecmp_fail" "$best_cand_rtt"
@@ -7303,11 +8069,18 @@ process_section() {
 
 	done
 
-	if [ "$_ROUND_ANY_HS" -eq 0 ] && [ -f "$pre_round_file" ]; then
-		cp -f "$pre_round_file" "$cfile_round" 2>/dev/null && chmod 600 "$cfile_round" 2>/dev/null || true
-		log_warp_healer "$iface: no handshakes in round; restored endpoint cache (possible ISP outage)"
+	if [ "$_ROUND_ANY_HS" -eq 0 ]; then
+		if [ -f "$pre_round_file" ]; then
+			cp -f "$pre_round_file" "$cfile_round" 2>/dev/null && chmod 600 "$cfile_round" 2>/dev/null || true
+			log_warp_healer "$iface: no handshakes in round; restored endpoint cache (possible ISP outage)"
+		fi
+		if [ -f "$_sstats_pre" ]; then
+			cp -f "$_sstats_pre" "$_sstats_file" 2>/dev/null || true
+		else
+			rm -f "$_sstats_file" 2>/dev/null || true
+		fi
 	fi
-	rm -f "$pre_round_file"
+	rm -f "$pre_round_file" "$_sstats_pre"
 
 	_PROBE_USE_CHECKS="$_prev_srch_puc"
 	cleanup_probe_iface
@@ -7369,13 +8142,14 @@ process_section() {
 			return 0
 		fi
 	fi
-	if [ "$need_search" -eq 1 ] && [ -n "$_FB_POOL" ] && \
+	if [ "$need_search" -eq 1 ] && [ "$fb_switched" -eq 0 ] && [ -n "$_FB_POOL" ] && \
 	   _select_best_of_worst "$iface" "$section" "$wg_sec" "${prev_ep:-$cur_ep}" "0" "" "$fb_basic" "$node_mode" "$nodes"; then
 		rm -f "$fail_file" "$cd_file" "$bo_file"
 		return 0
 	fi
 	if [ "$fb_basic" -eq 1 ]; then
-		if [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -lt "$awg_autotune" ] && \
+		if awg_sweep_needed "$fb_basic" "$_ROUND_ANY_HS" "$need_search" "$_NO_HS_PROBES" && \
+		   [ "$proto" = "amneziawg" ] && [ "$awg_autotune" != "0" ] && [ "$fail_count" -lt "$awg_autotune" ] && \
 		   [ "$_FAST_CONFIRM_USED" -eq 0 ] && [ "$is_manual_trigger" -eq 0 ] && [ "$is_manual_action" -eq 0 ]; then
 			_NEED_FAST_CONFIRM=1
 		fi
@@ -7454,19 +8228,19 @@ print_diag_section() {
 		echo "link_up=0"
 	fi
 	if [ -n "$tool" ]; then
-		"$tool" show "$iface" 2>/dev/null | sed -E 's/^([[:space:]]*(private key|preshared key|header protection key):).*/\1 ***/' || true
+		"$tool" show "$iface" 2>/dev/null | sed -E 's/^([[:space:]]*(private[- ]key|preshared[- ]key|header[- ]protection[- ]key):).*/\1 ***/' || true
 	fi
 	if [ -n "$wg_sec" ]; then
 		uci -q show "$wg_sec" 2>/dev/null | sed -E "s/(private_key|preshared_key|awg_header_protection_key)=.*/\1='***'/" || true
 	fi
 	ip rule show 2>/dev/null | grep -E "($iface${dev:+|$dev}|$PROBE_IFACE)" || true
 	ip route show dev "$dev" 2>/dev/null || true
-	echo "[RAM pool /tmp/warp-healer-good.$iface]"
-	cat "/tmp/warp-healer-good.$iface" 2>/dev/null || echo "(empty)"
-	echo "[RAM probes /tmp/warp-healer-probes.$iface]"
-	cat "/tmp/warp-healer-probes.$iface" 2>/dev/null || echo "(empty)"
-	echo "[RAM awg history /tmp/warp-healer-awg.history.$iface]"
-	cat "/tmp/warp-healer-awg.history.$iface" 2>/dev/null || echo "(empty)"
+	echo "[RAM pool ${WH_STATE_DIR:-/tmp}/warp-healer-good.$iface]"
+	cat "${WH_STATE_DIR:-/tmp}/warp-healer-good.$iface" 2>/dev/null || echo "(empty)"
+	echo "[RAM probes ${WH_STATE_DIR:-/tmp}/warp-healer-probes.$iface]"
+	cat "${WH_STATE_DIR:-/tmp}/warp-healer-probes.$iface" 2>/dev/null || echo "(empty)"
+	echo "[RAM awg history ${WH_STATE_DIR:-/tmp}/warp-healer-awg.history.$iface]"
+	cat "${WH_STATE_DIR:-/tmp}/warp-healer-awg.history.$iface" 2>/dev/null || echo "(empty)"
 }
 
 print_diag_report() {
@@ -7547,16 +8321,23 @@ run_daemon_pass() {
 	fi
 	start_watchdog
 
+	local _noinet_f="${WH_STATE_DIR:-/tmp}/warp-healer-was-noinet"
 	if ! check_internet; then
 		if [ "$DRY_RUN" -eq 0 ]; then
+			: > "$_noinet_f" 2>/dev/null || true
 			config_foreach mark_all_no_inet interface
-			clear_pending_action_flags
+			clear_pending_action_flags 1
 		fi
 		stop_watchdog
 		return 0
 	fi
+	if [ "$DRY_RUN" -eq 0 ] && [ -f "$_noinet_f" ]; then
+		rm -f "$_noinet_f" 2>/dev/null || true
+		reset_all_backoffs
+		log_warp_healer "Base Internet restored; cleared search backoffs and cooldowns"
+	fi
 
-	while [ "$pass" -lt 2 ] || { [ "$pass" -eq 2 ] && [ -f /tmp/warp-healer-recheck ]; } || [ "$_NEED_FAST_CONFIRM" -eq 1 ] || { has_pending_action_flags && [ "$pass" -lt 6 ]; }; do
+	while [ "$pass" -lt 2 ] || { [ "$pass" -eq 2 ] && [ -f "${WH_STATE_DIR:-/tmp}/warp-healer-recheck" ]; } || [ "$_NEED_FAST_CONFIRM" -eq 1 ] || { has_pending_action_flags && [ "$pass" -lt 6 ]; }; do
 		[ "$STOP_REQ" -eq 1 ] && break
 		pass=$((pass + 1))
 		_PASS_NUM="$pass"
@@ -7564,38 +8345,61 @@ run_daemon_pass() {
 		_FAST_CONFIRM_WAIT="$CONFIRM_DELAY_S"
 		_PROCESSED_IFACES=""
 		if [ "$DRY_RUN" -eq 0 ]; then
-			local had_af=0 _af
+			local had_af=0 _af _sd="${WH_STATE_DIR:-/tmp}" _had_recheck=0
 			_PASS_ACTION_LIST=""
+			# Clean any orphaned *.processing flags from a prior interrupted/killed run before claiming new ones
+			[ "$pass" -eq 1 ] && _cleanup_processing_flags
+			if [ -f "$_sd/warp-healer-recheck" ]; then
+				rm -f "$_sd/warp-healer-recheck" 2>/dev/null || true
+				reset_all_backoffs
+				_had_recheck=1
+			fi
+			# REL-1: atomically claim pending flags into .processing so repeated clicks mid-pass survive
 			case "$-" in *f*) had_af=1; set +f ;; esac
 			for _af in \
-				/tmp/warp-healer-trigger.* \
-				/tmp/warp-healer-force-switch.* \
-				/tmp/warp-healer-force-switch-node.* \
-				/tmp/warp-healer-force-autotune.* \
-				/tmp/warp-healer-restore-awg.* \
-				/tmp/warp-healer-use-endpoint.*
+				"$_sd"/warp-healer-trigger.* \
+				"$_sd"/warp-healer-force-switch.* \
+				"$_sd"/warp-healer-force-switch-node.* \
+				"$_sd"/warp-healer-force-autotune.* \
+				"$_sd"/warp-healer-restore-awg.* \
+				"$_sd"/warp-healer-use-endpoint.*
 			do
-				[ -f "$_af" ] && _PASS_ACTION_LIST="${_PASS_ACTION_LIST}${_PASS_ACTION_LIST:+ }$_af"
+				case "$_af" in *.processing) continue ;; esac
+				if [ -f "$_af" ]; then
+					if mv -f "$_af" "${_af}.processing" 2>/dev/null; then
+						_PASS_ACTION_LIST="${_PASS_ACTION_LIST}${_PASS_ACTION_LIST:+
+}${_af}.processing"
+					else
+						_PASS_ACTION_LIST="${_PASS_ACTION_LIST}${_PASS_ACTION_LIST:+
+}$_af"
+					fi
+				fi
 			done
 			[ "$had_af" -eq 1 ] && set -f
-			_PASS_HAS_ALL_ACT=0
-			if [ -f "/tmp/warp-healer-trigger.__ALL__" ] || [ -f "/tmp/warp-healer-force-switch.__ALL__" ] || [ -f "/tmp/warp-healer-force-switch-node.__ALL__" ] || [ -f "/tmp/warp-healer-force-autotune.__ALL__" ]; then
+			_IN_DAEMON_PASS=1
+			_PASS_HAS_ALL_ACT="$_had_recheck"
+			if _has_flag "$_sd/warp-healer-trigger.__ALL__" || _has_flag "$_sd/warp-healer-force-switch.__ALL__" || _has_flag "$_sd/warp-healer-force-switch-node.__ALL__" || _has_flag "$_sd/warp-healer-force-autotune.__ALL__"; then
 				_PASS_HAS_ALL_ACT=1
 			fi
-			[ -f "/tmp/warp-healer-trigger.__ALL__" ] && _PASS_HAS_ALL_TR=1 || _PASS_HAS_ALL_TR=0
-			[ -f "/tmp/warp-healer-recheck" ] && rm -f /tmp/warp-healer-recheck 2>/dev/null || true
+			_has_flag "$_sd/warp-healer-trigger.__ALL__" && _PASS_HAS_ALL_TR=1 || _PASS_HAS_ALL_TR=0
 		else
+			_IN_DAEMON_PASS=0
 			_PASS_ACTION_LIST=""
 			_PASS_HAS_ALL_ACT=0
 			_PASS_HAS_ALL_TR=0
 		fi
 		config_foreach process_section interface
+		_IN_DAEMON_PASS=0
 		[ "$DRY_RUN" -eq 0 ] && _cleanup_live_probe_rule
 		if [ "$DRY_RUN" -eq 1 ]; then
 			break
 		fi
 		if [ -n "$_PASS_ACTION_LIST" ]; then
+			local _oifs_af="$IFS"
+			IFS='
+'
 			for _f in $_PASS_ACTION_LIST; do rm -f "$_f" 2>/dev/null || true; done
+			IFS="$_oifs_af"
 			_PASS_ACTION_LIST=""
 		fi
 		if has_pending_action_flags && [ "$pass" -lt 6 ]; then
@@ -7616,7 +8420,13 @@ run_daemon_pass() {
 	# Remove only the flags this pass actually picked up: a click that arrived while the pass was
 	# running must survive to the next one instead of being wiped by a blind clear.
 	if [ "$DRY_RUN" -eq 0 ]; then
-		[ -n "$_PASS_ACTION_LIST" ] && for _f in $_PASS_ACTION_LIST; do rm -f "$_f" 2>/dev/null || true; done
+		if [ -n "$_PASS_ACTION_LIST" ]; then
+			local _oifs_af2="$IFS"
+			IFS='
+'
+			for _f in $_PASS_ACTION_LIST; do rm -f "$_f" 2>/dev/null || true; done
+			IFS="$_oifs_af2"
+		fi
 		drain_orphan_drop_queues
 	fi
 	stop_watchdog
@@ -7624,7 +8434,7 @@ run_daemon_pass() {
 }
 
 daemon_idle_sleep() {
-	local secs="$1" end_ts left dq="" had_f=0 p="" _wrc=0
+	local secs="$1" end_ts left dq="" had_f=0 p="" _wrc=0 _sd="${WH_STATE_DIR:-/tmp}"
 	now_ts
 	end_ts=$(( _NOW + secs ))
 	left="$secs"
@@ -7634,7 +8444,7 @@ daemon_idle_sleep() {
 			_WAKE_REQ=0
 			dq=""
 			case "$-" in *f*) had_f=1; set +f ;; esac
-			for p in /tmp/warp-healer-drop-queue.*; do
+			for p in "$_sd"/warp-healer-drop-queue.*; do
 				[ -f "$p" ] && { dq=1; break; }
 			done
 			[ "$had_f" -eq 1 ] && { set -f; had_f=0; }

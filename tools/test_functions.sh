@@ -21,6 +21,23 @@ load _boot_epoch_refresh
 load now_ts
 load _format_node_reject_reason
 load _awg_pkg_kmod_version
+load _refresh_watchdog
+load _has_flag
+load _rm_flag
+load _read_flag
+load _cleanup_processing_flags
+load _speed_err_active
+load _speed_err_record
+load _wan_default_gw_for_dev
+load _ensure_probe_wan_route
+load _cleanup_probe_wan_route
+load _ensure_endpoint_wan_route
+load _commit_endpoint_wan_route
+load _rollback_endpoint_wan_route
+load _clear_endpoint_wan_route
+load reset_all_backoffs
+load network_has_pending_changes
+load _save_awg_uci_state
 load subnet_stat_record
 load subnet_queue_weighted
 load collect_other_iface_ips
@@ -40,9 +57,13 @@ bad_name "wan/6"
 bad_name "../wan6"
 bad_name "."
 bad_name ".."
+bad_name "-foo"
+bad_name ".hidden"
 
 T=/tmp/warp-healer-test.$$
-mkdir -p "$T"
+WH_STATE_DIR="$T/state"
+export WH_STATE_DIR
+mkdir -p "$T" "$WH_STATE_DIR/lock"
 _GLOCK=/tmp/warp-healer-test-global.lock
 _g_locked=0
 _g_lock() {
@@ -113,7 +134,7 @@ load dns_cache_get
 load dns_cache_put
 DNS_TTL_S=60
 ZZDEV="zzdev.$$"
-DC=/tmp/warp-healer-dns."$ZZDEV"
+DC=${WH_STATE_DIR}/warp-healer-dns."$ZZDEV"
 rm -f "$DC"
 dns_cache_put "$ZZDEV" ntc.party A 1.2.3.4
 [ "$(dns_cache_get "$ZZDEV" ntc.party A)" = "1.2.3.4" ] || fail "dns cache miss"
@@ -148,7 +169,7 @@ unset -f resolve_doh_in_dev
 # resolver-down marker: no DNS at all for DNS_DOWN_TTL_S after a connection failure
 dns_mark_resolver_down "$ZZDEV"
 dns_resolver_down "$ZZDEV" || fail "resolver-down marker not detected"
-printf "%s\n" "$(( $(date +%s) - 60 ))" > /tmp/warp-healer-dns-down."$ZZDEV"
+printf "%s\n" "$(( $(date +%s) - 60 ))" > ${WH_STATE_DIR}/warp-healer-dns-down."$ZZDEV"
 dns_resolver_down "$ZZDEV" && fail "stale resolver-down marker honoured"
 
 # an endpoint switch must drop the markers of the previous dead path, keeping positive answers
@@ -158,7 +179,7 @@ dns_mark_resolver_down "$ZZDEV"
 # load() defines it at runtime; the only static definition is the stub far below
 # shellcheck disable=SC2218
 dns_reset_dev "$ZZDEV"
-[ -f /tmp/warp-healer-dns-down."$ZZDEV" ] && fail "dns-down marker survived the endpoint switch"
+[ -f ${WH_STATE_DIR}/warp-healer-dns-down."$ZZDEV" ] && fail "dns-down marker survived the endpoint switch"
 grep -q 'host.b' "$DC" && fail "NEG row survived the endpoint switch"
 [ "$(dns_cache_get "$ZZDEV" host.a A)" = "1.2.3.4" ] || fail "positive dns answer lost on reset"
 
@@ -167,11 +188,11 @@ printf "pathed.host|NEG|-|%s|8.8.8.8:1\n" "$(date +%s)" > "$DC"
 dns_cache_get "$ZZDEV" pathed.host NEG && fail "NEG from another path accepted"
 printf "samepath.host|NEG|-|%s|\n" "$(date +%s)" > "$DC"
 dns_cache_get "$ZZDEV" samepath.host NEG >/dev/null || fail "NEG for the current path rejected"
-printf "%s|9.9.9.9:1\n" "$(date +%s)" > /tmp/warp-healer-dns-down."$ZZDEV"
+printf "%s|9.9.9.9:1\n" "$(date +%s)" > ${WH_STATE_DIR}/warp-healer-dns-down."$ZZDEV"
 dns_resolver_down "$ZZDEV" && fail "dns-down marker from another path accepted"
-printf "%s|\n" "$(date +%s)" > /tmp/warp-healer-dns-down."$ZZDEV"
+printf "%s|\n" "$(date +%s)" > ${WH_STATE_DIR}/warp-healer-dns-down."$ZZDEV"
 dns_resolver_down "$ZZDEV" || fail "dns-down marker for the current path rejected"
-rm -f /tmp/warp-healer-dns-down."$ZZDEV" "$DC"
+rm -f ${WH_STATE_DIR}/warp-healer-dns-down."$ZZDEV" "$DC"
 
 # --- JSON escaping -----------------------------------------------------------
 load json_esc
@@ -324,7 +345,7 @@ load get_cached_speed_for_iface
 load get_speed_age_for_iface
 
 ZZTEST="zztest.$$"
-SF=/tmp/warp-healer-speed."$ZZTEST"
+SF=${WH_STATE_DIR}/warp-healer-speed."$ZZTEST"
 rm -f "$SF"
 printf "%s|%s|%s\n" "8.47.69.40:4500" "12345" "$(( $(date +%s) - 42 ))" > "$SF"
 [ "$(get_cached_speed_for_iface "$ZZTEST" "8.47.69.40:4500")" = "12345" ] || fail "cached speed not read back"
@@ -518,7 +539,7 @@ WATCHDOG_PID=""
 _PENDING_IFUP=""
 LOG_FILE="$T/zz.log"
 STATUS_FILE="$T/zz.json"
-PSKX=/tmp/warp-healer-psk."$ZZTEST"
+PSKX=${WH_STATE_DIR}/warp-healer-psk."$ZZTEST"
 _g_lock
 : > "$PSKX"
 set -f
@@ -582,7 +603,7 @@ record_probe_result() { :; }
 WARP_SUBNETS=""
 PRIMARY_PORTS="2408 500 1701 4500"
 ZZTGT="zztarget.$$"
-TBF=/tmp/warp-healer-target-budget-"$ZZTGT"
+TBF=${WH_STATE_DIR}/warp-healer-target-budget-"$ZZTGT"
 _BUDGET_WAS="$TBF"
 probe_endpoint_handshake() { return 1; }
 rm -f "$TBF"
@@ -688,7 +709,7 @@ if [ -d /proc ] && [ -d /sys/class/net/lo ]; then
 		esac
 	}
 	apply_awg_params_soft lo dummy 4 40 70 "<b 0x04>" "" "" "" "" 0 && fail "soft apply succeeded although awg set failed"
-	[ ! -f /tmp/warp-healer-soft-pending.lo ] || { rm -f /tmp/warp-healer-soft-pending.lo; fail "failed soft apply left pending file behind"; }
+	[ ! -f ${WH_STATE_DIR}/warp-healer-soft-pending.lo ] || { rm -f ${WH_STATE_DIR}/warp-healer-soft-pending.lo; fail "failed soft apply left pending file behind"; }
 	rm -f "$T/applied" "$T/hs" "$T/sets"
 	_g_unlock
 else
@@ -705,12 +726,12 @@ DRY_RUN=0
 ZZQ="zzq.$$"
 cache_tmp_file_for() { echo "$T/drop.pool.$1"; }
 printf '%s\n' '1.1.1.1:2408|HEL|10|0|0' '2.2.2.2:500|ARN|20|0|0' '3.3.3.3:4500|FRA|30|0|0' > "$T/drop.pool.$ZZQ"
-rm -f /tmp/warp-healer-drop-queue."$ZZQ"*
+rm -f "${WH_STATE_DIR}/warp-healer-drop-queue.${ZZQ}" "${WH_STATE_DIR}/warp-healer-drop-queue.${ZZQ}.proc."* 2>/dev/null || true
 enqueue_drop_endpoint "$ZZQ" "1.1.1.1:2408" || fail "enqueue_drop_endpoint failed for first endpoint"
 enqueue_drop_endpoint "$ZZQ" "3.3.3.3:4500" || fail "enqueue_drop_endpoint failed for second endpoint"
-[ "$(wc -l < /tmp/warp-healer-drop-queue."$ZZQ" | tr -d ' ')" = "2" ] || fail "drop queue lost an entry"
+[ "$(wc -l < "${WH_STATE_DIR}/warp-healer-drop-queue.${ZZQ}" | tr -d ' ')" = "2" ] || fail "drop queue lost an entry"
 drain_drop_queue "$ZZQ" || fail "drain_drop_queue failed"
-[ ! -f /tmp/warp-healer-drop-queue."$ZZQ" ] || fail "drain_drop_queue left queue file behind"
+[ ! -f "${WH_STATE_DIR}/warp-healer-drop-queue.${ZZQ}" ] || fail "drain_drop_queue left queue file behind"
 [ "$(wc -l < "$T/drop.pool.$ZZQ" | tr -d ' ')" = "1" ] || fail "drop queue did not prune both endpoints"
 [ "$(cut -d'|' -f1 "$T/drop.pool.$ZZQ")" = "2.2.2.2:500" ] || fail "drop queue removed wrong endpoint"
 
@@ -744,15 +765,15 @@ get_cached_speed_for_iface() { printf "%s" "${_MOCK_SPD:-}"; }
 get_speed_age_for_iface() { printf "%s" "${_MOCK_AGE:-}"; }
 ZZS="zzs.$$"
 ZZS2="zzs2.$$"
-rm -f /tmp/warp-healer-speedbase."$ZZS" /tmp/warp-healer-speedcheck."$ZZS"
+rm -f ${WH_STATE_DIR}/warp-healer-speedbase."$ZZS" ${WH_STATE_DIR}/warp-healer-speedcheck."$ZZS"
 _MOCK_SPD=""; _MOCK_AGE=""
 should_run_periodic_speed "$ZZS" 1.1.1.1:443 0 || fail "missing cached/check speed must trigger measurement"
 speed_check_mark "$ZZS" 1.1.1.1:443
 should_run_periodic_speed "$ZZS" 1.1.1.1:443 0 && fail "fresh speedcheck marker must skip extra download"
 should_run_periodic_speed "$ZZS" 2.2.2.2:443 0 || fail "switched endpoint must trigger speed measurement"
-printf "1.1.1.1:443|%s\n" "$(( $(date +%s) - 905 ))" > /tmp/warp-healer-speedcheck."$ZZS"
+printf "1.1.1.1:443|%s\n" "$(( $(date +%s) - 905 ))" > ${WH_STATE_DIR}/warp-healer-speedcheck."$ZZS"
 should_run_periodic_speed "$ZZS" 1.1.1.1:443 0 || fail "expired speedcheck marker must trigger periodic check"
-printf "1.1.1.1:443|%s\n" "$(date +%s)" > /tmp/warp-healer-speedcheck."$ZZS"
+printf "1.1.1.1:443|%s\n" "$(date +%s)" > ${WH_STATE_DIR}/warp-healer-speedcheck."$ZZS"
 should_run_periodic_speed "$ZZS" 1.1.1.1:443 1 || fail "manual trigger must always check speed"
 
 # Hybrid floor: fast link gets min(baseline/5, 2000), slow link keeps min_speed_kbps
@@ -764,7 +785,7 @@ speed_baseline_update "$ZZS" 1.1.1.1:443 10000
 [ "$(speed_floor_for_check "$ZZS" 1.1.1.1:443 0)" = "500" ] || fail "probe floor should stay at min_speed_kbps"
 speed_baseline_update "$ZZS2" 9.9.9.9:443 3000
 [ "$(speed_floor_for_check "$ZZS2" 9.9.9.9:443 1)" = "600" ] || fail "3 Mbps link floor should be 600 kbps (20%)"
-rm -f /tmp/warp-healer-speedbase."$ZZS2"
+rm -f ${WH_STATE_DIR}/warp-healer-speedbase."$ZZS2"
 
 # Busy tunnel bypasses 1 MB probe; collapsed idle tunnel fails hybrid check
 _SC_CALLS=0
@@ -777,7 +798,7 @@ _MOCK_RX=10; _MOCK_DL=900; _LAST_SPEED_KBPS=""
 speed_test_dev "$ZZDEV" "$ZZS" 1.1.1.1:443 1 && fail "collapsed 900 kbps (<2000 on 40 Mbps baseline) should fail"
 _MOCK_RX=10; _MOCK_DL=3500; _LAST_SPEED_KBPS=""
 speed_test_dev "$ZZDEV" "$ZZS" 1.1.1.1:443 1 || fail "3500 kbps (>= 2000) should pass without flapping"
-rm -f /tmp/warp-healer-speedbase."$ZZS" /tmp/warp-healer-speedcheck."$ZZS"
+rm -f ${WH_STATE_DIR}/warp-healer-speedbase."$ZZS" ${WH_STATE_DIR}/warp-healer-speedcheck."$ZZS"
 
 # --- version sync & GitHub latest tag parsing ------------------------------------------------
 MAKEFILE_PATH="$(dirname "$0")/../Makefile"
@@ -858,7 +879,7 @@ run_awg_autotune zz zzsect all disabled "" zzwg 1 "9.9.9.9:443" || RC=$?
 [ "$RC" -eq 1 ] || { _g_unlock; fail "polish with a different draft returned $RC instead of 1"; }
 [ "$APPLY_CALLS" -eq 0 ] || { _g_unlock; fail "polish rekeyed the tunnel with a different profile"; }
 _POLISH_ONLY=0
-rm -f /tmp/warp-healer-awg-cands "$T/hist"
+rm -f ${WH_STATE_DIR}/warp-healer-awg-cands "$T/hist"
 _g_unlock
 
 # --- the probe config cache must not freeze an empty profile --------------------------------
@@ -1368,7 +1389,7 @@ if [ -d /sys/class/net/lo ]; then
 	log_warp_healer() { :; }
 	: > "$T/rst_called"
 	awg() { printf "%s" "$*" > "$T/rst_called"; return 0; }
-	printf "4|40|70|<b 0x01>|||||1|16-128\n" > /tmp/warp-healer-soft-pending.lo
+	printf "4|40|70|<b 0x01>|||||1|16-128\n" > ${WH_STATE_DIR}/warp-healer-soft-pending.lo
 	revert_soft_pendings
 	_RST_CALLED=$(cat "$T/rst_called")
 	case "$_RST_CALLED" in
@@ -1379,7 +1400,7 @@ if [ -d /sys/class/net/lo ]; then
 	awg_supports_padding() { return 1; }
 	awg_supports_random_trailers() { return 1; }
 	: > "$T/rst_called"
-	printf "6|150|600|<b 0x01>|||||1|16-128\n" > /tmp/warp-healer-soft-pending.lo
+	printf "6|150|600|<b 0x01>|||||1|16-128\n" > ${WH_STATE_DIR}/warp-healer-soft-pending.lo
 	revert_soft_pendings
 	_RST_CALLED=$(cat "$T/rst_called")
 	case "$_RST_CALLED" in
@@ -1389,20 +1410,20 @@ if [ -d /sys/class/net/lo ]; then
 		*) rm -f "$T/rst_called"; _g_unlock; fail "revert_soft_pendings AWG 1.0 mismatch: $_RST_CALLED" ;;
 	esac
 	rm -f "$T/rst_called"
-	[ ! -f /tmp/warp-healer-soft-pending.lo ] || { _g_unlock; fail "revert_soft_pendings did not remove marker"; }
+	[ ! -f ${WH_STATE_DIR}/warp-healer-soft-pending.lo ] || { _g_unlock; fail "revert_soft_pendings did not remove marker"; }
 	_g_unlock
 	unset -f get_wg_tool awg_supports_i_tags awg_supports_padding awg_supports_random_trailers log_warp_healer awg
 fi
 
 load has_pending_action_flags
 _g_lock
-rm -f /tmp/warp-healer-trigger.zzact /tmp/warp-healer-drop-queue.zzact
-: > /tmp/warp-healer-drop-queue.zzact
+rm -f ${WH_STATE_DIR}/warp-healer-trigger.zzact ${WH_STATE_DIR}/warp-healer-drop-queue.zzact
+: > ${WH_STATE_DIR}/warp-healer-drop-queue.zzact
 has_pending_action_flags && { _g_unlock; fail "drop-queue must not trigger has_pending_action_flags"; }
-: > /tmp/warp-healer-trigger.zzact
+: > ${WH_STATE_DIR}/warp-healer-trigger.zzact
 has_pending_action_flags || { _g_unlock; fail "has_pending_action_flags missed trigger flag"; }
 case "$-" in *f*) ;; *) _g_unlock; fail "has_pending_action_flags cleared set -f" ;; esac
-rm -f /tmp/warp-healer-trigger.zzact /tmp/warp-healer-drop-queue.zzact
+rm -f ${WH_STATE_DIR}/warp-healer-trigger.zzact ${WH_STATE_DIR}/warp-healer-drop-queue.zzact
 _g_unlock
 
 # --- process_section stubbed integration flows -------------------------------
@@ -1418,23 +1439,23 @@ _g_lock
 _ps_if="zzps$$"
 _ps_cleanup_files() {
 	rm -f \
-		"/tmp/warp-healer-awg-fail-${_ps_if}" \
-		"/tmp/warp-healer-awg-cooldown-${_ps_if}" \
-		"/tmp/warp-healer-search-backoff-${_ps_if}" \
-		"/tmp/warp-healer-target-budget-${_ps_if}" \
-		"/tmp/warp-healer-upgrace.${_ps_if}" \
-		"/tmp/warp-healer-iface.${_ps_if}.json" \
-		"/tmp/warp-healer-trigger.${_ps_if}" \
-		"/tmp/warp-healer-force-switch.${_ps_if}" \
-		"/tmp/warp-healer-force-switch.__ALL__" \
-		"/tmp/warp-healer-force-switch-node.${_ps_if}" \
-		"/tmp/warp-healer-force-switch-node.__ALL__" \
-		"/tmp/warp-healer-force-autotune.${_ps_if}" \
-		"/tmp/warp-healer-force-autotune.__ALL__" \
-		"/tmp/warp-healer-restore-awg.${_ps_if}" \
-		"/tmp/warp-healer-polish.${_ps_if}" \
-		"/tmp/warp-healer-use-endpoint.${_ps_if}" \
-		"/tmp/warp-healer-drop-queue.${_ps_if}"
+		"${WH_STATE_DIR}/warp-healer-awg-fail-${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-awg-cooldown-${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-search-backoff-${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-target-budget-${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-upgrace.${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-iface.${_ps_if}.json" \
+		"${WH_STATE_DIR}/warp-healer-trigger.${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-force-switch.${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-force-switch.__ALL__" \
+		"${WH_STATE_DIR}/warp-healer-force-switch-node.${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-force-switch-node.__ALL__" \
+		"${WH_STATE_DIR}/warp-healer-force-autotune.${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-force-autotune.__ALL__" \
+		"${WH_STATE_DIR}/warp-healer-restore-awg.${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-polish.${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-use-endpoint.${_ps_if}" \
+		"${WH_STATE_DIR}/warp-healer-drop-queue.${_ps_if}"
 }
 _ps_reset_state() {
 	_ps_cleanup_files
@@ -1515,12 +1536,12 @@ process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "process_section 
 
 # 2) Dead transport -> UDP rebind recovery clears fail/backoff and skips search
 _ps_reset_state
-: > "/tmp/warp-healer-awg-fail-${_ps_if}"
+: > "${WH_STATE_DIR}/warp-healer-awg-fail-${_ps_if}"
 check_iface_strict() { return 1; }
 get_trace_colo() { return 1; }
 try_rebind_udp_port() { _PS_STATE="ok"; _PS_MSG="Recovered via UDP port rebind"; return 0; }
 process_section "cfg0" || { _ps_cleanup_files; _g_unlock; fail "process_section rebind recovery returned error"; }
-[ "$_PS_STATE" = "ok" ] && [ "$_PS_SEARCHED" -eq 0 ] && [ ! -f "/tmp/warp-healer-awg-fail-${_ps_if}" ] || {
+[ "$_PS_STATE" = "ok" ] && [ "$_PS_SEARCHED" -eq 0 ] && [ ! -f "${WH_STATE_DIR}/warp-healer-awg-fail-${_ps_if}" ] || {
 	_ps_cleanup_files; _g_unlock
 	fail "process_section rebind recovery wrong outcome: state=$_PS_STATE searched=$_PS_SEARCHED"
 }
@@ -1582,7 +1603,7 @@ case "$_PS_MSG" in *"Checks fail on this path; tunnel kept"*) ;; *) _ps_cleanup_
 
 # 6) switch-node with single-node include keeps current node without searching
 _ps_reset_state
-: > "/tmp/warp-healer-force-switch-node.${_ps_if}"
+: > "${WH_STATE_DIR}/warp-healer-force-switch-node.${_ps_if}"
 _ps_nm="include"
 _ps_nodes="HEL"
 config_get() {
@@ -1637,6 +1658,14 @@ unset -f _ps_cleanup_files _ps_reset_state stop_watchdog start_watchdog config_g
 	normalize_nodes save_good_endpoint mark_verified write_status sleep_interruptible restore_verified \
 	target_recovery cleanup_probe_iface setup_probe_iface _setup_search_probe _apply_and_verify_candidate _fb_pool_add _fb_pool_remove _select_best_of_worst check_iface_strict get_trace_colo \
 	try_rebind_udp_port hourly_switch_limit_reached manual_grace_remaining _collect_node normalize_nodes
+stop_watchdog() { :; }
+start_watchdog() { :; }
+network_has_pending_changes() { return 1; }
+_save_awg_uci_state() { :; }
+save_good_endpoint() { :; }
+mark_verified() { :; }
+resolve_dev() { printf "%s" "$1"; }
+check_iface_strict() { return 0; }
 _g_unlock
 
 # --- rpcd plugin (POSIX sh, no ucode required for OpenWrt 21.02+) ------------
@@ -1897,7 +1926,7 @@ if [ -d /sys/class/net/lo ]; then
 		esac
 	}
 	write_status lo ok "1.2.3.4:2408" "HEL" "20" "" "All checks OK" "0"
-	grep -q '"awg":"Jc=6 J=150-600"' /tmp/warp-healer-iface.lo.json || fail "AWG 1.0 write_status leaked I1/Pad/RT: $(cat /tmp/warp-healer-iface.lo.json)"
+	grep -q '"awg":"Jc=6 J=150-600"' "${WH_STATE_DIR}/warp-healer-iface.lo.json" || fail "AWG 1.0 write_status leaked I1/Pad/RT: $(cat "${WH_STATE_DIR}/warp-healer-iface.lo.json")"
 
 	_reset_awg_caps
 	awg() {
@@ -1909,9 +1938,9 @@ if [ -d /sys/class/net/lo ]; then
 		esac
 	}
 	write_status lo ok "1.2.3.4:2408" "HEL" "20" "" "All checks OK" "0"
-	grep -q '"awg":"Jc=4 J=40-70 I1=8b Pad=16-128"' /tmp/warp-healer-iface.lo.json || fail "AWG 3.1 write_status (RT=off) mismatch: $(cat /tmp/warp-healer-iface.lo.json)"
+	grep -q '"awg":"Jc=4 J=40-70 I1=8b Pad=16-128"' "${WH_STATE_DIR}/warp-healer-iface.lo.json" || fail "AWG 3.1 write_status (RT=off) mismatch: $(cat "${WH_STATE_DIR}/warp-healer-iface.lo.json")"
 
-	rm -f /tmp/warp-healer-iface.lo.json "$T/ws_status.json"
+	rm -f "${WH_STATE_DIR}/warp-healer-iface.lo.json" "$T/ws_status.json"
 	STATUS_FILE="$_ws_old_status"
 	unset -f wg_sec_cached get_wg_tool get_cached_speed_for_iface get_speed_age_for_iface \
 		switch_stats_summary init_iface_cache cache_tmp_file_for probes_file_for \
@@ -2049,9 +2078,17 @@ rm -f "$T/hist_pad" "$T/soft_pad"
 _POLISH_ONLY=0
 unset -f resolve_dev eval_awg_profile verify_live_after_switch get_trace_colo ping_metrics_dev speed_kbps_dev apply_awg_params apply_awg_params_soft node_status sleep_interruptible soak_confirmed
 
-rm -f /tmp/warp-healer-awg-cands "$_AWG1_SEEN" "$T/empty_hist"
+rm -f ${WH_STATE_DIR}/warp-healer-awg-cands "$_AWG1_SEEN" "$T/empty_hist"
 _g_unlock
 unset -f _reset_awg_caps awg setup_probe_iface probe_endpoint_handshake check_iface_strict random_warp_ip pick_candidate_port cleanup_probe_iface backup_initial_awg_once write_status log_warp_healer init_awg_history awg_history_file pick_test_endpoints uci
+stop_watchdog() { :; }
+start_watchdog() { :; }
+network_has_pending_changes() { return 1; }
+_save_awg_uci_state() { :; }
+save_good_endpoint() { :; }
+mark_verified() { :; }
+resolve_dev() { printf "%s" "$1"; }
+check_iface_strict() { return 0; }
 
 # --- AWG 1.5 kernel jp_spec realloc guard: 1 awg set per wh_probe netdev + safe live switch ---
 _AWG_HELP_TEXT="" _AWG_HAS_ITAGS="" _AWG_HAS_PADDING="" _AWG_HAS_RT="" _AWG_CPS_BUG_FOUND=""
@@ -2208,6 +2245,7 @@ try_rebind_udp_port zz15live zzsect all awg zz15live && fail "try_rebind_udp_por
 
 rm -f "$_PROBE_LOG" "$PROBE_TABLE_FILE" "$PROBE_KEY_FILE" "$T/zz15_applied" "$T/zz15_backup" "$_RLF"
 unset -f awg ip sleep ping get_wg_proto get_wg_tool resolve_mtu resolve_dev ensure_probe_account find_free_probe_table dns_reset_dev log_warp_healer network_has_pending_changes _load_probe_static uci awg_applied_file awg_backup_file rebind_cooldown_file ifdown ifup sleep_interruptible
+network_has_pending_changes() { return 1; }
 unset -f _probe_apply_cfg_and_peer setup_probe_iface probe_endpoint_handshake cleanup_probe_iface apply_endpoint_runtime apply_awg_params_soft try_rebind_udp_port backup_initial_awg_once format_endpoint split_endpoint
 PROBE_IFACE="wh_probe"
 
@@ -2235,10 +2273,10 @@ if [ -f "$INSTALL_SRC" ]; then
 	if [ -e "$_inst_t/bin/sha256sum" ]; then
 		( cd "$_inst_t/dl" && "$_inst_t/bin/sha256sum" warp-healer_1.1.4-1_all.ipk luci-app-warp-healer_1.1.4-1_all.ipk luci-i18n-warp-healer-ru_1.1.4-1_all.ipk > SHA256SUMS )
 	printf '%s\n' \
-		'{"assets":[' \
-		'{"browser_download_url":"https://mock.local/warp-healer_1.1.4-1_all.ipk"},' \
-		'{"browser_download_url":"https://mock.local/luci-app-warp-healer_1.1.4-1_all.ipk"},' \
-		'{"browser_download_url":"https://mock.local/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk"}' \
+		'{"body":"ignore https://evil.example/fake_1.1.4-1_all.ipk","assets":[' \
+		'{"browser_download_url":"https://github.com/WIN4ig/WARP-Healer/releases/download/v1.1.4/warp-healer_1.1.4-1_all.ipk"},' \
+		'{"browser_download_url":"https://github.com/WIN4ig/WARP-Healer/releases/download/v1.1.4/luci-app-warp-healer_1.1.4-1_all.ipk"},' \
+		'{"browser_download_url":"https://github.com/WIN4ig/WARP-Healer/releases/download/v1.1.4/luci-i18n-warp-healer-ru_1.1.4-1_all.ipk"}' \
 		']}' > "$_inst_t/dl/release.json"
 	cat > "$_inst_t/bin/curl" <<'CEOF'
 #!/bin/sh
@@ -2490,11 +2528,11 @@ _SN_LOG=""
 _SN_PROBED=""
 _SN_SWEEPS=0
 _SN_TIERS=""
-rm -f "/tmp/warp-healer-force-switch-node.${_SN_IF}" "/tmp/warp-healer-awg-fail-${_SN_IF}" \
-	"/tmp/warp-healer-awg-cooldown-${_SN_IF}" "/tmp/warp-healer-search-backoff-${_SN_IF}" \
-	"/tmp/warp-healer-iface.${_SN_IF}.json" "/tmp/warp-healer-probes.${_SN_IF}" \
-	"/tmp/warp-healer-cache.${_SN_IF}" "/tmp/warp-healer-good.${_SN_IF}"
-: > "/tmp/warp-healer-force-switch-node.${_SN_IF}"
+rm -f "${WH_STATE_DIR}/warp-healer-force-switch-node.${_SN_IF}" "${WH_STATE_DIR}/warp-healer-awg-fail-${_SN_IF}" \
+	"${WH_STATE_DIR}/warp-healer-awg-cooldown-${_SN_IF}" "${WH_STATE_DIR}/warp-healer-search-backoff-${_SN_IF}" \
+	"${WH_STATE_DIR}/warp-healer-iface.${_SN_IF}.json" "${WH_STATE_DIR}/warp-healer-probes.${_SN_IF}" \
+	"${WH_STATE_DIR}/warp-healer-cache.${_SN_IF}" "${WH_STATE_DIR}/warp-healer-good.${_SN_IF}"
+: > "${WH_STATE_DIR}/warp-healer-force-switch-node.${_SN_IF}"
 _PROCESSED_IFACES=""; DRY_RUN=0; STOP_REQ=0; _PASS_NUM=1; _PASS_HAS_ALL_TR=0; _PASS_HAS_ALL_ACT=0
 _PASS_ACTION_LIST=""; IFACE_UP_GRACE_S=0; MAX_SWITCHES_HOUR=3
 config_get() {
@@ -2568,10 +2606,10 @@ _cur_ip_cnt=$(printf '%s\n' $_SN_PROBED | grep -c '^162\.159\.192\.10:' || true)
 # Must have run at least 2 setup_probe_iface calls (Round 1 heavy + Round 2 max escalation)
 _tier_cnt=$(printf '%s\n' $_SN_TIERS | wc -l | tr -d ' ')
 [ "$_tier_cnt" -ge 2 ] || { _g_unlock; fail "switch-node did not escalate probe AWG for Round 2: $_SN_TIERS"; }
-rm -f "/tmp/warp-healer-force-switch-node.${_SN_IF}" "/tmp/warp-healer-awg-fail-${_SN_IF}" \
-	"/tmp/warp-healer-awg-cooldown-${_SN_IF}" "/tmp/warp-healer-search-backoff-${_SN_IF}" \
-	"/tmp/warp-healer-iface.${_SN_IF}.json" "/tmp/warp-healer-probes.${_SN_IF}" \
-	"/tmp/warp-healer-cache.${_SN_IF}" "/tmp/warp-healer-good.${_SN_IF}"
+rm -f "${WH_STATE_DIR}/warp-healer-force-switch-node.${_SN_IF}" "${WH_STATE_DIR}/warp-healer-awg-fail-${_SN_IF}" \
+	"${WH_STATE_DIR}/warp-healer-awg-cooldown-${_SN_IF}" "${WH_STATE_DIR}/warp-healer-search-backoff-${_SN_IF}" \
+	"${WH_STATE_DIR}/warp-healer-iface.${_SN_IF}.json" "${WH_STATE_DIR}/warp-healer-probes.${_SN_IF}" \
+	"${WH_STATE_DIR}/warp-healer-cache.${_SN_IF}" "${WH_STATE_DIR}/warp-healer-good.${_SN_IF}"
 _g_unlock
 
 # Stage 1 -> Stage 2 must polish strictly on wh_probe in RAM and transfer to live ONLY once after Stage 2
@@ -2621,7 +2659,7 @@ STOP_REQ=0
 run_awg_autotune zzram zzsect all disabled "" zzwg 0 "1.2.3.4:2408" || { _g_unlock; fail "RAM-only Stage 1->2 failed"; }
 _apply_cnt=$(printf '%s\n' $_RAM_APPLY_LOG | wc -l | tr -d ' ')
 [ "$_apply_cnt" -eq 1 ] || { _g_unlock; fail "Stage 1->2 applied $_apply_cnt times instead of 1: $_RAM_APPLY_LOG"; }
-rm -f /tmp/warp-healer-awg-cands
+rm -f ${WH_STATE_DIR}/warp-healer-awg-cands
 _g_unlock
 
 # Best-of-worst partial check evaluation and selector
@@ -2719,11 +2757,11 @@ _UE_MSG=""
 _UE_EP=""
 _UE_GRACE=0
 _UE_COMMIT=""
-rm -f "/tmp/warp-healer-use-endpoint.${_UE_IF}" "/tmp/warp-healer-awg-fail-${_UE_IF}" \
-	"/tmp/warp-healer-awg-cooldown-${_UE_IF}" "/tmp/warp-healer-search-backoff-${_UE_IF}" \
-	"/tmp/warp-healer-iface.${_UE_IF}.json" "/tmp/warp-healer-good.${_UE_IF}"
-: > "/tmp/warp-healer-use-endpoint.${_UE_IF}"
-printf "2.2.2.2:500\n" > "/tmp/warp-healer-use-endpoint.${_UE_IF}"
+rm -f "${WH_STATE_DIR}/warp-healer-use-endpoint.${_UE_IF}" "${WH_STATE_DIR}/warp-healer-awg-fail-${_UE_IF}" \
+	"${WH_STATE_DIR}/warp-healer-awg-cooldown-${_UE_IF}" "${WH_STATE_DIR}/warp-healer-search-backoff-${_UE_IF}" \
+	"${WH_STATE_DIR}/warp-healer-iface.${_UE_IF}.json" "${WH_STATE_DIR}/warp-healer-good.${_UE_IF}"
+: > "${WH_STATE_DIR}/warp-healer-use-endpoint.${_UE_IF}"
+printf "2.2.2.2:500\n" > "${WH_STATE_DIR}/warp-healer-use-endpoint.${_UE_IF}"
 _PROCESSED_IFACES=""; DRY_RUN=0; STOP_REQ=0; _PASS_NUM=1; _PASS_HAS_ALL_TR=0; _PASS_HAS_ALL_ACT=0
 _PASS_ACTION_LIST=""; IFACE_UP_GRACE_S=0; MAX_SWITCHES_HOUR=3; _RUNTIME_ONLY=0
 config_get() {
@@ -2768,9 +2806,9 @@ process_section "cfg0" || { _g_unlock; fail "manual use-endpoint fallback failed
 	_g_unlock; fail "manual use-endpoint did not stay in fallback: state=$_UE_STATE ep=$_UE_EP commit=$_UE_COMMIT grace=$_UE_GRACE"
 }
 case "$_UE_MSG" in *"Best partial match active (1/2 checks)"*) ;; *) _g_unlock; fail "manual use-endpoint wrong msg: $_UE_MSG" ;; esac
-rm -f "/tmp/warp-healer-use-endpoint.${_UE_IF}" "/tmp/warp-healer-awg-fail-${_UE_IF}" \
-	"/tmp/warp-healer-awg-cooldown-${_UE_IF}" "/tmp/warp-healer-search-backoff-${_UE_IF}" \
-	"/tmp/warp-healer-iface.${_UE_IF}.json" "/tmp/warp-healer-good.${_UE_IF}"
+rm -f "${WH_STATE_DIR}/warp-healer-use-endpoint.${_UE_IF}" "${WH_STATE_DIR}/warp-healer-awg-fail-${_UE_IF}" \
+	"${WH_STATE_DIR}/warp-healer-awg-cooldown-${_UE_IF}" "${WH_STATE_DIR}/warp-healer-search-backoff-${_UE_IF}" \
+	"${WH_STATE_DIR}/warp-healer-iface.${_UE_IF}.json" "${WH_STATE_DIR}/warp-healer-good.${_UE_IF}"
 _g_unlock
 
 # Test pure-shell url_host_is_ip and is_valid_ipv4 edge cases
@@ -2792,18 +2830,18 @@ load cleanup_stale_iface_status
 load revert_soft_pendings
 _g_lock
 clear_pending_action_flags || { _g_unlock; fail "clear_pending_action_flags on empty failed"; }
-: > "/tmp/warp-healer-trigger.zzglob$$"
-: > "/tmp/warp-healer-use-endpoint.zzglob$$"
+: > "${WH_STATE_DIR}/warp-healer-trigger.zzglob$$"
+: > "${WH_STATE_DIR}/warp-healer-use-endpoint.zzglob$$"
 clear_pending_action_flags || { _g_unlock; fail "clear_pending_action_flags with files failed"; }
-[ ! -e "/tmp/warp-healer-trigger.zzglob$$" ] && [ ! -e "/tmp/warp-healer-use-endpoint.zzglob$$" ] || {
+[ ! -e "${WH_STATE_DIR}/warp-healer-trigger.zzglob$$" ] && [ ! -e "${WH_STATE_DIR}/warp-healer-use-endpoint.zzglob$$" ] || {
 	_g_unlock; fail "clear_pending_action_flags left files behind"
 }
-: > "/tmp/warp-healer-iface.zzstale$$.json"
+: > "${WH_STATE_DIR}/warp-healer-iface.zzstale$$.json"
 _ACTIVE_IFACES="awg_keep"
 _CS_REBUILT=0
 rebuild_status_json() { _CS_REBUILT=$((_CS_REBUILT + 1)); }
 cleanup_stale_iface_status
-[ ! -e "/tmp/warp-healer-iface.zzstale$$.json" ] || { _g_unlock; fail "cleanup_stale_iface_status left stale file"; }
+[ ! -e "${WH_STATE_DIR}/warp-healer-iface.zzstale$$.json" ] || { _g_unlock; fail "cleanup_stale_iface_status left stale file"; }
 [ "$_CS_REBUILT" -eq 1 ] || { _g_unlock; fail "L9: cleanup_stale_iface_status did not call rebuild_status_json"; }
 
 # Affected kmod-amneziawg (1.0.20260329) vs fixed (1.0.20260329-2) protects _probe_awg_unsafe_reuse
@@ -2833,11 +2871,8 @@ unset -f _awg_kmod_version
 _AWG_CPS_BUG_FOUND=""
 _PROBE_HAS_DYN_CPS=0
 
-# Multi-interface pass resets per-interface runtime caches and invokes start_watchdog per section
-load start_watchdog
+# Multi-interface pass resets per-interface runtime caches cleanly
 load get_wg_proto
-_MIF_SECS=""
-_MIF_WDS=0
 _CACHED_PROTO_IFACE="stale_if"
 _CACHED_PROTO_VAL="wireguard"
 uci() {
@@ -3100,10 +3135,11 @@ awg() { :; }
 resolve_dev() { echo "zzs2f"; }
 init_awg_history() { :; }
 awg_history_file() { echo "$T/empty_s2f_hist"; }
+printf "8|200|600|<b 0x000100282112a442><r 16>|||||0|\n" > "$T/empty_s2f_hist"
 pick_test_endpoints() { echo "9.9.9.9:2408"; }
 setup_probe_iface() { return 0; }
 cleanup_probe_iface() { :; }
-probe_endpoint_handshake() { return 0; }
+probe_endpoint_handshake() { [ "${_OVR_JC:-0}" -ge 8 ]; }
 get_trace_colo() { echo "HEL"; }
 node_status() { return 0; }
 check_iface_strict() { return 0; }
@@ -3130,7 +3166,7 @@ _POLISH_ONLY=0
 STOP_REQ=0
 run_awg_autotune zzs2f zzsect all disabled "" zzwg 0 "1.2.3.4:2408" || { _g_unlock; fail "Stage 2 repeats=1 baseline fallback failed"; }
 [ "$_S2F_EVAL_CALLS" -ge 3 ] || { _g_unlock; fail "Stage 2 aborted instead of falling back to repeats=1 (eval calls=$_S2F_EVAL_CALLS)"; }
-rm -f /tmp/warp-healer-awg-cands
+rm -f ${WH_STATE_DIR}/warp-healer-awg-cands
 _g_unlock
 
 # install.sh wget-only flow (direct SHA256SUMS without curl or GitHub API)
@@ -3224,7 +3260,7 @@ _en_ln=$(grep -n '^if \[ "\$ENABLED" != "1" \] && \[ "\$DRY_RUN" -eq 0 \]; then'
 load dns_cache_get
 load dns_forget_host
 _l5_dev="zzdns$$"
-_l5_f="/tmp/warp-healer-dns.${_l5_dev}"
+_l5_f="${WH_STATE_DIR}/warp-healer-dns.${_l5_dev}"
 now_ts
 DNS_TTL_S=60; DNS_NEG_TTL_S=60; DNS_NA_TTL_S=300
 printf "example.test|NEG|-|%s\nexample.test|NEG_AAAA|-|%s\nexample.test|A|1.2.3.4|%s\n" "$_NOW" "$_NOW" "$_NOW" > "$_l5_f"
@@ -3288,7 +3324,7 @@ load restore_verified
 load goodstate_file_for
 _rv_if="zzrv$$"
 _rv_gs=$(goodstate_file_for "$_rv_if")
-_rv_rf="/tmp/warp-healer-restore-fail.${_rv_if}"
+_rv_rf="${WH_STATE_DIR}/warp-healer-restore-fail.${_rv_if}"
 now_ts
 printf "%s|1.2.3.4:4500|HEL|6|40|120|<b 0x01><r 8>|||||0\n" "$_NOW" > "$_rv_gs"
 rm -f "$_rv_rf"
@@ -3397,18 +3433,20 @@ _fb_pool_remove "1.1.1.1:500"
 case "$_FB_POOL" in *"1.1.1.1:500"*) fail "H3: _fb_pool_remove kept failed candidate: $_FB_POOL" ;; *"2.2.2.2:500"*) ;; *) fail "H3: _fb_pool_remove dropped good candidate: $_FB_POOL" ;; esac
 
 # H7: dns_cache_put deduplicates (host, type) so fresh answer wins before TTL expiry
-load dns_cache_get
-load dns_cache_put
-_h7_if="zzh7$$"
-rm -f "/tmp/warp-healer-dns.${_h7_if}"
-DNS_TTL_S=300; DNS_NEG_TTL_S=10; DNS_NA_TTL_S=300
-now_ts() { _NOW=1000; }
-dns_path_id() { echo "p1"; }
-dns_cache_put "$_h7_if" "api.example" "A" "1.1.1.1"
-dns_cache_put "$_h7_if" "api.example" "A" "2.2.2.2"
-_h7_val=$(dns_cache_get "$_h7_if" "api.example" "A") || fail "H7: dns_cache_get failed"
-[ "$_h7_val" = "2.2.2.2" ] || fail "H7: stale DNS entry shadowed fresh value: $_h7_val"
-rm -f "/tmp/warp-healer-dns.${_h7_if}"
+(
+	load dns_cache_get
+	load dns_cache_put
+	_h7_if="zzh7$$"
+	rm -f "${WH_STATE_DIR}/warp-healer-dns.${_h7_if}"
+	DNS_TTL_S=300; DNS_NEG_TTL_S=10; DNS_NA_TTL_S=300
+	now_ts() { _NOW=1000; }
+	dns_path_id() { echo "p1"; }
+	dns_cache_put "$_h7_if" "api.example" "A" "1.1.1.1"
+	dns_cache_put "$_h7_if" "api.example" "A" "2.2.2.2"
+	_h7_val=$(dns_cache_get "$_h7_if" "api.example" "A") || fail "H7: dns_cache_get failed"
+	[ "$_h7_val" = "2.2.2.2" ] || fail "H7: stale DNS entry shadowed fresh value: $_h7_val"
+	rm -f "${WH_STATE_DIR}/warp-healer-dns.${_h7_if}"
+) || exit 1
 
 # H9: http:// upgrade strips :80 cleanly with userinfo and #fragment
 load curl_test_dev
@@ -3510,5 +3548,578 @@ ping_avg_ms_dev() { echo "30"; }
 speed_kbps_dev() { _EV_SPD_CALLED=1; echo "50000"; }
 eval_awg_profile zzev cfg0 all disabled "" 1.1.1.1 500 1 0 1 0 || fail "eval_awg_profile run_speed=0 failed"
 [ "$_EV_SPD_CALLED" -eq 0 ] && [ "${_EV_RUN_SPD:-}" = "0" ] && [ "$_EVAL_SPEED_KBPS" -eq 0 ] || fail "eval_awg_profile run_speed=0 still ran speed test (called=$_EV_SPD_CALLED arg=${_EV_RUN_SPD:-} spd=$_EVAL_SPEED_KBPS)"
+
+# --- Review regressions (SEC-1/2/4, HEAL-1..7, IMP-1/2, REL-1/4, TEST-1) ----
+# SEC-2: undocumented third-party relay must be absent from daemon
+grep -q "edge-client-api\.vercel\.app" "$SRC" && fail "SEC-2: third-party relay URL still present"
+
+# SEC-1: LuCI renders rawLog via createTextNode (self.txt), never raw innerHTML string
+_JS_SRC="$(dirname "$0")/../rootfs/www/luci-static/resources/view/warp-healer/warp-healer.js"
+if [ -f "$_JS_SRC" ]; then
+	grep -q 'self\.txt(rawLog' "$_JS_SRC" || fail "SEC-1: warp-healer.js must wrap rawLog in self.txt()"
+	grep -q "E('pre'.*rawLog ||" "$_JS_SRC" && ! grep -q "self\.txt(rawLog" "$_JS_SRC" && fail "SEC-1: rawLog passed raw to E('pre')"
+fi
+
+# SEC-1 & SEC-4: ensure_probe_account must not log raw response body, must use curl -K -, and skip non-WARP tunnels
+(
+	load _classify_reg_error
+	load url_host_of
+	load is_valid_b64_key
+	load is_valid_ipv4
+	load is_valid_ipv6
+	load read_reg_cooldown
+	load record_reg_failure
+	load read_probe_acct_file
+	load ensure_probe_account
+	CF_REG_URL="https://api.devices.cloudflare.com/v0a4005/reg"
+	CF_REG_URLS="$CF_REG_URL"
+	CF_REG_RESOLVE_IPS=""
+	CF_WARP_PEER_PUB="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+	CF_REG_UA="test"
+	CF_REG_VERSION="test"
+	PROBE_ACCT="$T/reg.acct"
+	REG_COOLDOWN_FILE="$T/reg.cd"
+	STOP_REQ=0
+	PROBE_IFACE="wh_probe"
+	_REG_LOGS=""
+	log_warp_healer() { _REG_LOGS="${_REG_LOGS}
+$1"; }
+	jsonfilter() {
+		local _q="$2"
+		case "$_q" in
+			'@.id') echo "id1" ;;
+			'@.token') echo "secret_tok_999" ;;
+			'@.config.peers[0].public_key') echo "$CF_WARP_PEER_PUB" ;;
+			'@.config.interface.addresses.v4') echo "172.16.0.2/32" ;;
+			'@.config.interface.addresses.v6') echo "2606:4700::2/128" ;;
+		esac
+	}
+	now_ts
+	_SEC4_NOW="$_NOW"
+	awg() {
+		case "$1:$2:$3" in
+			genkey:*) echo "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ;;
+			pubkey:*) echo "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=" ;;
+			show:interfaces:*) echo "nonwarp0" ;;
+			show:nonwarp0:peers) echo "OTHER_NON_WARP_PEER_KEY=" ;;
+			show:nonwarp0:latest-handshakes) printf 'OTHER_NON_WARP_PEER_KEY=\t%s\n' "$_SEC4_NOW" ;;
+		esac
+	}
+	wg() { return 0; }
+	iface_is_up() { return 0; }
+	get_wg_tool() { echo "awg"; }
+	_REG_NONWARP_USED=0
+	curl() {
+		case "$*" in *"--interface nonwarp0"*) _REG_NONWARP_USED=1 ;; esac
+		printf '<img src=x onerror=alert(1)>\n500'
+	}
+	ensure_probe_account awg && fail "SEC-1: HTTP 500 registration must fail"
+	case "$_REG_LOGS" in *"<img"*|*"onerror"*) fail "SEC-1: raw HTML response leaked to log: $_REG_LOGS" ;; esac
+	[ "$_REG_NONWARP_USED" -eq 0 ] || fail "SEC-4: registration leaked through non-WARP tunnel"
+	# Verify PATCH passes Authorization via stdin (-K -), never argv
+	rm -f "$T/patch.argv" "$T/patch.stdin"
+	curl() {
+		case "$*" in
+			*"-X PATCH"*)
+				printf "%s" "$*" > "$T/patch.argv"
+				cat > "$T/patch.stdin"
+				return 0
+				;;
+			*)
+				printf '{"id":"id1","token":"secret_tok_999","config":{"peers":[{"public_key":"%s"}],"interface":{"addresses":{"v4":"172.16.0.2/32","v6":"2606:4700::2/128"}}}}\n200' "$CF_WARP_PEER_PUB"
+				;;
+		esac
+	}
+	rm -f "$REG_COOLDOWN_FILE" "$PROBE_ACCT"
+	ensure_probe_account awg || fail "SEC-4: valid registration failed"
+	_PATCH_ARGV=$(cat "$T/patch.argv" 2>/dev/null || true)
+	_PATCH_STDIN=$(cat "$T/patch.stdin" 2>/dev/null || true)
+	case "$_PATCH_ARGV" in *"secret_tok_999"*) fail "SEC-4: bearer token leaked in curl argv: $_PATCH_ARGV" ;; esac
+	case "$_PATCH_ARGV" in *"-K -"*) ;; *) fail "SEC-4: curl PATCH did not use -K -" ;; esac
+	case "$_PATCH_STDIN" in *"Authorization: Bearer secret_tok_999"*) ;; *) fail "SEC-4: bearer token missing from -K - stdin" ;; esac
+	# HIGH-3: hostile reg_tok with quote/newline or reg_id with path traversal must be rejected before curl -K -
+	jsonfilter() {
+		case "$2" in
+			'@.id') echo "id1" ;;
+			'@.token') printf 'bad"\noutput = "/tmp/pwned' ;;
+			'@.config.peers[0].public_key') echo "$CF_WARP_PEER_PUB" ;;
+			'@.config.interface.addresses.v4') echo "172.16.0.2/32" ;;
+			'@.config.interface.addresses.v6') echo "2606:4700::2/128" ;;
+		esac
+	}
+	rm -f "$REG_COOLDOWN_FILE" "$PROBE_ACCT" "$T/patch.argv"
+	ensure_probe_account awg && fail "HIGH-3: hostile reg_tok was not rejected"
+	[ ! -f "$T/patch.argv" ] || fail "HIGH-3: curl PATCH invoked with hostile reg_tok"
+) || exit 1
+
+# HEAL-1 & HIGH-2 (Scenario F): speed.cloudflare.com HTTP 429 backs off across BOTH speed_test_dev AND direct speed_kbps_dev / speed_or_cached
+(
+	load _speed_err_active
+	load _speed_err_record
+	load speed_floor_for_check
+	load speed_kbps_dev
+	load speed_or_cached
+	load speed_test_dev
+	load check_iface_strict
+	load _eval_check_item
+	load check_or_group
+	CHECK_DELAY=1
+	MIN_SPEED_KBPS=5000
+	DRY_RUN=0
+	PROBE_IFACE="wh_probe"
+	_PROBE_USE_CHECKS=0
+	_SPD_CALLS=0
+	rm -f "${WH_STATE_DIR}/warp-healer-speed-err" "$T/spd.calls"
+	resolve_dev() { echo "$1"; }
+	speed_baseline_get() { echo ""; }
+	speed_check_mark() { :; }
+	speed_baseline_update() { :; }
+	get_cached_speed_for_iface() { echo ""; }
+	get_speed_age_for_iface() { echo ""; }
+	url_host_is_ip() { return 0; }
+	log_warp_healer() { :; }
+	_speed_probe_once() { echo 1 >> "$T/spd.calls"; return 3; }
+	config_list_foreach() { [ "$2" = "checks" ] && _eval_check_item "ok.example"; }
+	run_parsed_check() { return 0; }
+	check_iface_strict zzheal1 sec all 1 1 0 "1.1.1.1:500" || fail "HEAL-1: HTTP 429 on speed test failed healthy tunnel"
+	_SPD_CALLS=$(wc -l < "$T/spd.calls" 2>/dev/null | tr -d ' \n')
+	[ "${_SPD_CALLS:-0}" -eq 1 ] || fail "HEAL-1: HTTP 429 retried immediately (${_SPD_CALLS:-0} calls)"
+	[ -f "${WH_STATE_DIR}/warp-healer-speed-err" ] || fail "HEAL-1: HTTP 429 did not arm speed-err backoff"
+	# Direct callers (speed_kbps_dev, speed_or_cached) and repeat check_iface_strict must obey backoff
+	check_iface_strict zzheal1 sec all 1 1 0 "1.1.1.1:500" || fail "HEAL-1: backoff check failed"
+	speed_kbps_dev zzheal1 >/dev/null 2>&1 && fail "HIGH-2: speed_kbps_dev bypassed speed-err backoff"
+	speed_or_cached zzheal1 zzheal1 "1.1.1.1:500" >/dev/null 2>&1 || true
+	_SPD_CALLS=$(wc -l < "$T/spd.calls" 2>/dev/null | tr -d ' \n')
+	[ "${_SPD_CALLS:-0}" -eq 1 ] || fail "HIGH-2: direct speed callers bypassed backoff (${_SPD_CALLS:-0} calls)"
+) || exit 1
+
+# HEAL-3 & HEAL-4 (Scenarios C & H): unreachable site or high RTT must NOT trigger AWG sweep or thrash live switches
+(
+	load target_recovery
+	load budget_window_secs
+	load process_section
+	_H3_IF="zzh3$$"
+	_H3_SWEEPS=0
+	_H3_LIVE_APPLIES=0
+	_PROCESSED_IFACES=""; DRY_RUN=0; STOP_REQ=0; _PASS_NUM=1; _PASS_HAS_ALL_TR=0; _PASS_HAS_ALL_ACT=0
+	_PASS_ACTION_LIST=""; IFACE_UP_GRACE_S=0; MAX_SWITCHES_HOUR=4; CHECK_DELAY=1; DELAY_AVG=150
+	CF_WARP_PEER_PUB="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+	WARP_SUBNETS="8.6.112 8.34.70 8.34.146 8.35.211"
+	PRIMARY_PORTS="2408 500"
+	PROBE_IFACE="wh_probe"
+	config_get() {
+		case "$3" in
+			iface) eval "$1=\"\$_H3_IF\"" ;;
+			node_mode) eval "$1=\"disabled\"" ;;
+			awg_autotune) eval "$1=\"1\"" ;;
+			*) eval "$1=\"\${4:-}\"" ;;
+		esac
+	}
+	config_list_foreach() { :; }
+	uci() {
+		case "$*" in *".public_key"*) echo "$CF_WARP_PEER_PUB" ;; *) return 1 ;; esac
+	}
+	get_wg_section() { echo "zzh3_wg"; }
+	get_wg_proto() { echo "amneziawg"; }
+	get_wg_tool() { echo "awg"; }
+	resolve_dev() { echo "$_H3_IF"; }
+	section_has_checks() { return 0; }
+	stop_watchdog() { :; }
+	start_watchdog() { :; }
+	_setup_live_probe_rule() { :; }
+	_cleanup_live_probe_rule() { :; }
+	awg() { printf '%s\t1.1.1.1:2408\n' "$CF_WARP_PEER_PUB"; }
+	drain_drop_queue() { :; }
+	refresh_status_pool_json() { :; }
+	clear_manual_grace() { :; }
+	manual_grace_remaining() { echo "0"; }
+	hourly_switch_limit_reached() { return 1; }
+	should_run_periodic_speed() { return 1; }
+	sleep_interruptible() { return 0; }
+	restore_verified() { return 1; }
+	setup_probe_iface() { return 0; }
+	cleanup_probe_iface() { :; }
+	_probe_clear_peer() { :; }
+	endpoint_is_damped() { return 1; }
+	colo_is_damped() { return 1; }
+	record_probe_result() { :; }
+	subnet_queue_weighted() { echo "$1"; }
+	shuffle_words() { echo "$1"; }
+	record_cached_failure() { :; }
+	probe_endpoint_handshake() { [ "$2" != "9.9.9.9" ]; }
+	get_trace_colo() { echo "HEL"; }
+	node_status() { return 0; }
+	ping_metrics_dev() { echo "180|0"; }
+	ping_avg_ms_dev() { echo "180"; }
+	speed_or_cached() { echo "50000"; }
+	log_warp_healer() { :; }
+	write_status() { _H3_ST="$2"; }
+	apply_endpoint_runtime() { _H3_LIVE_APPLIES=$((_H3_LIVE_APPLIES + 1)); return 0; }
+	auto_awg_sweep() { _H3_SWEEPS=$((_H3_SWEEPS + 1)); return 1; }
+	# Scenario C: alive tunnel, target fails everywhere -> 0 live switches, 0 AWG sweeps
+	check_iface_strict() { _SPEED_FAILED=0; _RTT_FAILED=0; _CHK_LAST_FAIL="down.example"; return 1; }
+	process_section "cfg0" || fail "HEAL-3: process_section failed"
+	[ "$_H3_LIVE_APPLIES" -eq 0 ] || fail "HEAL-3: switched live endpoint on globally down site ($_H3_LIVE_APPLIES)"
+	[ "$_H3_SWEEPS" -eq 0 ] || fail "HEAL-3: triggered AWG sweep when handshakes worked ($_H3_SWEEPS)"
+	# Scenario H: alive tunnel, all endpoints 180ms (>150ms) -> 0 live switches, 0 AWG sweeps
+	rm -f "${WH_STATE_DIR}/warp-healer-target-budget-${_H3_IF}"
+	_PROCESSED_IFACES=""
+	check_iface_strict() {
+		if [ "$1" = "$PROBE_IFACE" ]; then return 0; fi
+		_SPEED_FAILED=0; _RTT_FAILED=1; _CHK_LIVE_RTT="180"; _CHK_LAST_FAIL="1.1.1.1"; return 1
+	}
+	process_section "cfg0" || fail "HEAL-4: process_section high RTT failed"
+	[ "$_H3_LIVE_APPLIES" -eq 0 ] || fail "HEAL-4: switched live endpoint when probe RTT was also 180ms ($_H3_LIVE_APPLIES)"
+	[ "$_H3_SWEEPS" -eq 0 ] || fail "HEAL-4: triggered AWG sweep on high RTT ($_H3_SWEEPS)"
+) || exit 1
+
+# HEAL-2 (Scenario B): dead live endpoint + failing user site keeps first working live candidate without rollback to dead
+(
+	load process_section
+	_H2_IF="zzh2$$"
+	_H2_CUR="9.9.9.9:2408"
+	_H2_APPLIES=0
+	_H2_ROLLBACKS=0
+	_H2_SWEEPS=0
+	_PROCESSED_IFACES=""; DRY_RUN=0; STOP_REQ=0; _PASS_NUM=1; _PASS_HAS_ALL_TR=0; _PASS_HAS_ALL_ACT=0
+	_PASS_ACTION_LIST=""; IFACE_UP_GRACE_S=0; MAX_SWITCHES_HOUR=4
+	CF_WARP_PEER_PUB="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+	WARP_SUBNETS="8.6.112"
+	PRIMARY_PORTS="2408"
+	EXTENDED_PORTS="854"
+	PROBE_IFACE="wh_probe"
+	config_get() {
+		case "$3" in
+			iface) eval "$1=\"\$_H2_IF\"" ;;
+			node_mode) eval "$1=\"disabled\"" ;;
+			awg_autotune) eval "$1=\"1\"" ;;
+			*) eval "$1=\"\${4:-}\"" ;;
+		esac
+	}
+	config_list_foreach() { :; }
+	uci() {
+		case "$*" in *".public_key"*) echo "$CF_WARP_PEER_PUB" ;; *) return 1 ;; esac
+	}
+	get_wg_section() { echo "zzh2_wg"; }
+	get_wg_proto() { echo "amneziawg"; }
+	get_wg_tool() { echo "awg"; }
+	resolve_dev() { echo "$_H2_IF"; }
+	section_has_checks() { return 0; }
+	stop_watchdog() { :; }
+	start_watchdog() { :; }
+	_setup_live_probe_rule() { :; }
+	_cleanup_live_probe_rule() { :; }
+	awg() { printf '%s\t%s\n' "$CF_WARP_PEER_PUB" "$_H2_CUR"; }
+	drain_drop_queue() { :; }
+	refresh_status_pool_json() { :; }
+	clear_manual_grace() { :; }
+	should_run_periodic_speed() { return 1; }
+	try_rebind_udp_port() { _REBIND_BASIC_OK=0; return 1; }
+	_setup_search_probe() { return 0; }
+	reset_probes_log() { :; }
+	init_iface_cache() { :; }
+	collect_other_iface_ips() { echo ""; }
+	cache_tmp_file_for() { echo "$T/h2_cache"; }
+	try_cached_endpoints() { return 1; }
+	cleanup_probe_iface() { :; }
+	_probe_clear_peer() { :; }
+	record_probe_result() { :; }
+	subnet_queue_weighted() { echo "$1"; }
+	shuffle_words() { echo "$1"; }
+	record_cached_failure() { :; }
+	probe_endpoint_handshake() { [ "$2" != "9.9.9.9" ]; }
+	ping_metrics_dev() { echo "30|0"; }
+	speed_kbps_dev() { echo "50000"; }
+	speed_or_cached() { echo "50000"; }
+	get_cached_speed_for_iface() { echo ""; }
+	commit_endpoint_uci() { :; }
+	record_switch() { :; }
+	save_good_endpoint() { :; }
+	log_warp_healer() { :; }
+	write_status() { _H2_ST="$2"; _H2_EP="$3"; }
+	_select_best_of_worst() { return 1; }
+	auto_awg_sweep() { _H2_SWEEPS=$((_H2_SWEEPS + 1)); return 1; }
+	# 9.9.9.9 is dead; any 8.6.112.* restores Cloudflare trace, while user site fails everywhere
+	get_trace_colo() {
+		[ "$1" = "$PROBE_IFACE" ] && { echo "HEL"; return 0; }
+		case "$_H2_CUR" in 9.9.9.9:*) return 1 ;; *) echo "HEL"; return 0 ;; esac
+	}
+	node_status() { return 0; }
+	check_iface_strict() {
+		[ "$1" = "$PROBE_IFACE" ] && return 0
+		_CHK_LAST_FAIL="down.example"
+		return 1
+	}
+	_apply_and_verify_candidate() { _H2_APPLIES=$((_H2_APPLIES + 1)); _H2_CUR="$7:$8"; return 1; }
+	rollback_live_endpoint() { _H2_ROLLBACKS=$((_H2_ROLLBACKS + 1)); _H2_CUR="$3"; return 0; }
+	process_section "cfg0" || fail "HEAL-2: dead-transport recovery failed"
+	[ "$_H2_APPLIES" -eq 1 ] || fail "HEAL-2: expected 1 live switch, got $_H2_APPLIES"
+	[ "$_H2_ROLLBACKS" -eq 0 ] || fail "HEAL-2: rolled back to dead endpoint ($_H2_ROLLBACKS times)"
+	[ "$_H2_SWEEPS" -eq 0 ] || fail "HEAL-2: triggered AWG sweep after transport restored ($_H2_SWEEPS)"
+	[ "$_H2_ST" = "fallback" ] || fail "HEAL-2: expected fallback status, got $_H2_ST"
+	case "$_H2_EP" in 8.6.112.*:2408) ;; *) fail "HEAL-2: did not keep restored endpoint ($_H2_EP)" ;; esac
+) || exit 1
+
+# HEAL-6 (Scenario D): reset_all_backoffs clears search-backoff, target-budget, speed-err, damped
+: > "${WH_STATE_DIR}/warp-healer-search-backoff-zzd"
+: > "${WH_STATE_DIR}/warp-healer-target-budget-zzd"
+: > "${WH_STATE_DIR}/warp-healer-speed-err"
+: > "${WH_STATE_DIR}/warp-healer-damped.zzd"
+reset_all_backoffs
+[ ! -e "${WH_STATE_DIR}/warp-healer-search-backoff-zzd" ] && \
+[ ! -e "${WH_STATE_DIR}/warp-healer-target-budget-zzd" ] && \
+[ ! -e "${WH_STATE_DIR}/warp-healer-speed-err" ] && \
+[ ! -e "${WH_STATE_DIR}/warp-healer-damped.zzd" ] || fail "HEAL-6: reset_all_backoffs left files behind"
+
+# HEAL-7 (Scenario I): non-WARP WireGuard interface must be refused without touching it
+(
+	load process_section
+	_H7_IF="zznonwarp$$"
+	_H7_ST=""; _H7_MSG=""
+	_PROCESSED_IFACES=""; DRY_RUN=0; STOP_REQ=0
+	CF_WARP_PEER_PUB="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+	stop_watchdog() { :; }
+	start_watchdog() { :; }
+	config_get() { [ "$3" = "iface" ] && eval "$1=\"\$_H7_IF\"" || eval "$1=\"\${4:-}\""; }
+	config_list_foreach() { :; }
+	get_wg_section() { echo "zznonwarp_wg"; }
+	get_wg_proto() { echo "wireguard"; }
+	get_wg_tool() { echo "wg"; }
+	uci() { echo "OTHER_PEER_NOT_CLOUDFLARE_WARP="; }
+	log_warp_healer() { :; }
+	write_status() { _H7_ST="$2"; _H7_MSG="$7"; }
+	process_section "cfg0" && fail "HEAL-7: accepted non-WARP WireGuard interface"
+	[ "$_H7_ST" = "error" ] && [ "$_H7_MSG" = "Not a Cloudflare WARP interface" ] || fail "HEAL-7: wrong status ($_H7_ST / $_H7_MSG)"
+) || exit 1
+
+# HEAL-5, CRIT-4 & MED-2: WAN host route on live + wh_probe (including multipath nexthop) and skips nohostroute=1
+(
+	load _wan_default_gw_for_dev
+	load _ensure_endpoint_wan_route
+	load _ensure_probe_wan_route
+	load _cleanup_probe_wan_route
+	_H5_IPS=""
+	_H5_DELS=""
+	PROBE_EPROUTE_FILE="$T/probe.eproute"
+	_PROBE_CUR_IFACE="wg0"
+	uci() { echo "0"; }
+	get_wan_bypass_devs() { echo "wan"; }
+	awg() { echo "wg0"; }
+	wg() { echo "wg0"; }
+	ip() {
+		case "$*" in
+			*"route get 8.39.204.143"*) echo "8.39.204.143 dev wg0 src 172.16.0.2" ;;
+			*"route show default"*) printf 'default\n\tnexthop via 100.117.128.1 dev wan weight 1\n\tnexthop via 192.168.8.1 dev wan2 weight 1\n' ;;
+			*"route replace"*) _H5_IPS="$*" ;;
+			*"route del"*) _H5_DELS="$*" ;;
+		esac
+	}
+	_ensure_endpoint_wan_route wg0 8.39.204.143 ""
+	case "$_H5_IPS" in *"route replace 8.39.204.143/32 via 100.117.128.1 dev wan"*) ;; *) fail "HEAL-5: missing multipath WAN route: $_H5_IPS" ;; esac
+	_H5_IPS=""
+	_ensure_probe_wan_route 8.39.204.143
+	case "$_H5_IPS" in *"route replace 8.39.204.143/32 via 100.117.128.1 dev wan"*) ;; *) fail "CRIT-4: missing wh_probe WAN route: $_H5_IPS" ;; esac
+	_cleanup_probe_wan_route
+	case "$_H5_DELS" in *"route del 8.39.204.143/32"*) ;; *) fail "CRIT-4: _cleanup_probe_wan_route did not delete probe route: $_H5_DELS" ;; esac
+	_H5_IPS=""
+	uci() { echo "1"; }
+	_ensure_endpoint_wan_route wg0 8.39.204.144 ""
+	[ -z "$_H5_IPS" ] || fail "HEAL-5: modified route despite nohostroute=1: $_H5_IPS"
+) || exit 1
+
+# IMP-1 (Scenario E) & IMP-2: _commit_verified_switch must not arm auto-polish; Stage 2 never drops Jc below 4
+(
+	load _commit_verified_switch
+	_IMP_IF="zzimp$$"
+	_DEFER_VERIFY_MARK=0; _SWITCH_REASON="search"; _RUNTIME_ONLY=0
+	commit_endpoint_uci() { :; }
+	ping_metrics_dev() { echo "30|0"; }
+	speed_kbps_dev() { echo "50000"; }
+	speed_check_mark() { :; }
+	speed_baseline_update() { :; }
+	record_switch() { :; }
+	clear_manual_grace() { :; }
+	save_good_endpoint() { :; }
+	mark_verified() { :; }
+	write_status() { :; }
+	_commit_verified_switch "$_IMP_IF" "$_IMP_IF" zzwg 1.1.1.1 2408 "1.1.1.1:2408" HEL
+	[ ! -e "${WH_STATE_DIR}/warp-healer-polish.${_IMP_IF}" ] || fail "IMP-1: _commit_verified_switch armed auto-polish"
+	if grep -q 'for try_jc in 2 3 ' "$SRC"; then fail "IMP-2: Stage 2 still tries Jc=2/3 below recommended 4"; fi
+) || exit 1
+
+# REL-1 & REL-4: .processing flag preserves mid-pass click; clear_pending_action_flags 1 keeps restore-awg; unknown kmod fails safe
+: > "${WH_STATE_DIR}/warp-healer-trigger.zzrel1.processing"
+has_pending_action_flags && fail "REL-1: .processing file falsely counted as new pending flag"
+: > "${WH_STATE_DIR}/warp-healer-trigger.zzrel1"
+has_pending_action_flags || fail "REL-1: fresh click during .processing missed"
+rm -f "${WH_STATE_DIR}/warp-healer-trigger.zzrel1" "${WH_STATE_DIR}/warp-healer-trigger.zzrel1.processing"
+
+: > "${WH_STATE_DIR}/warp-healer-trigger.zzrel4"
+: > "${WH_STATE_DIR}/warp-healer-restore-awg.zzrel4"
+clear_pending_action_flags 1
+[ ! -e "${WH_STATE_DIR}/warp-healer-trigger.zzrel4" ] || fail "REL-4: online flag not cleared"
+[ -f "${WH_STATE_DIR}/warp-healer-restore-awg.zzrel4" ] || fail "REL-4: offline restore-awg flag wiped during no_inet"
+rm -f "${WH_STATE_DIR}/warp-healer-restore-awg.zzrel4"
+
+(
+	load awg_has_cps_realloc_bug
+	_AWG_CPS_BUG_FOUND=""
+	_awg_kmod_version() { return 1; }
+	awg_supports_i_tags() { return 0; }
+	awg_supports_padding() { return 0; }
+	awg_has_cps_realloc_bug || fail "REL-4: unknown kmod with I-tags must fail safe (CPS guard ON)"
+) || exit 1
+
+# CRIT-1 & HIGH-4: orphaned *.processing cleanup + strict _has_flag / _rm_flag mid-pass isolation
+(
+	_f="${WH_STATE_DIR}/warp-healer-use-endpoint.zzc1"
+	printf '1.1.1.1:2408\n' > "${_f}.processing"
+	printf '2.2.2.2:500\n' > "$_f"
+	_IN_DAEMON_PASS=1
+	_has_flag "$_f" || fail "HIGH-4: _has_flag missed .processing during pass"
+	_read_flag "$_f"
+	[ "$_FLAG_VAL" = "1.1.1.1:2408" ] || fail "HIGH-4: _read_flag read wrong value: $_FLAG_VAL"
+	_rm_flag "$_f"
+	[ ! -e "${_f}.processing" ] || fail "HIGH-4: _rm_flag left .processing behind"
+	[ -f "$_f" ] || fail "HIGH-4: _rm_flag destroyed fresh mid-pass click"
+	_has_flag "$_f" && fail "HIGH-4: _has_flag matched un-claimed bare flag mid-pass"
+	: > "${WH_STATE_DIR}/warp-healer-force-switch.__ALL__.processing"
+	_cleanup_processing_flags
+	[ ! -e "${WH_STATE_DIR}/warp-healer-force-switch.__ALL__.processing" ] || fail "CRIT-1: orphaned __ALL__.processing survived cleanup"
+	rm -f "$_f"
+) || exit 1
+
+# CRIT-2: restore-awg during no_inet must NOT busy-loop daemon_idle_sleep
+: > "${WH_STATE_DIR}/warp-healer-was-noinet"
+: > "${WH_STATE_DIR}/warp-healer-restore-awg.zzc2"
+has_pending_action_flags && fail "CRIT-2: restore-awg woke idle sleep during no_inet (busy-loop)"
+rm -f "${WH_STATE_DIR}/warp-healer-was-noinet"
+has_pending_action_flags || fail "CRIT-2: restore-awg did not trigger after Internet returned"
+rm -f "${WH_STATE_DIR}/warp-healer-restore-awg.zzc2"
+
+# CRIT-3 & HIGH-1: verify_live_after_switch stops after 1 attempt with node_mode=disabled; try_cached_endpoints keeps restored tunnel
+(
+	load verify_live_after_switch
+	load try_cached_endpoints
+	_C3_REHASH=0; _C3_RB=0
+	STOP_REQ=0; DRY_RUN=0; _LIVE_WAS_DEAD=1; _LAST_STATIC_PORT=""; _LAST_PORT_CHANGE=""; _LAST_HS_AGE=""
+	resolve_dev() { echo "$1"; }
+	_format_node_reject_reason() { echo ""; }
+	normalize_nodes() { echo "$1"; }
+	node_status() { return 0; }
+	get_trace_colo() { echo "HEL"; }
+	check_iface_strict() { _CHK_LAST_FAIL="down.example"; return 1; }
+	apply_endpoint_runtime() { _C3_REHASH=$((_C3_REHASH + 1)); return 0; }
+	log_warp_healer() { :; }
+	verify_live_after_switch zzc3 sec all disabled "" wg0 1.2.3.4 2408 && fail "HIGH-1: unexpected pass"
+	[ "$_C3_REHASH" -eq 0 ] || fail "HIGH-1: verify_live_after_switch burned $_C3_REHASH rehashes with node_mode=disabled"
+
+	# try_cached_endpoints with live_basic_ok=0 keeps first working candidate (rc=2) with 0 rollbacks
+	_cfile="$T/c3.cache"
+	printf '1.2.3.4:2408|HEL|25|0|0\n' > "$_cfile"
+	printf '100|9.9.9.9:2408|HEL|4|40|70||||||0\n' > "${WH_STATE_DIR}/warp-healer-goodstate.zzc3"
+	init_iface_cache() { :; }
+	cache_tmp_file_for() { echo "$_cfile"; }
+	endpoint_is_damped() { return 1; }
+	_probe_clear_peer() { :; }
+	probe_endpoint_handshake() { return 0; }
+	record_probe_result() { :; }
+	_fb_pool_add() { :; }
+	_fb_pool_remove() { :; }
+	check_iface_strict() { [ "$1" = "wh_probe" ] && return 0; _CHK_LAST_FAIL="down.example"; return 1; }
+	_apply_and_verify_candidate() { return 1; }
+	commit_endpoint_uci() { :; }
+	record_switch() { :; }
+	save_good_endpoint() { :; }
+	goodstate_file_for() { echo "${WH_STATE_DIR}/warp-healer-goodstate.$1"; }
+	rollback_live_endpoint() { _C3_RB=$((_C3_RB + 1)); return 0; }
+	_rc=0
+	try_cached_endpoints zzc3 sec all disabled "" wg0 awg "9.9.9.9:2408" 0 "" 0 || _rc=$?
+	[ "$_rc" -eq 2 ] || fail "CRIT-3: try_cached_endpoints expected rc=2, got $_rc"
+	[ "$_C3_RB" -eq 0 ] || fail "CRIT-3: try_cached_endpoints rolled back to dead endpoint ($_C3_RB)"
+	[ ! -f "${WH_STATE_DIR}/warp-healer-goodstate.zzc3" ] || fail "MED-1: dead goodstate was not cleared after HEAL-2"
+) || exit 1
+
+# HIGH-5: commit_endpoint_uci honors _NO_UCI_COMMIT=1
+(
+	load commit_endpoint_uci
+	_H5_UCI=0
+	uci() { _H5_UCI=$((_H5_UCI + 1)); return 0; }
+	_NO_UCI_COMMIT=1
+	commit_endpoint_uci wg0 "network.wg0" "1.2.3.4" "2408"
+	[ "$_H5_UCI" -eq 0 ] || fail "HIGH-5: commit_endpoint_uci touched UCI despite _NO_UCI_COMMIT=1"
+) || exit 1
+
+# HIGH-6 (Scenario G): OR-group symmetry and check_logic=all non-quality check behind RTT failure
+(
+	load check_or_group
+	load _eval_check_item
+	load check_iface_strict
+	resolve_dev() { echo "$1"; }
+	log_warp_healer() { :; }
+	PROBE_IFACE="wh_probe"; _PROBE_USE_CHECKS=1
+	run_parsed_check() {
+		case "$2" in
+			1.1.1.1) _PING_FAIL_RTT=1; _PING_LAST_RTT=180; _PING_FAIL_TARGET="1.1.1.1"; return 1 ;;
+			8.8.8.8|https://blocked.example) _PING_FAIL_RTT=0; return 1 ;;
+			*) return 0 ;;
+		esac
+	}
+	config_list_foreach() { [ "$2" = "checks" ] && _eval_check_item "1.1.1.1 | 8.8.8.8"; }
+	check_iface_strict zzg sec all 1 0 && fail "HIGH-6: OR group unexpectedly passed"
+	[ "$_RTT_FAILED" -eq 1 ] || fail "HIGH-6: '1.1.1.1 | 8.8.8.8' lost _RTT_FAILED"
+	config_list_foreach() { [ "$2" = "checks" ] && _eval_check_item "8.8.8.8 | 1.1.1.1"; }
+	check_iface_strict zzg sec all 1 0 && fail "HIGH-6: reversed OR group unexpectedly passed"
+	[ "$_RTT_FAILED" -eq 1 ] || fail "HIGH-6: '8.8.8.8 | 1.1.1.1' was asymmetric"
+	config_list_foreach() {
+		if [ "$2" = "checks" ]; then
+			_eval_check_item "1.1.1.1"
+			_eval_check_item "https://blocked.example"
+		fi
+	}
+	check_iface_strict zzg sec all 1 0 && fail "HIGH-6: all-mode unexpectedly passed"
+	[ "$_RTT_FAILED" -eq 0 ] || fail "HIGH-6: check_logic=all misclassified unreachable 2nd site as _RTT_FAILED=1"
+) || exit 1
+
+# HIGH-7: restore_verified force=1 stays on goodstate instead of reverting to broken trial profile
+(
+	load restore_verified
+	_H7_APPLIES=0
+	DRY_RUN=0; _NO_UCI_COMMIT=0
+	_gs="${WH_STATE_DIR}/warp-healer-goodstate.zzh7f"
+	printf '100|1.1.1.1:2408|HEL|4|40|70||||||0\n' > "$_gs"
+	goodstate_file_for() { echo "$_gs"; }
+	current_state_matches() { return 1; }
+	network_has_pending_changes() { return 1; }
+	get_wg_tool() { echo "awg"; }
+	awg() { printf 'k\t2.2.2.2:500\n'; }
+	read_live_awg_tuple() { echo "9|90|180||||||0"; }
+	awg_has_cps_realloc_bug() { return 1; }
+	format_awg_desc() { echo "desc"; }
+	log_warp_healer() { :; }
+	apply_awg_params() { _H7_APPLIES=$((_H7_APPLIES + 1)); return 0; }
+	check_iface_strict() { return 1; }
+	restore_verified zzh7f wg0 sec all 1 && fail "HIGH-7: expected restore_verified fail"
+	[ "$_H7_APPLIES" -eq 1 ] || fail "HIGH-7: force=1 rolled back to broken trial profile ($_H7_APPLIES applies)"
+	rm -f "$_gs" "${WH_STATE_DIR}/warp-healer-restore-fail.zzh7f"
+) || exit 1
+
+# MED-4 & MED-8: check_internet IPv6 fallback + strict endpoint validation against bracket/multiline injection
+(
+	load check_internet
+	CHECK_INET1="8.8.8.8"; CHECK_INET2="1.1.1.1"
+	ping_inet_target() { return 1; }
+	get_wan_bypass_devs() { [ "$1" = "6" ] && echo "wan6" || echo ""; }
+	curl() {
+		case "$*" in *"2606:4700:4700::1111"*) printf "200" ;; *) printf "000" ;; esac
+	}
+	log_warp_healer() { :; }
+	check_internet || fail "MED-4: IPv6-only WAN HTTPS fallback failed"
+
+	is_valid_endpoint "[::1]]junk]:443" && fail "MED-8: is_valid_endpoint accepted bracket junk"
+	split_endpoint "[::1]]junk]:443" && fail "MED-8: split_endpoint accepted bracket junk"
+	is_valid_endpoint "$(printf '1.2.3.4\n5:443')" && fail "MED-8: is_valid_endpoint accepted multiline"
+	:
+) || exit 1
 
 echo "OK: switch cap, manual grace, tail-drop burst, dynamic probe table, and tcp check passed"

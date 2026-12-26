@@ -30,8 +30,8 @@ msgstr "Профиль AWG активен"
 msgid "AWG profile active (rollback)"
 msgstr "Профиль AWG активен (откат)"
 
-msgid "Ideal AWG active"
-msgstr "Активен оптимальный профиль AWG"
+msgid "Current profile kept"
+msgstr "Текущий профиль сохранён"
 
 msgid "Initial AWG restored"
 msgstr "Исходный профиль AWG восстановлен"
@@ -74,6 +74,9 @@ msgstr "Не задано ни одной проверки"
 
 msgid "Not a WireGuard/AmneziaWG interface"
 msgstr "Интерфейс не является WireGuard/AmneziaWG"
+
+msgid "Not a Cloudflare WARP interface"
+msgstr "Интерфейс не относится к Cloudflare WARP"
 
 msgid "Kept basic working tunnel (no strict match)"
 msgstr "Резервный WARP: базовый туннель работает (строгий подбор продолжается)"
@@ -331,8 +334,8 @@ msgstr "Если HTTPS-проверка отвечает дольше указа
 msgid "Min speed (kbps)"
 msgstr "Мин. скорость (Кбит/с)"
 
-msgid "Minimum download speed of 1 MB via Cloudflare during periodic checks, search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps)."
-msgstr "Минимальная скорость скачивания 1 МБ через Cloudflare при периодической проверке, поиске узла, подборе AWG или ручной проверке (0 — не проверять, например 500 Кбит/с)."
+msgid "Minimum download speed of 2 MB via Cloudflare during periodic checks, search, tuning, or manual check (0 = skip speed check, e.g. 500 kbps)."
+msgstr "Минимальная скорость скачивания 2 МБ через Cloudflare при периодической проверке, поиске узла, подборе AWG или ручной проверке (0 — не проверять, например 500 Кбит/с)."
 
 msgid "Interfaces"
 msgstr "Интерфейсы"
